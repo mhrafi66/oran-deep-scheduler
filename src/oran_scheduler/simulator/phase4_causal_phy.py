@@ -53,6 +53,9 @@ class FrozenTransmitPlan:
     num_rx_ant: int
     num_tx_ant: int
     bands: tuple[FrozenRBG, ...]
+    # None denotes the validated uniform reduced-band path. When supplied,
+    # these are the exact contiguous SC spans corresponding to each NR RBG.
+    rbg_subcarrier_spans: tuple[tuple[int, int], ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -110,6 +113,7 @@ def freeze_transmitter_from_report(
     tx_power_w: float, noise_power_w: float,
     reported_interference_w: float = 0.0, batch_index: int = 0,
     tti_duration_s: float = 0.0005,
+    rbg_subcarrier_spans: tuple[tuple[int, int], ...] | None = None,
 ) -> FrozenTransmitPlan:
     """Create a transmit plan with NO argument for actual/hidden channel.
 
@@ -138,7 +142,13 @@ def freeze_transmitter_from_report(
     if allocation.num_user_slots > 8:
         raise ValueError("Phase IV permits at most eight UEs per RBG")
     if allocation.num_rbgs != 18:
-        raise ValueError("Round 2 supports the 18-RBG reduced-band geometry")
+        raise ValueError("Phase IV supports exactly 18 RBG action branches")
+    from oran_scheduler.simulator.phase4_frequency_geometry import resolve_sc_spans
+    spans = resolve_sc_spans(18, subcarriers_per_rbg, rbg_subcarrier_spans)
+    if rbg_subcarrier_spans is not None and (
+        getattr(reported_csi, 'rbg_subcarrier_spans', None) != spans
+    ):
+        raise ValueError('Published CSI report RBG frequency geometry disagrees with requested transmit plan')
     snap = reported_csi.csi_snapshot
     eff = reported_csi.effective_channels
     rank = reported_csi.recommended_rank
@@ -186,17 +196,19 @@ def freeze_transmitter_from_report(
         if W.shape != (num_tx, len(ue_layer)) or not bool(torch.isfinite(W).all()):
             raise RuntimeError("Invalid Sionna RZF transmit matrix")
         reported_snap = snap[batch_index, physical, r]
+        sc_start, sc_stop = spans[r]
+        band_width = sc_stop - sc_start
         predicted_layer_h = reported_snap[ue_layer][None, None, :, :, :].expand(
-            1, subcarriers_per_rbg, -1, -1, -1,
+            1, band_width, -1, -1, -1,
         )
         estimated_cov = None
         if i_floor:
             eye = torch.eye(num_rx, dtype=snap.dtype, device=snap.device)
             estimated_cov = (i_floor * eye)[None, None, None].expand(
-                1, subcarriers_per_rbg, len(ue_layer), -1, -1,
+                1, band_width, len(ue_layer), -1, -1,
             )
         predicted_sinr = _receive_sinr(predicted_layer_h, W, p, n, estimated_cov)
-        if predicted_sinr.shape != (1, subcarriers_per_rbg, len(ue_layer)) or not bool(torch.isfinite(predicted_sinr).all()) or bool((predicted_sinr < 0).any()):
+        if predicted_sinr.shape != (1, band_width, len(ue_layer)) or not bool(torch.isfinite(predicted_sinr).all()) or bool((predicted_sinr < 0).any()):
             raise RuntimeError("Invalid predicted post-RZF SINR")
         bands.append(FrozenRBG(
             rbg_index=r,
@@ -214,6 +226,7 @@ def freeze_transmitter_from_report(
         serving_cell_index=serving_cell_index, batch_index=batch_index,
         tx_power_w=p, noise_power_w=n, reported_interference_w=i_floor,
         num_rx_ant=num_rx, num_tx_ant=num_tx, bands=tuple(bands),
+        rbg_subcarrier_spans=rbg_subcarrier_spans,
     )
 
 
@@ -228,7 +241,9 @@ def decode_frozen_plan(
     h = current_h_freq
     if not isinstance(h, torch.Tensor) or h.ndim != 7 or not torch.is_complex(h):
         raise ValueError("current_h_freq must be complex [batch, UE, RX, BS, TX, symbol, SC]")
-    if (h.shape[-1] != plan.num_rbgs * plan.subcarriers_per_rbg
+    from oran_scheduler.simulator.phase4_frequency_geometry import plan_sc_spans
+    spans = plan_sc_spans(plan)
+    if (h.shape[-1] != spans[-1][1]
         or h.shape[2] != plan.num_rx_ant or h.shape[4] != plan.num_tx_ant
         or plan.serving_cell_index >= h.shape[3] or plan.batch_index >= h.shape[0]
         or h.shape[-2] not in (1, 14)):
@@ -241,8 +256,7 @@ def decode_frozen_plan(
         raise ValueError("Nonfinite true physical channel")
     true_sinrs: list[torch.Tensor] = []
     for band in plan.bands:
-        start = band.rbg_index * plan.subcarriers_per_rbg
-        stop = start + plan.subcarriers_per_rbg
+        start, stop = spans[band.rbg_index]
         # [selected UE, symbol, SC, BS, RX, TX]
         all_bs = h[
             plan.batch_index, list(band.physical_ues), :, :, :, :, start:stop
@@ -254,7 +268,7 @@ def decode_frozen_plan(
         covariance = _actual_interference_cov(all_bs, plan.serving_cell_index, plan.tx_power_w)
         layer_cov = covariance[band.layer_ue_position].permute(1, 2, 0, 3, 4).contiguous()
         sinr = _receive_sinr(layer_h, band.precoder, plan.tx_power_w, plan.noise_power_w, layer_cov)
-        if sinr.shape != (h.shape[-2], plan.subcarriers_per_rbg, len(band.layer_ue_position)):
+        if sinr.shape != (h.shape[-2], stop-start, len(band.layer_ue_position)):
             raise RuntimeError("Unexpected actual SINR shape")
         if not bool(torch.isfinite(sinr).all()) or bool((sinr < 0).any()):
             raise RuntimeError("Invalid actual SINR")

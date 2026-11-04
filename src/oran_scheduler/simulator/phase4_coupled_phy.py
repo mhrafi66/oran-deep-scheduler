@@ -10,7 +10,9 @@ FrozenTransmitPlan or SilentCell. A missing cell is never modeled by a hidden
 always-on isotropic interferer. The existing perfect-CSI and isotropic paths
 remain untouched for the Nokia/open-diagnostic baseline.
 
-Reduced band only (18 RBG x uniform PRBs); 273-PRB irregular spans are Round 5.
+The validated uniform reduced-band path remains supported. The explicit
+span mode additionally supports 273 PRBs with 17 full 16-PRB RBGs and one
+partial final RBG.
 """
 from __future__ import annotations
 
@@ -117,7 +119,9 @@ def decode_coupled_frozen_plans(
     B, U, RX, BS, TX, S, SC = h.shape
     if S not in (1, 14) or set(transmissions) != set(range(BS)):
         raise ValueError('Every BS must have a plan or an explicit silent cell')
+    from oran_scheduler.simulator.phase4_frequency_geometry import plan_sc_spans
     plans = {}
+    common_spans = None
     for bs in range(BS):
         plan = transmissions[bs]
         if not isinstance(plan, (FrozenTransmitPlan, SilentCell)):
@@ -125,12 +129,16 @@ def decode_coupled_frozen_plans(
         if plan.serving_cell_index != bs or plan.decision_tti != physical_tti:
             raise ValueError('Mixed cell/TTI transmission plans')
         if isinstance(plan, FrozenTransmitPlan):
-            if (plan.num_rbgs != 18 or plan.num_rbgs * plan.subcarriers_per_rbg != SC
+            spans = plan_sc_spans(plan)
+            if (plan.num_rbgs != 18 or spans[-1][1] != SC
                     or plan.num_rx_ant != RX or plan.num_tx_ant != TX
                     or not (0 <= plan.batch_index < B)
                     or any(u < 0 or u >= U for u in plan.candidate_ues)
                     or len(set(plan.candidate_ues)) != len(plan.candidate_ues)):
                 raise ValueError('Frozen plan channel geometry/UE mapping mismatch')
+            if common_spans is not None and spans != common_spans:
+                raise ValueError("Coupled cells cannot disagree about RBG frequency spans")
+            common_spans = spans
             plans[bs] = plan
     # One channel snapshot and one immutable plan set; evaluation order does
     # not change physical outcomes or the receiver interference covariance.
@@ -138,9 +146,9 @@ def decode_coupled_frozen_plans(
     for bs in sorted(plans):
         plan = plans[bs]
         sinrs = []
+        spans = plan_sc_spans(plan)
         for band in plan.bands:
-            start = band.rbg_index * plan.subcarriers_per_rbg
-            stop = start + plan.subcarriers_per_rbg
+            start, stop = spans[band.rbg_index]
             all_bs = h[
                 plan.batch_index, list(band.physical_ues), :, :, :, :, start:stop
             ].permute(0, 4, 5, 2, 1, 3).contiguous()
@@ -156,7 +164,7 @@ def decode_coupled_frozen_plans(
                 layer_h, band.precoder, plan.tx_power_w,
                 plan.noise_power_w, layer_cov,
             )
-            if (tuple(sinr.shape) != (S, plan.subcarriers_per_rbg,
+            if (tuple(sinr.shape) != (S, stop - start,
                                     len(band.layer_ue_position))
                     or not bool(torch.isfinite(sinr).all())
                     or bool((sinr < 0).any())):

@@ -161,8 +161,11 @@ class Phase4TrainingWorld:
                  require_radio_for_step: bool = True):
         if not isinstance(packet_world, Phase4PacketWorld) or not isinstance(grants, NRGrantAssembler):
             raise TypeError('Use Phase4PacketWorld and NRGrantAssembler')
-        if grants.bandwidth.num_rbgs != 18 or grants.bandwidth.num_prbs != 18:
-            raise ValueError('Round 3 PHY smoke is reduced-band (18 PRBs / 18 RBGs)')
+        if grants.bandwidth.num_rbgs != 18 or (
+            (grants.bandwidth.num_prbs, grants.bandwidth.rbg_size_prbs, grants.bandwidth.bwp_start_prb)
+            not in ((18, 1, 0), (273, 16, 0))
+        ):
+            raise ValueError('Phase IV requires 18x1 or 273 PRB / Type-0 16-PRB group geometry')
         if packet_world.num_ues != 40:
             raise ValueError('Phase IV full-pool environment requires 40 stable UE slots')
         if packet_world.feedback_delay_ttis > config.max_ack_delay_ttis:
