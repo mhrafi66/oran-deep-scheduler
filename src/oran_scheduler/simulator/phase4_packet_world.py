@@ -1,0 +1,520 @@
+"""Phase IV opt-in causal packet / stop-and-wait HARQ world (Round 1).
+
+This is a correctness-first alternative to the existing diagnostic queue/HARQ
+path.  It does not modify the original Nokia PPO or diagnostic modules.
+
+One local cell, one outstanding transport block per UE, one attempt outcome per
+TB, no soft combining.  Physical link adaptation is supplied externally.
+Private decode results never modify public packet state before the ACK/NACK
+becomes due.  All original packet bytes and ranges have immutable identities.
+
+Protocol: begin_tti(t, arrivals) -> read PublicCellObservation -> execute_tti(...).
+A new begin_tti publishes feedback from completed earlier transmissions.
+Do not expose world internals to a deployed actor; pass only the returned
+PublicCellObservation.  Event and ledger access are for accounting/training.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import random
+from typing import Callable, Mapping, Sequence
+
+from oran_scheduler.simulator.service_aware_traffic import (
+    FlowKey, FlowPacketArrival, QoSFlowSpec,
+)
+from oran_scheduler.simulator.service_aware_transmission import DownlinkTB
+
+
+@dataclass(frozen=True)
+class PacketOffer:
+    packet_id: int
+    origin_cell_id: int
+    ue_index: int
+    flow_id: str
+    five_qi: int
+    size_bytes: int
+    arrival_tti: int
+    deadline_tti: int | None
+    admitted: bool
+
+
+@dataclass(frozen=True)
+class PacketRange:
+    packet_id: int
+    start: int
+    end: int  # exclusive, original packet byte offsets
+
+    @property
+    def size_bytes(self) -> int:
+        return self.end - self.start
+
+
+@dataclass(frozen=True)
+class PacketEvent:
+    tti: int
+    packet_id: int
+    kind: str  # offered, overflow, confirmed_range, timely_completed, failed
+    original_size_bytes: int
+    start: int = 0
+    end: int = 0
+    decode_tti: int | None = None
+
+
+@dataclass(frozen=True)
+class PublicPacket:
+    packet_id: int
+    flow_id: str
+    original_size_bytes: int
+    confirmed_bytes: int
+    eligible_unsent_bytes: int
+    in_flight_unconfirmed_bytes: int
+    arrival_tti: int
+    deadline_tti: int | None
+    failed_original: bool
+
+
+@dataclass(frozen=True)
+class PublicFlow:
+    ue_index: int
+    flow_id: str
+    five_qi: int
+    backlog_bytes: int
+    eligible_unsent_bytes: int
+    in_flight_unconfirmed_bytes: int
+    packets: tuple[PublicPacket, ...]
+
+    @property
+    def key(self) -> FlowKey:
+        return self.ue_index, self.flow_id
+
+
+@dataclass(frozen=True)
+class PublicHARQ:
+    ue_index: int
+    attempts: int
+    max_transmissions: int
+    feedback_ready_tti: int
+    state: str  # awaiting_feedback or retransmit
+    payload_capacity_bytes: int
+    planned_flow_bytes: tuple[tuple[FlowKey, int], ...]
+
+
+@dataclass(frozen=True)
+class PublicCellObservation:
+    tti_index: int
+    flows: tuple[PublicFlow, ...]
+    harq: tuple[PublicHARQ, ...]
+    total_backlog_bytes: int
+    new_public_events: tuple[PacketEvent, ...]
+
+
+@dataclass(frozen=True)
+class PublicTTIExecution:
+    tti_index: int
+    scheduled_tb_count: int
+    scheduled_capacity_bytes: int
+    scheduled_original_payload_bytes: int
+    # Intentionally no decoded/success/BLER-outcome field.
+
+
+@dataclass(frozen=True)
+class PacketLedgerRow:
+    offer: PacketOffer
+    confirmed_bytes: int
+    timely_completion_ack_tti: int | None
+    final_decode_tti: int | None
+    failed_original_tti: int | None
+    late_completion_ack_tti: int | None
+
+
+@dataclass
+class _Packet:
+    offer: PacketOffer
+    confirmed_end: int = 0
+    reserved_end: int = 0
+    timely_completion_ack_tti: int | None = None
+    final_decode_tti: int | None = None
+    failed_original_tti: int | None = None
+    late_completion_ack_tti: int | None = None
+    dropped: bool = False
+
+
+@dataclass
+class _PendingTB:
+    ue: int
+    capacity: int
+    manifest: tuple[PacketRange, ...]
+    flow_plan: tuple[tuple[FlowKey, int], ...]
+    attempts: int
+    feedback_ready_tti: int
+    last_attempt_tti: int
+    decoded_private: bool
+    ready_retransmit: bool = False
+
+
+class Phase4PacketWorld:
+    """Owns ALL packet identities and one-UE-at-a-time HARQ for one cell.
+
+    The public observation is an immutable value snapshot.  An actor must not
+    reference `_packets`, `_pending`, the private RNG, or the world object.
+    """
+
+    def __init__(self, *, num_ues: int, flows: Sequence[QoSFlowSpec],
+                 origin_cell_id: int = 0, seed: int = 0,
+                 feedback_delay_ttis: int = 2, max_transmissions: int = 3):
+        for name, val, lower in (("num_ues", num_ues, 1),
+                                 ("origin_cell_id", origin_cell_id, 0),
+                                 ("seed", seed, 0),
+                                 ("feedback_delay_ttis", feedback_delay_ttis, 1),
+                                 ("max_transmissions", max_transmissions, 1)):
+            if type(val) is not int or val < lower:
+                raise ValueError(f"{name} must be an integer >= {lower}")
+        specs = tuple(flows)
+        if not specs:
+            raise ValueError("At least one flow is required")
+        self._specs: dict[FlowKey, QoSFlowSpec] = {}
+        for spec in specs:
+            if not isinstance(spec, QoSFlowSpec) or spec.ue_index >= num_ues:
+                raise ValueError("Invalid flow / UE")
+            if spec.key in self._specs:
+                raise ValueError("Duplicate flow key")
+            self._specs[spec.key] = spec
+        self.num_ues = num_ues
+        self.origin_cell_id = origin_cell_id
+        self.feedback_delay_ttis = feedback_delay_ttis
+        self.max_transmissions = max_transmissions
+        self._seed = seed
+        self.reset()
+
+    def reset(self, *, seed: int | None = None):
+        if seed is not None:
+            if type(seed) is not int or seed < 0:
+                raise ValueError("seed must be a nonnegative integer")
+            self._seed = seed
+        self._rng = random.Random(self._seed)
+        self._packets: dict[int, _Packet] = {}
+        self._by_flow: dict[FlowKey, list[int]] = {k: [] for k in self._specs}
+        self._pending: dict[int, _PendingTB] = {}
+        self._next_id = 0
+        self._last_executed_tti = -1
+        self._active_tti: int | None = None
+        self._events: list[PacketEvent] = []
+        self._new_events: list[PacketEvent] = []
+        self._observation: PublicCellObservation | None = None
+        self._attempt_count = self._ack_count = self._nack_count = 0
+
+    def _emit(self, event: PacketEvent):
+        self._events.append(event)
+        self._new_events.append(event)
+
+    def _unresolved(self, p: _Packet) -> bool:
+        return p.timely_completion_ack_tti is None and p.failed_original_tti is None
+
+    def _public_backlog(self, p: _Packet) -> int:
+        return 0 if p.dropped else p.offer.size_bytes - p.confirmed_end
+
+    def _has_pending_span(self, packet_id: int) -> bool:
+        return any(any(s.packet_id == packet_id for s in proc.manifest)
+                   for proc in self._pending.values())
+
+    def _release(self, proc: _PendingTB):
+        for span in proc.manifest:
+            p = self._packets[span.packet_id]
+            if p.reserved_end != span.end or p.confirmed_end != span.start:
+                raise AssertionError("HARQ reserved ranges diverged from original bytes")
+            p.reserved_end = p.confirmed_end
+
+    def _confirm(self, proc: _PendingTB, *, ack_tti: int):
+        for span in proc.manifest:
+            p = self._packets[span.packet_id]
+            if p.dropped or p.confirmed_end != span.start or p.reserved_end != span.end:
+                raise AssertionError("ACK manifest differs from reserved original bytes")
+            p.confirmed_end = span.end
+            p.reserved_end = span.end
+            self._emit(PacketEvent(ack_tti, span.packet_id, "confirmed_range",
+                                   p.offer.size_bytes, span.start, span.end,
+                                   proc.last_attempt_tti))
+            if p.confirmed_end == p.offer.size_bytes:
+                p.final_decode_tti = proc.last_attempt_tti
+                on_time = (p.offer.deadline_tti is None or
+                           proc.last_attempt_tti <= p.offer.deadline_tti)
+                if on_time and self._unresolved(p):
+                    p.timely_completion_ack_tti = ack_tti
+                    self._emit(PacketEvent(ack_tti, span.packet_id, "timely_completed",
+                                           p.offer.size_bytes, decode_tti=proc.last_attempt_tti))
+                elif not on_time and self._unresolved(p):
+                    self._fail(p, ack_tti)
+                if not on_time:
+                    p.late_completion_ack_tti = ack_tti
+        # Confirmed portions are known only now; pending record is removed by caller.
+
+    def _fail(self, p: _Packet, at_tti: int):
+        if not self._unresolved(p):
+            return
+        p.failed_original_tti = at_tti
+        self._emit(PacketEvent(at_tti, p.offer.packet_id, "failed",
+                               p.offer.size_bytes))
+        if self._specs[(p.offer.ue_index, p.offer.flow_id)].expiry_policy == "drop":
+            p.dropped = True
+
+    def _process_due_feedback(self, tti: int):
+        for ue, proc in tuple(sorted(self._pending.items())):
+            if proc.ready_retransmit or tti < proc.feedback_ready_tti:
+                continue
+            if proc.decoded_private:
+                self._confirm(proc, ack_tti=tti)
+                self._ack_count += 1
+                del self._pending[ue]
+            else:
+                self._nack_count += 1
+                expired = any(
+                    self._packets[s.packet_id].offer.deadline_tti is not None
+                    and tti > self._packets[s.packet_id].offer.deadline_tti
+                    and self._specs[(ue, self._packets[s.packet_id].offer.flow_id)].expiry_policy == "drop"
+                    for s in proc.manifest
+                )
+                if proc.attempts >= self.max_transmissions or expired:
+                    self._release(proc)
+                    del self._pending[ue]
+                else:
+                    proc.ready_retransmit = True
+
+    def _expire(self, tti: int):
+        for p in self._packets.values():
+            if (not p.offer.admitted or not self._unresolved(p)
+                    or p.offer.deadline_tti is None or tti <= p.offer.deadline_tti):
+                continue
+            # Do not infer the private decode result from an unresolved TB.
+            if self._has_pending_span(p.offer.packet_id):
+                continue
+            self._fail(p, tti)
+
+    def begin_tti(self, *, tti_index: int,
+                  arrivals: Sequence[FlowPacketArrival] = ()) -> PublicCellObservation:
+        if type(tti_index) is not int or tti_index != self._last_executed_tti + 1:
+            raise ValueError("Physical TTIs must be consecutive starting from zero")
+        if self._active_tti is not None:
+            raise RuntimeError("Cannot begin new TTI before executing the current TTI")
+        events = tuple(arrivals)
+        for e in events:
+            if not isinstance(e, FlowPacketArrival) or e.key not in self._specs:
+                raise ValueError("Invalid arrival; must match configured flow")
+        self._new_events = []
+        self._process_due_feedback(tti_index)
+        self._expire(tti_index)
+        for e in events:
+            spec = self._specs[e.key]
+            outstanding = sum(self._public_backlog(self._packets[i])
+                              for i in self._by_flow[e.key])
+            admitted = (spec.max_queue_bytes is None or
+                        outstanding + e.size_bytes <= spec.max_queue_bytes)
+            ident = self._next_id
+            self._next_id += 1
+            offer = PacketOffer(ident, self.origin_cell_id, e.ue_index,
+                                e.flow_id, spec.five_qi, e.size_bytes, tti_index,
+                                None if spec.pdb_ttis is None else tti_index + spec.pdb_ttis - 1,
+                                admitted)
+            p = _Packet(offer)
+            self._packets[ident] = p
+            self._by_flow[e.key].append(ident)
+            self._emit(PacketEvent(tti_index, ident, "offered", e.size_bytes))
+            if not admitted:
+                p.failed_original_tti = tti_index
+                p.dropped = True
+                self._emit(PacketEvent(tti_index, ident, "overflow", e.size_bytes))
+                self._emit(PacketEvent(tti_index, ident, "failed", e.size_bytes))
+        self._active_tti = tti_index
+        self._observation = self._build_observation(tti_index)
+        return self._observation
+
+    def _build_observation(self, tti: int) -> PublicCellObservation:
+        flow_views = []
+        for key, spec in self._specs.items():
+            packets = []
+            for ident in self._by_flow[key]:
+                p = self._packets[ident]
+                if p.dropped or p.confirmed_end == p.offer.size_bytes:
+                    continue
+                packets.append(PublicPacket(
+                    p.offer.packet_id, p.offer.flow_id, p.offer.size_bytes,
+                    p.confirmed_end, p.offer.size_bytes - p.reserved_end,
+                    p.reserved_end - p.confirmed_end,
+                    p.offer.arrival_tti, p.offer.deadline_tti,
+                    p.failed_original_tti is not None,
+                ))
+            flow_views.append(PublicFlow(
+                spec.ue_index, spec.flow_id, spec.five_qi,
+                sum(p.original_size_bytes - p.confirmed_bytes for p in packets),
+                sum(p.eligible_unsent_bytes for p in packets),
+                sum(p.in_flight_unconfirmed_bytes for p in packets),
+                tuple(packets),
+            ))
+        statuses = tuple(
+            PublicHARQ(ue, proc.attempts, self.max_transmissions,
+                       proc.feedback_ready_tti,
+                       "retransmit" if proc.ready_retransmit else "awaiting_feedback",
+                       proc.capacity, proc.flow_plan)
+            for ue, proc in sorted(self._pending.items())
+        )
+        return PublicCellObservation(
+            tti, tuple(flow_views), statuses,
+            sum(f.backlog_bytes for f in flow_views), tuple(self._new_events),
+        )
+
+    def _new_manifest(self, key: FlowKey, requested: int) -> tuple[PacketRange, ...]:
+        spans = []
+        remaining = requested
+        for ident in self._by_flow[key]:
+            p = self._packets[ident]
+            if p.dropped or p.confirmed_end == p.offer.size_bytes:
+                continue
+            available = p.offer.size_bytes - p.reserved_end
+            take = min(available, remaining)
+            if take:
+                spans.append(PacketRange(ident, p.reserved_end, p.reserved_end + take))
+                remaining -= take
+            if remaining == 0:
+                break
+        if remaining:
+            raise ValueError("Planned flow bytes exceed eligible unsent bytes")
+        return tuple(spans)
+
+    def execute_tti(self, *, transport_blocks: Sequence[DownlinkTB],
+                    planned_flow_bytes: Mapping[FlowKey, int]) -> PublicTTIExecution:
+        if self._active_tti is None:
+            raise RuntimeError("Call begin_tti first")
+        if not isinstance(planned_flow_bytes, Mapping):
+            raise TypeError("planned_flow_bytes must be a mapping")
+        if not isinstance(transport_blocks, (tuple, list)):
+            raise TypeError("transport_blocks must be a tuple or list")
+        by_ue: dict[int, DownlinkTB] = {}
+        for tb in transport_blocks:
+            if not isinstance(tb, DownlinkTB) or tb.ue_index >= self.num_ues:
+                raise ValueError("Invalid transport block")
+            if tb.ue_index in by_ue:
+                raise ValueError("Only one TB per UE per TTI is supported")
+            by_ue[tb.ue_index] = tb
+        plans: dict[int, dict[FlowKey, int]] = {}
+        for key, amount in planned_flow_bytes.items():
+            if key not in self._specs or type(amount) is not int or amount < 0:
+                raise ValueError("Invalid planned flow payload")
+            if amount:
+                plans.setdefault(key[0], {})[key] = amount
+        for ue, plan in plans.items():
+            if ue not in by_ue or sum(plan.values()) > by_ue[ue].payload_capacity_bytes:
+                raise ValueError("Planned flow payload exceeds TB capacity")
+        new_manifests: dict[int, tuple[PacketRange, ...]] = {}
+        for ue, tb in by_ue.items():
+            plan = tuple(sorted(plans.get(ue, {}).items()))
+            proc = self._pending.get(ue)
+            if proc:
+                if not proc.ready_retransmit:
+                    raise ValueError("UE waiting for HARQ feedback")
+                if tb.payload_capacity_bytes != proc.capacity or plan != proc.flow_plan:
+                    raise ValueError("Retransmission must preserve capacity and exact flow payload")
+            else:
+                spans = tuple(span for key, amount in plan
+                              for span in self._new_manifest(key, amount))
+                new_manifests[ue] = spans
+        # All validation above precedes ALL reservations and random draws.
+        for ue, spans in new_manifests.items():
+            for span in spans:
+                p = self._packets[span.packet_id]
+                if p.reserved_end != span.start:
+                    raise AssertionError("Manifest overlaps existing packet reservation")
+                p.reserved_end = span.end
+        scheduled = original_payload = 0
+        tti = self._active_tti
+        for tb in transport_blocks:
+            scheduled += tb.payload_capacity_bytes
+            success_private = self._rng.random() >= tb.tbler
+            proc = self._pending.get(tb.ue_index)
+            if proc:
+                proc.attempts += 1
+                proc.feedback_ready_tti = tti + self.feedback_delay_ttis
+                proc.last_attempt_tti = tti
+                proc.decoded_private = success_private
+                proc.ready_retransmit = False
+                original_payload += sum(s.size_bytes for s in proc.manifest)
+            elif new_manifests[tb.ue_index]:
+                manifest = new_manifests[tb.ue_index]
+                original_payload += sum(s.size_bytes for s in manifest)
+                self._pending[tb.ue_index] = _PendingTB(
+                    tb.ue_index, tb.payload_capacity_bytes, manifest,
+                    tuple(sorted(plans.get(tb.ue_index, {}).items())),
+                    1, tti + self.feedback_delay_ttis, tti,
+                    success_private)
+            self._attempt_count += 1
+        self._last_executed_tti = tti
+        self._active_tti = None
+        return PublicTTIExecution(tti, len(transport_blocks), scheduled, original_payload)
+
+    def records(self) -> tuple[PacketLedgerRow, ...]:
+        """Publicly confirmed ledger only; no latent TB success flags."""
+        return tuple(PacketLedgerRow(p.offer, p.confirmed_end,
+                                     p.timely_completion_ack_tti, p.final_decode_tti,
+                                     p.failed_original_tti, p.late_completion_ack_tti)
+                     for p in self._packets.values())
+
+    def events(self) -> tuple[PacketEvent, ...]:
+        return tuple(self._events)
+
+    def totals(self) -> dict[str, int]:
+        rows = self.records()
+        offered = sum(r.offer.size_bytes for r in rows)
+        timely = sum(r.offer.size_bytes for r in rows
+                     if r.timely_completion_ack_tti is not None)
+        failed = sum(r.offer.size_bytes for r in rows
+                     if r.failed_original_tti is not None)
+        unresolved = sum(r.offer.size_bytes for r in rows
+                         if r.timely_completion_ack_tti is None
+                         and r.failed_original_tti is None)
+        if offered != timely + failed + unresolved:
+            raise AssertionError("Original demand ledger is not reconciled")
+        return dict(offered_original_bytes=offered, timely_original_bytes=timely,
+                    failed_original_bytes=failed, unresolved_original_bytes=unresolved,
+                    acknowledged_unique_bytes=sum(r.confirmed_bytes for r in rows),
+                    attempts=self._attempt_count, acks=self._ack_count,
+                    nacks=self._nack_count, pending_harq=len(self._pending))
+
+
+class Phase4PacketCellRunner:
+    """Thin integration of the causal packet world with existing NR grant sizing.
+
+    Policy and link callbacks receive PublicCellObservation, NOT world state.
+    A future Phase IV PPO environment will use this same finalization route.
+    """
+
+    def __init__(self, *, world: Phase4PacketWorld, grants, policy: Callable,
+                 link_provider: Callable, flow_packer: Callable | None = None):
+        from oran_scheduler.simulator.service_aware_nr_grants import NRGrantAssembler
+        if not isinstance(world, Phase4PacketWorld) or not isinstance(grants, NRGrantAssembler):
+            raise TypeError("world and grants must be Phase4PacketWorld and NRGrantAssembler")
+        for callback in (policy, link_provider):
+            if not callable(callback):
+                raise TypeError("policy/link_provider must be callable")
+        self.world = world
+        self.grants = grants
+        self.policy = policy
+        self.link_provider = link_provider
+        self.flow_packer = flow_packer
+
+    def step(self, *, tti_index: int, arrivals: Sequence[FlowPacketArrival] = ()):
+        from oran_scheduler.simulator.service_aware_downlink import DownlinkSchedulingDecision
+        observation = self.world.begin_tti(tti_index=tti_index, arrivals=arrivals)
+        decision = self.policy(observation)
+        if not isinstance(decision, DownlinkSchedulingDecision):
+            raise TypeError("Policy must return DownlinkSchedulingDecision")
+        links = self.link_provider(observation, decision)
+        tbs = self.grants.build(allocation=decision.allocation,
+                                queue_ue_by_candidate=decision.queue_ue_by_candidate,
+                                whole_links=links)
+        if decision.planned_flow_bytes is not None:
+            planned = decision.planned_flow_bytes
+        elif self.flow_packer is not None:
+            planned = self.flow_packer(observation, decision, tbs)
+        else:
+            raise ValueError("No packet-flow plan provided")
+        execution = self.world.execute_tti(transport_blocks=tbs,
+                                            planned_flow_bytes=planned)
+        return observation, execution
