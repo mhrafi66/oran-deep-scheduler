@@ -95,7 +95,7 @@ class RadioPayload:
     scores: torch.Tensor
 
 
-def run_real_sionna(device):
+def run_real_sionna(device, *, phase4_causal=False):
     if not torch.cuda.is_available() and str(device).startswith('cuda'):
         raise RuntimeError('This mode must run on an allocated GPU compute node')
     from sionna.phy.constants import BOLTZMANN_CONSTANT
@@ -110,6 +110,11 @@ def run_real_sionna(device):
     from oran_scheduler.phy.rate import RateConfig
     from oran_scheduler.phy.schedule_evaluator import evaluate_cell_allocation
     from oran_scheduler.simulator.service_aware_whole_grant_phy import FinalAllocationSINRCapture
+    if phase4_causal:
+        from oran_scheduler.simulator.phase4_causal_phy import (
+            freeze_transmitter_from_report, decode_frozen_plan,
+            finalize_causal_whole_grant_links,
+        )
 
     with torch.no_grad():
         topo_config=TopologyConfig(batch_size=1,num_rings=1,num_ut_per_sector=1,
@@ -142,6 +147,9 @@ def run_real_sionna(device):
         power=dbm_to_watt(44.0,precision=channel_config.precision,device=device)/channel_config.num_subcarriers
         noise=torch.as_tensor(BOLTZMANN_CONSTANT*294.0*channel_config.subcarrier_spacing_hz,
                               dtype=torch.float32,device=device)
+        # Scalars are fixed system parameters, not measurements of current H.
+        power_scalar = float(power.detach().to(device='cpu').item())
+        noise_scalar = float(noise.detach().to(device='cpu').item())
         la=LinkAdaptationConfig(device=device)
         rate=RateConfig(device=device)
         capture=FinalAllocationSINRCapture()
@@ -175,6 +183,42 @@ def run_real_sionna(device):
         def current_link(qos,decision,h,published):
             phy_seen.append(qos.tti_index)
             csi=published.report.payload.csi
+            if phase4_causal:
+                frozen=freeze_transmitter_from_report(
+                    allocation=decision.allocation, candidate_ues=candidate,
+                    reported_csi=csi, report_tti=published.report_tti,
+                    decision_tti=qos.tti_index, subcarriers_per_rbg=12,
+                    serving_cell_index=cell, tx_power_w=power_scalar,
+                    noise_power_w=noise_scalar, tti_duration_s=0.0005,
+                )
+                actual=decode_frozen_plan(
+                    frozen,current_h_freq=h,physical_tti=qos.tti_index,
+                )
+                links=finalize_causal_whole_grant_links(plan=frozen,outcome=actual,config=la)
+                if qos.tti_index == 1:
+                    # Counterfactual hidden physical channel: identical public
+                    # report and frozen W/MCS, different actual receive SINR.
+                    changed_h=h.clone()
+                    changed_h[0,candidate[0],:,cell,:,0,:] *= 0.1
+                    altered=decode_frozen_plan(
+                        frozen,current_h_freq=changed_h,physical_tti=qos.tti_index,
+                    )
+                    altered_links=finalize_causal_whole_grant_links(
+                        plan=frozen,outcome=altered,config=la,
+                    )
+                    assert links.keys()==altered_links.keys()
+                    for k in links:
+                        assert links[k].mcs_index==altered_links[k].mcs_index
+                        assert links[k].assigned_rbgs==altered_links[k].assigned_rbgs
+                        assert links[k].num_layers==altered_links[k].num_layers
+                    assert any(
+                        bool((x != y).any())
+                        for x,y in zip(actual.band_sinrs,altered.band_sinrs)
+                    ), 'Hidden H perturbation failed to change actual SINR'
+                    print('PHASE4_ROUND2_HIDDEN_H_TX_MCS_INVARIANCE_PASS')
+                return links
+            # Historical Task-7 diagnostic: intentionally left unchanged;
+            # THIS LEGACY BRANCH DOES NOT SATISFY Phase-IV causal MCS/RZF.
             evaluate_cell_allocation(
                 allocation=decision.allocation,
                 candidate_global_ue_indices=candidate,
@@ -205,16 +249,19 @@ def run_real_sionna(device):
         print('REAL_SIONNA_CHANNEL_MAX_CHANGE:',change)
         print('REAL_SIONNA_CAUSAL_REPORT_TIMELINE:',reports)
         print('DELIVERED_BYTES:',report.delivered_bytes,'REMAINING:',report.final_backlog_bytes)
-        print('SERVICE_AWARE_TASK7_REAL_SIONNA_PASS')
+        print('PHASE4_ROUND2_CAUSAL_SIONNA_PASS' if phase4_causal else 'SERVICE_AWARE_TASK7_REAL_SIONNA_PASS')
 
 
 def main():
     p=argparse.ArgumentParser()
     p.add_argument('--real-sionna',action='store_true')
     p.add_argument('--device',default='cuda:0')
+    p.add_argument('--phase4-causal',action='store_true',help='Opt-in report-based RZF and MCS, actual-H decoding')
     args=p.parse_args()
+    if args.phase4_causal and not args.real_sionna:
+        p.error('--phase4-causal requires --real-sionna')
     if args.real_sionna:
-        run_real_sionna(args.device)
+        run_real_sionna(args.device,phase4_causal=args.phase4_causal)
     else:
         run_component()
 
