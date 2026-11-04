@@ -163,3 +163,21 @@ def test_report_can_be_older_than_current_physical_tti():
         serving_cell_index=0,tx_power_w=2.0,noise_power_w=0.1)
     assert p.decision_tti - p.report_tti == 8
     assert len(cp.decode_frozen_plan(p,current_h_freq=h,physical_tti=8).band_sinrs)==2
+
+
+def test_forced_retransmission_mcs_overrides_current_predicted_sinr():
+    allocation, candidates, csi, true = setup_two_users()
+    plan = make_plan(allocation, candidates, csi)
+    actual = cp.decode_frozen_plan(plan, current_h_freq=true, physical_tti=1)
+    standard = cp.finalize_causal_whole_grant_links(
+        plan=plan, outcome=actual, config=CFG, link_blocks_factory=fake_blocks)
+    forced = cp.finalize_causal_whole_grant_links(
+        plan=plan, outcome=actual, config=CFG, link_blocks_factory=fake_blocks,
+        forced_mcs_by_candidate={0: 0, 1: 27})
+    assert forced[0].mcs_index == 0 and forced[1].mcs_index == 27
+    assert forced[0].assigned_rbgs == standard[0].assigned_rbgs
+    assert forced[0].tbler != standard[0].tbler
+    with pytest.raises(ValueError, match='Forced HARQ MCS'):
+        cp.finalize_causal_whole_grant_links(
+            plan=plan, outcome=actual, config=CFG,
+            link_blocks_factory=fake_blocks, forced_mcs_by_candidate={9: 3})

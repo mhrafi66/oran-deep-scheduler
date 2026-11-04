@@ -97,6 +97,9 @@ class PublicHARQ:
     state: str  # awaiting_feedback or retransmit
     payload_capacity_bytes: int
     planned_flow_bytes: tuple[tuple[FlowKey, int], ...]
+    # Manifest is public: the transmitter knows the exact byte ranges it sent.
+    # It does NOT include the hidden decode result.
+    reserved_ranges: tuple[PacketRange, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -106,6 +109,8 @@ class PublicCellObservation:
     harq: tuple[PublicHARQ, ...]
     total_backlog_bytes: int
     new_public_events: tuple[PacketEvent, ...]
+    # Public HARQ feedback identifiers, emitted only when feedback matures.
+    nack_ues: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -200,6 +205,7 @@ class Phase4PacketWorld:
         self._active_tti: int | None = None
         self._events: list[PacketEvent] = []
         self._new_events: list[PacketEvent] = []
+        self._new_nack_ues: list[int] = []
         self._observation: PublicCellObservation | None = None
         self._attempt_count = self._ack_count = self._nack_count = 0
 
@@ -259,7 +265,20 @@ class Phase4PacketWorld:
 
     def _process_due_feedback(self, tti: int):
         for ue, proc in tuple(sorted(self._pending.items())):
-            if proc.ready_retransmit or tti < proc.feedback_ready_tti:
+            if proc.ready_retransmit:
+                # A public NACK already arrived. The actor may skip a retry,
+                # but that must NEVER keep an expired packet unresolved forever.
+                # This decision uses public deadline/state, not private decode.
+                expiry_now = any(
+                    self._packets[s.packet_id].offer.deadline_tti is not None
+                    and tti > self._packets[s.packet_id].offer.deadline_tti
+                    for s in proc.manifest
+                )
+                if expiry_now:
+                    self._release(proc)
+                    del self._pending[ue]
+                continue
+            if tti < proc.feedback_ready_tti:
                 continue
             if proc.decoded_private:
                 self._confirm(proc, ack_tti=tti)
@@ -267,6 +286,7 @@ class Phase4PacketWorld:
                 del self._pending[ue]
             else:
                 self._nack_count += 1
+                self._new_nack_ues.append(ue)
                 expired = any(
                     self._packets[s.packet_id].offer.deadline_tti is not None
                     and tti > self._packets[s.packet_id].offer.deadline_tti
@@ -300,6 +320,7 @@ class Phase4PacketWorld:
             if not isinstance(e, FlowPacketArrival) or e.key not in self._specs:
                 raise ValueError("Invalid arrival; must match configured flow")
         self._new_events = []
+        self._new_nack_ues = []
         self._process_due_feedback(tti_index)
         self._expire(tti_index)
         for e in events:
@@ -353,12 +374,13 @@ class Phase4PacketWorld:
             PublicHARQ(ue, proc.attempts, self.max_transmissions,
                        proc.feedback_ready_tti,
                        "retransmit" if proc.ready_retransmit else "awaiting_feedback",
-                       proc.capacity, proc.flow_plan)
+                       proc.capacity, proc.flow_plan, proc.manifest)
             for ue, proc in sorted(self._pending.items())
         )
         return PublicCellObservation(
             tti, tuple(flow_views), statuses,
             sum(f.backlog_bytes for f in flow_views), tuple(self._new_events),
+            tuple(self._new_nack_ues),
         )
 
     def _new_manifest(self, key: FlowKey, requested: int) -> tuple[PacketRange, ...]:

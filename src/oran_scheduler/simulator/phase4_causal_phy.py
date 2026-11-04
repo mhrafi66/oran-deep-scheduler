@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from math import isfinite
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 import torch
 
@@ -295,6 +295,7 @@ def finalize_causal_whole_grant_links(
     *, plan: FrozenTransmitPlan, outcome: ActualGrantSINR,
     config: Any,
     link_blocks_factory: Callable[[Any], tuple[Any, Any]] | None = None,
+    forced_mcs_by_candidate: Mapping[int, int] | None = None,
 ) -> dict[int, WholeGrantLink]:
     """Run ILLA on *predicted* SINR and PHYAbstraction on *actual* SINR.
 
@@ -302,6 +303,10 @@ def finalize_causal_whole_grant_links(
     production default uses the repository's Sionna LA blocks unchanged.
     """
     candidate_data = _per_ue_sinr(plan, outcome, num_slot_ofdm_symbols=config.num_slot_ofdm_symbols)
+    forced = {} if forced_mcs_by_candidate is None else dict(forced_mcs_by_candidate)
+    if any(type(k) is not int or k not in candidate_data or type(v) is not int
+           or not 0 <= v <= 27 for k, v in forced.items()):
+        raise ValueError('Forced HARQ MCS must map scheduled candidate to NR table-2 MCS 0..27')
     if not candidate_data:
         return {}
     if link_blocks_factory is None:
@@ -319,6 +324,15 @@ def finalize_causal_whole_grant_links(
             sinr=predicted, mcs_table_index=config.mcs_table_index,
             mcs_category=config.mcs_category, return_lowest_available_mcs=True,
         )
+        # HARQ retransmissions retain the original coding/TBS configuration.
+        # A reported CSI update may alter the transmit beam, but it must not
+        # silently reselect the MCS of the pending coded transport block.
+        if forced:
+            flat = mcs.reshape(-1).clone()
+            for item_index, (candidate, _pred, _actual, _rbgs) in enumerate(items):
+                if candidate in forced:
+                    flat[item_index] = forced[candidate]
+            mcs = flat.reshape_as(mcs)
         _, _, _, tbler, _ = phy(
             mcs_index=mcs, sinr=actual, mcs_table_index=config.mcs_table_index,
             mcs_category=config.mcs_category,
