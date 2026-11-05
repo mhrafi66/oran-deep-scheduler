@@ -113,8 +113,9 @@ def from_phase4(tensors: Phase4CausalTensors, candidate_ids: Sequence[int]) -> R
     if len(ids) != len(set(ids)) or any(not bool(tensors.ue_valid[x]) for x in ids):
         raise ValueError('Shortlist contains duplicate or nonadmitted user')
     ids += (-1,) * (K-len(ids))
-    indices = torch.as_tensor([max(x,0) for x in ids], dtype=torch.long)
-    valid = torch.as_tensor([x>=0 for x in ids], dtype=torch.bool)
+    device = tensors.ue.device
+    indices = torch.as_tensor([max(x,0) for x in ids], dtype=torch.long, device=device)
+    valid = torch.as_tensor([x>=0 for x in ids], dtype=torch.bool, device=device)
     def rows(t: torch.Tensor):
         v = t.index_select(0,indices).clone()
         return v.masked_fill((~valid).reshape(K,*([1]*(v.ndim-1))),0)
@@ -129,7 +130,7 @@ def from_phase4(tensors: Phase4CausalTensors, candidate_ids: Sequence[int]) -> R
     # pair [RBG, full UE, full UE, channels]
     pair = tensors.pair.index_select(1,indices).index_select(2,indices).clone()
     pair = pair.masked_fill(~(valid[:,None] & valid[None,:])[None,:,:,None],0.)
-    ranks = torch.zeros(K,dtype=torch.long)
+    ranks = torch.zeros(K,dtype=torch.long,device=device)
     for i, is_valid in enumerate(valid.tolist()):
         if is_valid:
             # This is RI from the published report, not a rank calculated from true H.

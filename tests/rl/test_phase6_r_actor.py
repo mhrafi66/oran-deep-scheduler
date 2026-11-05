@@ -264,3 +264,39 @@ def test_rank_stream_sum_and_full_actor_on_device(device):
     grads=[p.grad for p in model.parameters() if p.grad is not None]
     assert grads and all(bool(torch.isfinite(g).all()) for g in grads)
     assert sum(float(g.abs().sum()) for g in grads)>0
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+def test_from_phase4_gathers_full_pool_on_target_device(device):
+    """Full-pool CUDA gather must preserve tensor device throughout."""
+    if device.startswith("cuda") and not torch.cuda.is_available():
+        pytest.skip("Requires allocated CUDA GPU")
+
+    raw = fullpool()
+    fields = (
+        "ue", "packet", "packet_valid", "history",
+        "history_valid", "edge", "edge_valid", "pair",
+        "rbg", "global_features", "prefix",
+        "ue_valid", "eligible",
+    )
+
+    full = replace(
+        raw,
+        **{name: getattr(raw, name).to(device) for name in fields}
+    )
+
+    observation = from_phase4(full, (0, 2, 5))
+    observation.validate()
+
+    assert observation.ue.device == torch.device(device)
+    assert observation.ranks.device == torch.device(device)
+    assert observation.ue_valid.device == torch.device(device)
+    assert observation.pair.device == torch.device(device)
+    assert observation.candidate_ids[:3] == (0, 2, 5)
+    assert observation.ranks[:3].tolist() == [1, 2, 1]
+
+    model = actor().to(device)
+    trace = model(observation, greedy=True)
+
+    assert trace.actions.device == torch.device(device)
+    assert trace.legal_masks.device == torch.device(device)
