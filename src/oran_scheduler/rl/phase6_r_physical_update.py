@@ -10,6 +10,7 @@ This is a learning-pipeline smoke test, not evidence of improved policy quality.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from copy import deepcopy
 from time import perf_counter
 import math
 
@@ -68,6 +69,8 @@ def update_once_from_physical_minibatch(
     entropy_coefficient: float = .001,
     kl_limit_per_cell: float = .02,
     critic_pairs: tuple[tuple[int, int], ...] | None = None,
+    actor_optimizer: torch.optim.Optimizer | None = None,
+    critic_optimizer: torch.optim.Optimizer | None = None,
 ) -> RPhysicalPPOFirstUpdate:
     """Perform one *real* parameter update, rollback on any failed invariant.
 
@@ -116,12 +119,31 @@ def update_once_from_physical_minibatch(
     if next(actor.parameters()).dtype != torch.float32 or next(critic.parameters()).dtype != torch.float32:
         raise ValueError('Full-precision float32 update required')
 
+    # Backwards-compatible: Slice 5E1 callers create temporary Adam optimizers.
+    # Iterative training supplies persistent optimizers across fresh rollouts.
+    def validate_optimizer(opt, module, lr, label):
+        if opt is None:
+            return torch.optim.Adam(module.parameters(), lr=lr)
+        if not isinstance(opt, torch.optim.Adam):
+            raise TypeError(f'{label} optimizer must be Adam')
+        params = [p for group in opt.param_groups for p in group['params']]
+        actual = list(module.parameters())
+        if len(params) != len(actual) or any(x is not y for x, y in zip(params, actual)):
+            raise ValueError(f'{label} optimizer is not attached to the supplied model')
+        if any(not math.isclose(group['lr'], lr, rel_tol=1e-9, abs_tol=0)
+               for group in opt.param_groups):
+            raise ValueError(f'{label} optimizer LR differs from requested LR')
+        return opt
+
+    actor_optimizer = validate_optimizer(actor_optimizer, actor, actor_lr, 'Actor')
+    critic_optimizer = validate_optimizer(critic_optimizer, critic, critic_lr, 'Critic')
     original_actor = _snapshot(actor)
     original_critic = _snapshot(critic)
+    # Roll back Adam moments and step counters as well as weights on failure.
+    original_actor_adam = deepcopy(actor_optimizer.state_dict())
+    original_critic_adam = deepcopy(critic_optimizer.state_dict())
     started = perf_counter()
     try:
-        actor_optimizer = torch.optim.Adam(actor.parameters(), lr=actor_lr)
-        critic_optimizer = torch.optim.Adam(critic.parameters(), lr=critic_lr)
         actor.zero_grad(set_to_none=True)
         critic.zero_grad(set_to_none=True)
 
@@ -215,6 +237,8 @@ def update_once_from_physical_minibatch(
         # Fail closed: this function is atomic with respect to network weights.
         actor.load_state_dict(original_actor)
         critic.load_state_dict(original_critic)
+        actor_optimizer.load_state_dict(original_actor_adam)
+        critic_optimizer.load_state_dict(original_critic_adam)
         actor.zero_grad(set_to_none=True)
         critic.zero_grad(set_to_none=True)
         raise
