@@ -73,7 +73,7 @@ def x_public_aux_from_state(*,state,obs,reported_rates,rate_source:str,
     result.validate(obs)
     # By construction, the public EDF snapshot and the same normalized tensor
     # builder must agree about the first four real packets.
-    if any(bool(obs.packet_valid[p].sum()) != min(4,len(by_ue[u]))
+    if any(int(obs.packet_valid[p].sum().item()) != min(4,len(by_ue[u]))
            for p,u in enumerate(obs.candidate_ids) if u>=0):
         raise ValueError('X raw packet EDF order diverged from causal tensor window')
     return result
