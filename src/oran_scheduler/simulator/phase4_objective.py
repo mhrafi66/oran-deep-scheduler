@@ -250,6 +250,32 @@ class Phase4DualController:
         self.version = 0
         self._used_cohort_ids: set[tuple[int, str]] = set()
 
+    def initialize_frozen(self, prices, *, version: int = 0) -> None:
+        """Load externally checkpointed per-cell prices BEFORE a world reset.
+
+        A fresh one-cell controller belongs to each physical cell.  Its world
+        takes a snapshot at reset and rejects any later version change. This
+        method is intentionally one-shot: the training driver cannot quietly
+        replace prices during an open physical cohort.
+        """
+        if self.version != 0 or self._used_cohort_ids or getattr(self, '_initialized_external', False):
+            raise RuntimeError('Frozen prices may only be initialized once on a fresh controller')
+        if type(version) is not int or version < 0:
+            raise ValueError('Dual version must be a nonnegative integer')
+        if len(prices) != self.num_cells:
+            raise ValueError('External duals must include exactly one row per physical cell')
+        copied = []
+        for row in prices:
+            if len(row) != self.num_ues + 3:
+                raise ValueError('Expected 40 user and three class price components')
+            if any(not isinstance(x, (float, int)) or isinstance(x, bool)
+                   or not isfinite(x) or not 0. <= x <= self.maximum for x in row):
+                raise ValueError('Frozen duals must be finite and within [0,maximum]')
+            copied.append([float(x) for x in row])
+        self._lambda = copied
+        self.version = version
+        self._initialized_external = True
+
     def snapshot(self) -> tuple[tuple[float, ...], ...]:
         return tuple(tuple(values) for values in self._lambda)
 

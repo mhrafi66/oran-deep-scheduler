@@ -46,7 +46,8 @@ def portfolio_shortlist(architecture: str, candidate_ids=(0, 1)) -> tuple[int, .
 @torch.no_grad()
 def evaluate_portfolio(*,arch,actor,seed,active_cells,packet_bytes,H,report,rates,power,noise,
                        greedy=True,record_evidence=False,return_trajectory=False,
-                       capture_w_value_frames=False):
+                       capture_w_value_frames=False, frozen_service_duals=None,
+                       service_dual_version=0):
     if capture_w_value_frames and (arch != 'W' or not return_trajectory):
         raise ValueError('Training-only W value capture requires W physical trajectory return')
     value_frames=[]
@@ -54,6 +55,17 @@ def evaluate_portfolio(*,arch,actor,seed,active_cells,packet_bytes,H,report,rate
     clock=Phase4CohortConfig(injection_ttis=5,max_deadline_ttis=4,max_ack_delay_ttis=2)
     network,cells=make_network(seed,active_cells,report,power,noise,clock,device,
                                 align_grant_re=True,zero_prices=True)
+    # Preserve Phase IV's 40 user + 3 class prices in the PUBLIC actor/critic
+    # observation for the entire physical cohort. A new simulator is created
+    # per episode; no prices change after network.reset().
+    if frozen_service_duals is not None:
+        frozen = torch.as_tensor(frozen_service_duals, dtype=torch.float64, device='cpu')
+        if (frozen.shape != (21, 43) or not bool(torch.isfinite(frozen).all())
+                or bool((frozen < 0).any()) or bool((frozen > 20).any())):
+            raise ValueError('Expected bounded 21-cell by 43-service-cost frozen duals')
+        for cid in range(21):
+            cells[cid].world.dual.initialize_frozen(
+                [frozen[cid].tolist()], version=service_dual_version)
     offer=lambda:tuple(FlowPacketArrival(u,'critical',packet_bytes) for u in (0,1))
     network.reset(initial_arrivals={cid:offer() for cid in range(active_cells)})
     if capture_w_value_frames:
@@ -151,14 +163,16 @@ def evaluate_portfolio(*,arch,actor,seed,active_cells,packet_bytes,H,report,rate
     if collector is not None:
         trajectory=collector.freeze(require_terminal=True)
         feedback=trajectory.physical_feedback  # [T,21,1+43], real barrier output
-        # This smoke deliberately fixes lambda=0 (zero_prices=True): do not
-        # confuse this diagnostic target with a trained dual-weighted target.
-        returns=completed_cohort_targets(
-            trajectory,torch.zeros(21,43,dtype=torch.float64))
+        # The CLI smoke retains zero prices; the opt-in training driver passes
+        # a frozen, published 43-price vector per cell for the whole cohort.
+        return_duals = (torch.zeros(21,43,dtype=torch.float64)
+                        if frozen_service_duals is None else frozen)
+        returns=completed_cohort_targets(trajectory,return_duals)
         assert_original_packet_reward_reconciles(returns,timely)
         evidence={
             'complete_cohort_return_target_validated':True,
-            'return_target_duals':'zero (diagnostic smoke only)',
+            'return_target_duals':('zero (diagnostic smoke only)' if frozen_service_duals is None
+                                  else f'frozen-physical-duals-version-{service_dual_version}'),
             'world_return_tti0_zero_duals':float(returns.world_returns[0]),
             'raw_world_reward_sum':float(returns.feedback[:,:,0].sum()),
             'physical_feedback_shape':list(feedback.shape),
