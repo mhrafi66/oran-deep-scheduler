@@ -1,0 +1,15 @@
+{
+  "kind": "additive_overlay",
+  "source_corrected_repo": "ORAN_CORRECTED_FULL_SOURCE_20261109_185932.zip",
+  "version": "v0.3",
+  "cpu_tests": "70 passed, 2 skipped",
+  "cpu_torch": "2.10.0+cpu",
+  "real_sionna_gpu_executed": false,
+  "full_scale_trainable": false,
+  "main_changes": [
+    "complete X native inference trace and physical bridge",
+    "T mandatory retry subset conditioning",
+    "unified full world/PHY adapter for all five",
+    "common 21-BS real Sionna inference smoke entrypoint"
+  ]
+}

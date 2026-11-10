@@ -1,0 +1,14 @@
+{
+  "version": "v0.4",
+  "parent": "v0.3 + W CUDA rank hotfix",
+  "local_cpu_verification": "88 passed, 3 skipped",
+  "local_gpu_verification": false,
+  "full_training_ready": false,
+  "new_files": [
+    "src/oran_scheduler/rl/portfolio/learning_core.py",
+    "src/oran_scheduler/rl/portfolio/replay.py",
+    "tests/portfolio/test_learning_core.py",
+    "tests/portfolio/test_replay_learning.py",
+    "scripts/run_phase4_portfolio_learning_acceptance.py"
+  ]
+}

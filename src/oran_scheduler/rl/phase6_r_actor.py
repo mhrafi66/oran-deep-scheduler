@@ -273,6 +273,7 @@ class RRelationalActor(nn.Module):
         open_band=(obs.rbg[:,2] > .5) & ~stopped & (used.sum(-1)<STAGES)
         slots=(used.to(obs.ranks.dtype) * obs.ranks.unsqueeze(0)).sum(dim=-1)
         legal_ues=(obs.ue_valid & obs.eligible)[None,:] & ~used
+        legal_ues &= obs.edge_valid.transpose(0, 1)
         legal_ues &= open_band[:,None]
         legal_ues &= ((slots[:,None]+obs.ranks[None,:])<=16)
         # STOP is always legal and becomes the only legal action after closure.

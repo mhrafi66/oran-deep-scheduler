@@ -54,7 +54,9 @@ class JointWorldTransition:
 
 
 class Phase4JointWorld:
-    def __init__(self, cells: Mapping[int, LocalCell]):
+    def __init__(self, cells: Mapping[int, LocalCell], *, align_grant_re: bool = False):
+        self.align_grant_re = align_grant_re
+        self.post_decode_observer = None
         if not cells or set(cells) != set(range(len(cells))):
             raise ValueError('Provide one local scheduler for every contiguous physical cell index')
         for cid, spec in cells.items():
@@ -191,7 +193,13 @@ class Phase4JointWorld:
                 plan=tx, outcome=received[cid],
                 config=self.cells[cid].link_adaptation_config,
                 forced_mcs_by_candidate=forced,
+                **({'grant_data_re_per_prb': self.cells[cid].world.grants.region.data_re_per_prb}
+                   if self.align_grant_re else {}),
             )
+        if self.post_decode_observer is not None:
+            for cid, tx in transmissions.items():
+                if isinstance(tx, FrozenTransmitPlan):
+                    self.post_decode_observer(cid, tx, received[cid], links[cid], self.cells[cid].world.state.retry_reservations)
         # Pre-computed from one shared H, these links cannot depend on the
         # sequential packet-world commit order. Never expose partial results.
         original = {cid: self.cells[cid].world.link_provider for cid in cells}

@@ -310,6 +310,7 @@ def finalize_causal_whole_grant_links(
     config: Any,
     link_blocks_factory: Callable[[Any], tuple[Any, Any]] | None = None,
     forced_mcs_by_candidate: Mapping[int, int] | None = None,
+    grant_data_re_per_prb: int | None = None,
 ) -> dict[int, WholeGrantLink]:
     """Run ILLA on *predicted* SINR and PHYAbstraction on *actual* SINR.
 
@@ -317,6 +318,16 @@ def finalize_causal_whole_grant_links(
     production default uses the repository's Sionna LA blocks unchanged.
     """
     candidate_data = _per_ue_sinr(plan, outcome, num_slot_ofdm_symbols=config.num_slot_ofdm_symbols)
+    if grant_data_re_per_prb is not None:
+        # Explicit stationary, normal-slot grant. A varying symbol grid needs
+        # the actual DMRS/data-RE mask, not this representative-symbol slice.
+        if (grant_data_re_per_prb != 156 or config.num_slot_ofdm_symbols != 14
+                or any(b.shape[0] != 1 for b in outcome.band_sinrs)
+                or any(p.shape[1] % 12 for p, _, _ in candidate_data.values())):
+            raise ValueError('Expected stationary 14-symbol grid with 156 data RE/PRB')
+        data_symbols = grant_data_re_per_prb // 12
+        candidate_data = {u: (p[:data_symbols], a[:data_symbols], bands)
+                          for u, (p, a, bands) in candidate_data.items()}
     forced = {} if forced_mcs_by_candidate is None else dict(forced_mcs_by_candidate)
     if any(type(k) is not int or k not in candidate_data or type(v) is not int
            or not 0 <= v <= 27 for k, v in forced.items()):
