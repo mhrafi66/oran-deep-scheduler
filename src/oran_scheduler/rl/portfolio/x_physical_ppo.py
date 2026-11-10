@@ -28,13 +28,28 @@ class XPhysicalPPOBatch:
 
 
 def make_x_physical_ppo_batch(trajectory: PortfolioPhysicalTrajectory,
-                              frozen_duals: torch.Tensor) -> XPhysicalPPOBatch:
+                              frozen_duals: torch.Tensor, *,
+                              frozen_prefix_values: torch.Tensor | None = None,
+                              trace_lambda: float = .95) -> XPhysicalPPOBatch:
     if not isinstance(trajectory,PortfolioPhysicalTrajectory) or trajectory.architecture!='X':
         raise ValueError('Only native X physical trajectory accepted')
     targets=completed_cohort_targets(trajectory,frozen_duals)
     T=len(trajectory.records)
-    values=torch.zeros(T+1,21,44,dtype=torch.float64)
-    gae=physical_boundary_gae(targets,values,trace_lambda=.95)
+    if frozen_prefix_values is None:
+        # Retained solely for the v1.2 explicit zero-baseline acceptance.
+        prefix_values=torch.zeros(T,21,16,44,dtype=torch.float64)
+        baseline='zero-prefix-value-diagnostic-only'
+    else:
+        if (frozen_prefix_values.shape!=(T,21,16,44)
+            or not bool(torch.isfinite(frozen_prefix_values).all())):
+            raise ValueError('X critic must supply frozen [T,21,16,44] causal prefix values')
+        prefix_values=frozen_prefix_values.detach().cpu().double().clone()
+        baseline='frozen-causal-16-stage-44-component-prefix-values'
+    # Only the 0th, pre-construction stage advances across PHYSICAL TTIs.
+    # Within-TTI prefix decisions are zero-time and receive no fictitious reward.
+    start_values=prefix_values[:,:,0,:]
+    values=torch.cat((start_values,torch.zeros(1,21,44,dtype=torch.float64)),dim=0)
+    gae=physical_boundary_gae(targets,values,trace_lambda=trace_lambda)
     old=torch.zeros(T,21,16,dtype=torch.float64)
     genuine=torch.zeros(T,21,16,dtype=torch.bool)
     for record in trajectory.records:
@@ -49,11 +64,18 @@ def make_x_physical_ppo_batch(trajectory: PortfolioPhysicalTrajectory,
         raise ValueError('No genuine X policy choices in physical cohort')
     # The shared 21-cell Lagrangian advantage belongs to this WHOLE WORLD TTI.
     # Within-TTI construction has no artificial gamma discount or reward.
-    advantages=gae.world_advantages[:,None,None].expand(T,21,16).clone()
+    # Each prefix in one cell observes the SAME realized physical outcome,
+    # but has a different conditional baseline after earlier X choices.
+    # Replace that cell's start baseline in the 21-cell mean Lagrangian.
+    # All 43 original-demand dual prices remain present, including excluded UEs.
+    start_scalar=start_values[:,:,0] - (start_values[:,:,1:]*targets.duals[None]).sum(-1)
+    prefix_scalar=prefix_values[:,:,:,0] - (prefix_values[:,:,:,1:]*targets.duals[None,:,None]).sum(-1)
+    baseline_correction=(start_scalar[:,:,None]-prefix_scalar)/21.
+    advantages=gae.world_advantages[:,None,None]+baseline_correction
     if not bool(torch.isfinite(advantages).all()):
         raise ValueError('Nonfinite physical X advantages')
     return XPhysicalPPOBatch(trajectory,old,genuine,advantages,T,
-                              float(targets.feedback[:,:,0].sum()))
+                              float(targets.feedback[:,:,0].sum()),baseline)
 
 
 def x_replay_component_tensor(actor:XCompletionBundleActor,

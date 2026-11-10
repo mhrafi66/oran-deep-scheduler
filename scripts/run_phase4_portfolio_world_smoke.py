@@ -46,10 +46,12 @@ def portfolio_shortlist(architecture: str, candidate_ids=(0, 1)) -> tuple[int, .
 @torch.no_grad()
 def evaluate_portfolio(*,arch,actor,seed,active_cells,packet_bytes,H,report,rates,power,noise,
                        greedy=True,record_evidence=False,return_trajectory=False,
-                       capture_w_value_frames=False, frozen_service_duals=None,
-                       service_dual_version=0):
+                       capture_w_value_frames=False, capture_x_value_frames=False,
+                       frozen_service_duals=None, service_dual_version=0):
     if capture_w_value_frames and (arch != 'W' or not return_trajectory):
         raise ValueError('Training-only W value capture requires W physical trajectory return')
+    if capture_x_value_frames and (arch != 'X' or not return_trajectory or capture_w_value_frames):
+        raise ValueError('Training-only X value capture requires X physical trajectory return')
     value_frames=[]
     device=str(H.device)
     clock=Phase4CohortConfig(injection_ttis=5,max_deadline_ttis=4,max_ack_delay_ttis=2)
@@ -68,7 +70,7 @@ def evaluate_portfolio(*,arch,actor,seed,active_cells,packet_bytes,H,report,rate
                 [frozen[cid].tolist()], version=service_dual_version)
     offer=lambda:tuple(FlowPacketArrival(u,'critical',packet_bytes) for u in (0,1))
     network.reset(initial_arrivals={cid:offer() for cid in range(active_cells)})
-    if capture_w_value_frames:
+    if capture_w_value_frames or capture_x_value_frames:
         value_frames.append(capture_w_causal_value_frame(network.states))
     decisions={};transmissions={}
     for cid in range(21):
@@ -84,7 +86,7 @@ def evaluate_portfolio(*,arch,actor,seed,active_cells,packet_bytes,H,report,rate
     assigned=0;mu=0;tail_txs=0
     for t in range(1,clock.total_ttis):
         decisions={};transmissions={};prefix_counts={};recorded={}
-        if capture_w_value_frames:
+        if capture_w_value_frames or capture_x_value_frames:
             value_frames.append(capture_w_causal_value_frame(network.states))
         for cid in range(21):
             decisions[cid],transmissions[cid]=silent(cid,t,device)
@@ -195,9 +197,9 @@ def evaluate_portfolio(*,arch,actor,seed,active_cells,packet_bytes,H,report,rate
         physical_ttis=clock.total_ttis)
     # Training-only caller explicitly opts into live native trajectory. The
     # normal JSON smoke remains schema-compatible and never serializes graphs.
-    if capture_w_value_frames:
+    if capture_w_value_frames or capture_x_value_frames:
         if len(value_frames) != clock.total_ttis:
-            raise ValueError("Missing W predecision causal value frames")
+            raise ValueError("Missing predecision causal value frames")
         return row, trajectory, tuple(value_frames)
     return (row, trajectory) if return_trajectory else row
 
