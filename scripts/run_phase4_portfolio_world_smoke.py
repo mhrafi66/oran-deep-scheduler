@@ -44,7 +44,7 @@ def portfolio_shortlist(architecture: str, candidate_ids=(0, 1)) -> tuple[int, .
 
 @torch.no_grad()
 def evaluate_portfolio(*,arch,actor,seed,active_cells,packet_bytes,H,report,rates,power,noise,
-                       greedy=True,record_evidence=False):
+                       greedy=True,record_evidence=False,return_trajectory=False):
     device=str(H.device)
     clock=Phase4CohortConfig(injection_ttis=5,max_deadline_ttis=4,max_ack_delay_ttis=2)
     network,cells=make_network(seed,active_cells,report,power,noise,clock,device,
@@ -56,7 +56,7 @@ def evaluate_portfolio(*,arch,actor,seed,active_cells,packet_bytes,H,report,rate
         decisions[cid],transmissions[cid]=silent(cid,0,device)
     warm=network.step(decisions=decisions,transmissions=transmissions,current_h_freq=H)
     assert warm.physical_tti==0 and not warm.terminated
-    collector=PortfolioPhysicalTrajectoryCollector(arch) if record_evidence else None
+    collector=PortfolioPhysicalTrajectoryCollector(arch) if (record_evidence or return_trajectory) else None
     if collector is not None:
         collector.append(warm)  # warmup feedback matters (no fabricated actor)
     native_stochastic_components=0
@@ -163,13 +163,16 @@ def evaluate_portfolio(*,arch,actor,seed,active_cells,packet_bytes,H,report,rate
                     if bool((feedback[i,:,0]>0).any())],
             'real_feedback_cost_sum':float(feedback[:,:,1:].sum().item()),
         }
-    return dict(policy=f'{arch}_{"GREEDY" if greedy else "SAMPLED"}_UNTRAINED',
+    row = dict(policy=f'{arch}_{"GREEDY" if greedy else "SAMPLED"}_UNTRAINED',
         action_mode="greedy" if greedy else "sampled",physical_evidence=evidence,
         offered_bytes=offered,timely_bytes=timely,
         failed_bytes=failed,delivery_fraction=timely/offered,acks=acks,nacks=nacks,
         packet_completion_jain=jain,mu_mimo_rbgs=mu,
         scheduled_user_rbg_assignments=assigned,tail_tx_cell_ttis=tail_txs,
         physical_ttis=clock.total_ttis)
+    # Training-only caller explicitly opts into live native trajectory. The
+    # normal JSON smoke remains schema-compatible and never serializes graphs.
+    return (row, trajectory) if return_trajectory else row
 
 
 def main():
