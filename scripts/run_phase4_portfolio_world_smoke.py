@@ -21,6 +21,9 @@ from oran_scheduler.rl.portfolio.world_policy import act_portfolio_world
 from oran_scheduler.rl.portfolio.physical_trajectory import (
     PortfolioPhysicalTrajectoryCollector, PortfolioRecordedDecision,
 )
+from oran_scheduler.rl.portfolio.physical_returns import (
+    completed_cohort_targets, assert_original_packet_reward_reconciles,
+)
 from oran_scheduler.rl.portfolio.s_actor import SConditionalActor
 from oran_scheduler.rl.portfolio.w_actor import WWholeGroupActor
 from oran_scheduler.rl.portfolio.x_actor import XCompletionBundleActor
@@ -139,7 +142,16 @@ def evaluate_portfolio(*,arch,actor,seed,active_cells,packet_bytes,H,report,rate
     if collector is not None:
         trajectory=collector.freeze(require_terminal=True)
         feedback=trajectory.physical_feedback  # [T,21,1+43], real barrier output
+        # This smoke deliberately fixes lambda=0 (zero_prices=True): do not
+        # confuse this diagnostic target with a trained dual-weighted target.
+        returns=completed_cohort_targets(
+            trajectory,torch.zeros(21,43,dtype=torch.float64))
+        assert_original_packet_reward_reconciles(returns,timely)
         evidence={
+            'complete_cohort_return_target_validated':True,
+            'return_target_duals':'zero (diagnostic smoke only)',
+            'world_return_tti0_zero_duals':float(returns.world_returns[0]),
+            'raw_world_reward_sum':float(returns.feedback[:,:,0].sum()),
             'physical_feedback_shape':list(feedback.shape),
             'recorded_actor_ttis':list(trajectory.actor_ttis),
             'recorded_actor_decisions':int(trajectory.actor_presence.sum().item()),
