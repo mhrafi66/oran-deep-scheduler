@@ -31,15 +31,29 @@ from .network_models import FullPoolNetworkValue
 STATS = dict(rows=0, cell_evaluations=0, cell_reuses=0, encoder_calls=0, frames_staged=0)
 
 
+def _scaled_types():
+    """Critic classes whose forward is FullPoolNetworkValue.forward(...) / 1024 (R/T PhysicalUnitValue, X XPhysicalPrefixValue)."""
+    out = {}
+    try:
+        from .rwt.learner import PhysicalUnitValue
+        out[PhysicalUnitValue] = 1024.
+    except Exception:
+        pass
+    try:
+        from .x_integrated_value import XPhysicalPrefixValue
+        out[XPhysicalPrefixValue] = None          # divides by its own class attribute `scale`
+    except Exception:
+        pass
+    return out
+
+
 def _supported(critic):
-    from .rwt.learner import PhysicalUnitValue
     rep = getattr(critic, 'representation', None)
-    return (type(critic) in (FullPoolNetworkValue, PhysicalUnitValue) and rep is not None and rep.conditioned)
+    return ((type(critic) is FullPoolNetworkValue or type(critic) in _scaled_types()) and rep is not None and rep.conditioned)
 
 
 def _scale(critic):
-    from .rwt.learner import PhysicalUnitValue
-    return type(critic) is PhysicalUnitValue
+    return type(critic) in _scaled_types()
 
 
 class _Frame:
@@ -122,7 +136,10 @@ def _predict(critic, fr, prefix, device):
     costs = critic.ue_cost(torch.cat((u, c[:, None].expand(-1, 40, -1)), -1)).squeeze(-1) * fr.ue_mask()
     out = torch.cat((critic.reward(c), costs, critic.classes(c)), -1)
     STATS['rows'] += 1
-    return out / 1024. if _scale(critic) else out
+    if not _scale(critic):
+        return out
+    st = _scaled_types()[type(critic)]
+    return out / (critic.scale if st is None else st)
 
 
 @torch.no_grad()
@@ -262,4 +279,7 @@ def select(name=None):
         return _ref.freeze_prefix_batch, _ref.fit_prefix_values
     if name in ('exact', 'shared'):
         return freeze_prefix_batch, make_fit(name)
+    if name == 'graph':
+        from .critic_graph import fit_prefix_values as _graph_fit
+        return freeze_prefix_batch, _graph_fit
     raise ValueError(f'Unknown critic implementation {name!r}')

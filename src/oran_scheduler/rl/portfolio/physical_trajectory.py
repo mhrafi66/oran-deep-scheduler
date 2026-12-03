@@ -195,6 +195,8 @@ class PortfolioPhysicalTTIRecord:
     feedback: torch.Tensor  # [21,44] from the *completed* PHY barrier
     actors: Mapping[int, PortfolioRecordedDecision]
     terminated: bool
+    # [21,2,40] per-UE timely (0) and failed (1) original bytes of the same barrier; training-only credit input.
+    ue_feedback: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -206,6 +208,13 @@ class PortfolioPhysicalTrajectory:
     @property
     def physical_feedback(self) -> torch.Tensor:
         return torch.stack([r.feedback for r in self.records])
+
+    @property
+    def physical_ue_feedback(self) -> torch.Tensor | None:
+        """[T,21,2,40] per-UE timely/failed bytes per barrier, or None if any record lacks it."""
+        if any(r.ue_feedback is None for r in self.records):
+            return None
+        return torch.stack([r.ue_feedback for r in self.records])
 
     @property
     def actor_presence(self) -> torch.Tensor:
@@ -253,8 +262,11 @@ class PortfolioPhysicalTrajectoryCollector:
             if transition.cells[cell].prefix_count != PREFIX_COUNTS[self.architecture]:
                 raise ValueError('Physical prefix count disagrees with native architecture')
         rows = []
+        ue_rows = []
         for cid in range(NUM_CELLS):
             c = transition.cells[cid]
+            tim, fail = getattr(c, 'timely_by_ue', ()), getattr(c, 'failed_by_ue', ())
+            ue_rows.append(torch.tensor((tim, fail), dtype=torch.float64) if len(tim) == len(fail) == 40 else None)
             if getattr(c, 'feedback_tti', None) not in (None, expected + 1):
                 raise ValueError('Feedback must belong to the transition-ending boundary')
             initial = getattr(c, 'initialization_feedback', None)
@@ -270,9 +282,10 @@ class PortfolioPhysicalTrajectoryCollector:
             if not bool(torch.isfinite(row).all()):
                 raise ValueError('World feedback contains NaN or Inf')
             rows.append(row)
+        ue = torch.stack(ue_rows) if all(r is not None for r in ue_rows) else None
         self._records.append(PortfolioPhysicalTTIRecord(
             tti_index=expected,feedback=torch.stack(rows),
-            actors=MappingProxyType(actor_map),terminated=transition.terminated,
+            actors=MappingProxyType(actor_map),terminated=transition.terminated,ue_feedback=ue,
         ))
 
     def freeze(self, *, require_terminal: bool = True) -> PortfolioPhysicalTrajectory:

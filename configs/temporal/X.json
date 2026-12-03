@@ -26,5 +26,10 @@
     "speed_kmh": 30.0,
     "packet_bytes": 128,
     "arrival_probability": 0.35
+  },
+  "x_update_gate": {
+    "block_cohorts": 6,
+    "alpha": 0.05,
+    "statistic": "sign-flip-unit-direction-v1"
   }
 }

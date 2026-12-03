@@ -1,0 +1,35 @@
+{
+  "schema": "phase4-integrated-v2",
+  "architecture": "X",
+  "learner": "prefix_ppo",
+  "mode": "acceptance",
+  "seed": 20490017,
+  "active_cells": 2,
+  "packet_bytes": 128,
+  "epochs": 2,
+  "gae_lambda": 0.95,
+  "dual_interval_world_ttis": 8192,
+  "max_cohorts": 24,
+  "s_candidates": 4,
+  "s_batch": 2,
+  "temporal": {
+    "active_cells": 2,
+    "users": 4,
+    "prbs": 18,
+    "injection": 2,
+    "deadline": 3,
+    "ack_delay": 1,
+    "report_age": 1,
+    "report_period": 1,
+    "missing": 0.05,
+    "nmse_db": -20.0,
+    "speed_kmh": 30.0,
+    "packet_bytes": 128,
+    "arrival_probability": 0.35
+  },
+  "x_update_gate": {
+    "block_cohorts": 5,
+    "alpha": 0.1,
+    "statistic": "sign-flip-unit-direction-v1"
+  }
+}

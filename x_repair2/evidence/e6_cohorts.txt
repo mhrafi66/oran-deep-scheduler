@@ -1,0 +1,12 @@
+E6 0 170.7 {"offered_bytes": 8704, "timely_bytes": 1920, "failed_bytes": 6784, "scheduled_user_rbg_assignments": 786} 190.4MB
+E6 1 60.9 {"offered_bytes": 7424, "timely_bytes": 1920, "failed_bytes": 5504, "scheduled_user_rbg_assignments": 766} 190.4MB
+E6 2 54.1 {"offered_bytes": 8192, "timely_bytes": 2176, "failed_bytes": 6016, "scheduled_user_rbg_assignments": 735} 190.4MB
+E6 3 53.9 {"offered_bytes": 8576, "timely_bytes": 1280, "failed_bytes": 7296, "scheduled_user_rbg_assignments": 823} 190.4MB
+E6 4 47.8 {"offered_bytes": 8064, "timely_bytes": 2048, "failed_bytes": 6016, "scheduled_user_rbg_assignments": 726} 190.4MB
+E6 5 55.2 {"offered_bytes": 9728, "timely_bytes": 1536, "failed_bytes": 8192, "scheduled_user_rbg_assignments": 847} 190.4MB
+E6 6 55.7 {"offered_bytes": 8192, "timely_bytes": 1408, "failed_bytes": 6784, "scheduled_user_rbg_assignments": 884} 190.4MB
+E6 7 51.7 {"offered_bytes": 8064, "timely_bytes": 2176, "failed_bytes": 5888, "scheduled_user_rbg_assignments": 764} 190.4MB
+E6 8 47.1 {"offered_bytes": 8448, "timely_bytes": 1536, "failed_bytes": 6912, "scheduled_user_rbg_assignments": 752} 190.4MB
+E6 9 46.5 {"offered_bytes": 8576, "timely_bytes": 2304, "failed_bytes": 6272, "scheduled_user_rbg_assignments": 760} 190.4MB
+E6 10 48.4 {"offered_bytes": 8448, "timely_bytes": 2048, "failed_bytes": 6400, "scheduled_user_rbg_assignments": 780} 190.4MB
+E6 11 52.8 {"offered_bytes": 9344, "timely_bytes": 1792, "failed_bytes": 7552, "scheduled_user_rbg_assignments": 794} 190.4MB

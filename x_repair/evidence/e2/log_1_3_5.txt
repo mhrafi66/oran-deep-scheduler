@@ -1,0 +1,3 @@
+{"rep": 1, "ttis": 11, "source_split_cos_mean": -0.0257, "centered_split_cos_mean": -0.2214, "source_split_cos_frac_pos": 0.5, "centered_split_cos_frac_pos": 0.16, "seconds": 238.7}
+{"rep": 3, "ttis": 10, "source_split_cos_mean": 0.4884, "centered_split_cos_mean": -0.0619, "source_split_cos_frac_pos": 0.98, "centered_split_cos_frac_pos": 0.42, "seconds": 225.7}
+{"rep": 5, "ttis": 11, "source_split_cos_mean": -0.2967, "centered_split_cos_mean": -0.2897, "source_split_cos_frac_pos": 0.16, "centered_split_cos_frac_pos": 0.34, "seconds": 224.9}

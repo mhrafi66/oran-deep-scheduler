@@ -10,6 +10,10 @@ if _os.environ.get('ORAN_RT_CRITIC_IMPL', 'reference') != 'reference':
     # Opt-in fast R/T critic workloads (critic_fast.py); default keeps the original functions above.
     from ..critic_fast import select as _select_critic
     freeze_prefix_batch, fit_prefix_values = _select_critic(_os.environ['ORAN_RT_CRITIC_IMPL'])
+if _os.environ.get('ORAN_W_ACTOR_IMPL', 'reference') != 'reference' or _os.environ.get('ORAN_W_VMPO_IMPL', 'reference') != 'reference':
+    # Opt-in exact W training accelerations (w_train_fast.py); default keeps the original W functions.
+    from ..w_train_fast import install as _install_w_train_fast
+    _install_w_train_fast()
 from ..physical_returns import completed_cohort_targets, physical_boundary_gae
 from ..w_physical_vmpo import make_w_physical_actor_batch
 from ..w_adaptive_vmpo import w_adaptive_vmpo_step

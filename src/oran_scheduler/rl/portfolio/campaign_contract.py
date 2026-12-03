@@ -34,6 +34,20 @@ def validate_config(config):
         if config['mode']=='acceptance' and (p.total>32 or p.active_cells>3 or p.users>16):
             raise ValueError('Temporal acceptance bound exceeded')
         required.add('temporal')
+    if config.get('architecture')=='X' and 'x_update_gate' in config:
+        # Optional X-only learner option; validated by XUpdateGate.from_config at learner construction.
+        required.add('x_update_gate')
+        validate_x_update_gate(config['x_update_gate'])
+    if config.get('architecture')=='X' and 'x_credit' in config:
+        # Optional X-only per-decision credit assignment (rl/portfolio/x_credit.py); needs the temporal protocol for
+        # the acknowledgement lag. A window baseline updates every cohort and cannot be combined with the block gate.
+        required.add('x_credit')
+        validate_x_credit(config['x_credit'])
+        if 'temporal' not in config:raise ValueError('x_credit needs a temporal protocol (ack_delay)')
+        if config['x_credit']['baseline']=='window' and 'x_update_gate' in config:
+            raise ValueError('x_credit window baseline updates per cohort; the evidence gate needs block_loo')
+        if 'x_update_gate' in config and config['x_update_gate']['block_cohorts']!=config['x_credit']['block_cohorts']:
+            raise ValueError('x_credit block_cohorts must equal x_update_gate block_cohorts')
     if set(config)!=required:raise ValueError(f'Configuration keys differ: {set(config)^required}')
     if config['schema']!='phase4-integrated-v2':raise ValueError('Config schema')
     arch=config['architecture']
@@ -52,6 +66,38 @@ def validate_config(config):
             raise ValueError('Acceptance is bounded to 2/3 active cells and <=64 cohorts')
     elif config['active_cells']!=21:raise ValueError('Full scale requires 21 simultaneously active cells')
     return config
+
+
+X_GATE_STATISTIC='sign-flip-unit-direction-v1'
+
+
+def validate_x_update_gate(raw):
+    """Standard-library validation of the optional X evidence gate (see rl/portfolio/x_evidence_gate.py)."""
+    if not isinstance(raw,dict) or set(raw)!={'block_cohorts','alpha','statistic'}:
+        raise ValueError('x_update_gate needs exactly block_cohorts, alpha and statistic')
+    k,alpha=raw['block_cohorts'],raw['alpha']
+    if type(k) is not int or not 2<=k<=16:raise ValueError('x_update_gate.block_cohorts must be an integer in [2, 16]')
+    if type(alpha) not in (int,float) or not math.isfinite(alpha) or not 0<alpha<=.1:
+        raise ValueError('x_update_gate.alpha must be in (0, 0.1]')
+    if raw['statistic']!=X_GATE_STATISTIC:raise ValueError('Unknown x_update_gate statistic')
+    # The identity sign pattern always counts, so the smallest attainable p-value is 2/2**K.
+    if 2./2**k>alpha:raise ValueError('x_update_gate.block_cohorts too small to ever reach alpha')
+    return raw
+
+
+X_CREDIT_ESTIMATORS=('cell_immediate',)
+X_CREDIT_BASELINES=('block_loo','window')
+
+
+def validate_x_credit(raw):
+    """Standard-library validation of the optional X per-decision credit (see rl/portfolio/x_credit.py)."""
+    if not isinstance(raw,dict) or set(raw)!={'estimator','baseline','block_cohorts'}:
+        raise ValueError('x_credit needs exactly estimator, baseline and block_cohorts')
+    if raw['estimator'] not in X_CREDIT_ESTIMATORS or raw['baseline'] not in X_CREDIT_BASELINES:
+        raise ValueError(f'x_credit estimator must be one of {X_CREDIT_ESTIMATORS}, baseline one of {X_CREDIT_BASELINES}')
+    k=raw['block_cohorts']
+    if type(k) is not int or not 2<=k<=16:raise ValueError('x_credit.block_cohorts must be an integer in [2, 16]')
+    return raw
 
 
 def require_full_scale_audit(root,audit_path):

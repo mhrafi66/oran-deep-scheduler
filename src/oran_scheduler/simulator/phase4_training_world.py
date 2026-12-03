@@ -88,6 +88,9 @@ class Phase4WorldTransition:
     dual_version: int
     initialization_feedback: tuple[float, ...] | None = None
     feedback_tti: int | None = None
+    # Per-UE timely/failed original bytes of the feedback batch (training-only; see ObjectiveIncrement).
+    timely_by_ue: tuple[int, ...] = ()
+    failed_by_ue: tuple[int, ...] = ()
 
     @property
     def reward_and_costs(self) -> tuple[float, ...]:
@@ -339,4 +342,6 @@ class Phase4TrainingWorld:
             dual_version=old.dual_version,
             initialization_feedback=self.initialization_feedback if t == 0 else None,
             feedback_tti=t + 1,
+            timely_by_ue=inc.timely_by_ue,
+            failed_by_ue=inc.failed_by_ue,
         )

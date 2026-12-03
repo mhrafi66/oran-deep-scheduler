@@ -1,0 +1,2250 @@
+diff -ruN -x __pycache__ -x '*.pyc' start/oran-phase4-integrated/src/oran_scheduler/rl/portfolio/campaign_contract.py frozen/oran-phase4-integrated/src/oran_scheduler/rl/portfolio/campaign_contract.py
+--- start/oran-phase4-integrated/src/oran_scheduler/rl/portfolio/campaign_contract.py	2026-11-20 00:00:00.000000000 -0700
++++ frozen/oran-phase4-integrated/src/oran_scheduler/rl/portfolio/campaign_contract.py	2026-11-22 17:04:23.000000000 -0700
+@@ -38,6 +38,16 @@
+         # Optional X-only learner option; validated by XUpdateGate.from_config at learner construction.
+         required.add('x_update_gate')
+         validate_x_update_gate(config['x_update_gate'])
++    if config.get('architecture')=='X' and 'x_credit' in config:
++        # Optional X-only per-decision credit assignment (rl/portfolio/x_credit.py); needs the temporal protocol for
++        # the acknowledgement lag. A window baseline updates every cohort and cannot be combined with the block gate.
++        required.add('x_credit')
++        validate_x_credit(config['x_credit'])
++        if 'temporal' not in config:raise ValueError('x_credit needs a temporal protocol (ack_delay)')
++        if config['x_credit']['baseline']=='window' and 'x_update_gate' in config:
++            raise ValueError('x_credit window baseline updates per cohort; the evidence gate needs block_loo')
++        if 'x_update_gate' in config and config['x_update_gate']['block_cohorts']!=config['x_credit']['block_cohorts']:
++            raise ValueError('x_credit block_cohorts must equal x_update_gate block_cohorts')
+     if set(config)!=required:raise ValueError(f'Configuration keys differ: {set(config)^required}')
+     if config['schema']!='phase4-integrated-v2':raise ValueError('Config schema')
+     arch=config['architecture']
+@@ -75,6 +85,21 @@
+     return raw
+ 
+ 
++X_CREDIT_ESTIMATORS=('cell_immediate',)
++X_CREDIT_BASELINES=('block_loo','window')
++
++
++def validate_x_credit(raw):
++    """Standard-library validation of the optional X per-decision credit (see rl/portfolio/x_credit.py)."""
++    if not isinstance(raw,dict) or set(raw)!={'estimator','baseline','block_cohorts'}:
++        raise ValueError('x_credit needs exactly estimator, baseline and block_cohorts')
++    if raw['estimator'] not in X_CREDIT_ESTIMATORS or raw['baseline'] not in X_CREDIT_BASELINES:
++        raise ValueError(f'x_credit estimator must be one of {X_CREDIT_ESTIMATORS}, baseline one of {X_CREDIT_BASELINES}')
++    k=raw['block_cohorts']
++    if type(k) is not int or not 2<=k<=16:raise ValueError('x_credit.block_cohorts must be an integer in [2, 16]')
++    return raw
++
++
+ def require_full_scale_audit(root,audit_path):
+     audit=json.loads(Path(audit_path).read_text())
+     if (audit.get('auditor')!='GPT-6 Astra' or audit.get('verdict')!='PASS'
+diff -ruN -x __pycache__ -x '*.pyc' start/oran-phase4-integrated/src/oran_scheduler/rl/portfolio/integrated_training.py frozen/oran-phase4-integrated/src/oran_scheduler/rl/portfolio/integrated_training.py
+--- start/oran-phase4-integrated/src/oran_scheduler/rl/portfolio/integrated_training.py	2026-11-20 00:00:00.000000000 -0700
++++ frozen/oran-phase4-integrated/src/oran_scheduler/rl/portfolio/integrated_training.py	2026-11-22 17:05:40.000000000 -0700
+@@ -9,6 +9,7 @@
+ from .w_adaptive_vmpo import WAdaptiveVMPOPrices,w_adaptive_vmpo_step
+ from .s_training import WorldReplay,SampledMPOTrainer,add_cohort_to_replay
+ from .x_evidence_gate import XUpdateGate,surrogate_gradient,sign_flip_agreement,pooled_prefix_ppo_epochs
++from .x_credit import CreditWindow,block_batches
+ 
+ 
+ class IndependentLearner:
+@@ -24,6 +25,14 @@
+         if self.x_gate is not None and architecture!='X':
+             raise ValueError('x_update_gate is an X-only learner option')
+         self.x_block=[]
++        # X per-decision credit (x_credit.py): absent key = native scalar advantage.
++        self.x_credit=dict(config['x_credit']) if 'x_credit' in config else None
++        if self.x_credit is not None:
++            if architecture!='X':raise ValueError('x_credit is an X-only learner option')
++            self.x_credit_lag=int(config['temporal']['ack_delay'])-1
++            self.x_credit_cells=int(config['temporal']['active_cells'])
++            self.x_credit_window=(CreditWindow(self.x_credit['block_cohorts']-1)
++                                  if self.x_credit['baseline']=='window' else None)
+         self.modules={'actor':actor};self.optimizers={}
+         self.replay_generator=torch.Generator().manual_seed(config['seed']+10007)
+         if architecture=='S':
+@@ -61,7 +70,14 @@
+         if self.architecture!=trajectory.architecture or not trajectory.terminal:
+             raise ValueError('One architecture and a fully closed cohort required')
+         reference=copy.deepcopy(self.actor).eval().requires_grad_(False)
+-        if self.architecture in ('R','X','T'):
++        if self.architecture=='X' and self.x_credit is not None:
++            # Per-decision credit replaces the critic baseline with leave-one-out / window baselines (x_credit.py), so
++            # the zero-initialized X critic is neither evaluated nor fitted in this mode (it stays at its initial state).
++            entropy=.001*max(0.,1-self.world_ttis/200000)
++            actor,gate=self._x_credit_update(trajectory,duals,reference,entropy)
++            result=dict(actor=actor,critic=[],critic_note='not used: per-decision credit baselines',x_gate=gate,
++                        genuine_subset_decisions=None)
++        elif self.architecture in ('R','X','T'):
+             batch=freeze_prefix_batch(trajectory,frames,self.critic,duals,
+                                       trace_lambda=self.config['gae_lambda'])
+             entropy=.001*max(0.,1-self.world_ttis/200000)
+@@ -145,6 +161,46 @@
+         gate['decision']='pooled PPO update' if actor and actor[0].get('accepted') else 'pooled PPO rejected by trust guard'
+         return actor,gate
+ 
++    def _x_credit_update(self,trajectory,duals,reference,entropy):
++        """Cell-immediate credit (x_credit.py) fed to the UNCHANGED native PPO / evidence-gate code paths.
++        window: per-cohort native PPO with a baseline from the previous cohorts (native update schedule).
++        block_loo: collect a block under the unchanged actor, leave-one-out baselines, optional evidence gate, pooled PPO."""
++        cfg=self.x_credit;lag,A=self.x_credit_lag,self.x_credit_cells
++        info=dict(estimator=cfg['estimator'],baseline=cfg['baseline'],lag=lag)
++        if cfg['baseline']=='window':
++            win=self.x_credit_window
++            if not win.ready():
++                win.push(trajectory,duals,lag=lag,active_cells=A)
++                info['decision']='no baseline yet: first cohort only fills the baseline window'
++                return [],info
++            batch=win.batch(trajectory,duals,lag=lag,active_cells=A)
++            win.push(trajectory,duals,lag=lag,active_cells=A)
++            info.update(advantage_scale=batch.advantage_scale,
++                        cohort_gradient_norm=float(surrogate_gradient(self.actor,batch,entropy_coefficient=entropy).norm()))
++            actor=prefix_ppo_epochs(self.actor,reference,self.optimizers['actor'],batch,
++                                    epochs=self.config['epochs'],entropy_coefficient=entropy)
++            info['decision']='per-cohort PPO update' if actor and actor[0].get('accepted') else 'PPO rejected by trust guard'
++            return actor,info
++        self.x_block.append(dict(trajectory=trajectory,duals=duals.detach().cpu().clone(),cohort=self.version))
++        info.update(block_position=len(self.x_block),block_cohorts=cfg['block_cohorts'],decision='collecting block')
++        if len(self.x_block)<cfg['block_cohorts']:
++            return [],info
++        block=self.x_block;self.x_block=[]
++        if any(not torch.equal(b['duals'],block[0]['duals']) for b in block):
++            raise ValueError('Dual prices changed inside an X credit block')
++        batches=block_batches([b['trajectory'] for b in block],block[0]['duals'],lag=lag,active_cells=A)
++        test=sign_flip_agreement([surrogate_gradient(self.actor,b,entropy_coefficient=entropy) for b in batches])
++        info.update(test,advantage_scale=batches[0].advantage_scale,block_cohort_indices=[b['cohort'] for b in block])
++        if self.x_gate is not None:
++            info['alpha']=self.x_gate.alpha
++            if test['p_value']>self.x_gate.alpha:
++                info['decision']='withheld: per-cohort update directions not distinguishable from sampling noise'
++                return [],info
++        actor=pooled_prefix_ppo_epochs(self.actor,reference,self.optimizers['actor'],batches,
++                                       epochs=self.config['epochs'],entropy_coefficient=entropy)
++        info['decision']='pooled PPO update' if actor and actor[0].get('accepted') else 'pooled PPO rejected by trust guard'
++        return actor,info
++
+     def commit_boundary(self):
+         """Checkpoints are taken only between X gate blocks; a partial block is recollected on resume."""
+         return not self.x_block
+@@ -158,6 +214,7 @@
+                    replay_rng=self.replay_generator.get_state())
+         if self.architecture=='S':state.update(s_clock=vars(self.s_clock).copy(),mpo=self.mpo.state_dict(),replay=self.replay.state_dict(),teacher_initial=self.teacher_initial)
+         if self.architecture=='X':state['x_initial']=self.x_initial
++        if self.x_credit is not None and self.x_credit_window is not None:state['x_credit_window']=self.x_credit_window.state_dict()
+         if self.architecture=='P':state.update(p_alpha=self.p_alpha,p_labels=self.p_labels,label_version=self.label_version,teacher_initial=self.teacher_initial)
+         return state
+ 
+@@ -170,6 +227,8 @@
+         self.replay_generator.set_state(state['replay_rng'].cpu())
+         if self.architecture=='X':
+             self.x_initial=state.get('x_initial')
++        if self.x_credit is not None and self.x_credit_window is not None:
++            self.x_credit_window.load_state_dict(state['x_credit_window'])
+         if self.architecture=='P':
+             self.teacher_initial=state.get('teacher_initial')
+             self.p_alpha=state['p_alpha'];self.p_labels=state['p_labels'];self.label_version=state['label_version']
+diff -ruN -x __pycache__ -x '*.pyc' start/oran-phase4-integrated/src/oran_scheduler/rl/portfolio/physical_trajectory.py frozen/oran-phase4-integrated/src/oran_scheduler/rl/portfolio/physical_trajectory.py
+--- start/oran-phase4-integrated/src/oran_scheduler/rl/portfolio/physical_trajectory.py	2026-11-20 00:00:00.000000000 -0700
++++ frozen/oran-phase4-integrated/src/oran_scheduler/rl/portfolio/physical_trajectory.py	2026-11-22 16:13:47.000000000 -0700
+@@ -195,6 +195,8 @@
+     feedback: torch.Tensor  # [21,44] from the *completed* PHY barrier
+     actors: Mapping[int, PortfolioRecordedDecision]
+     terminated: bool
++    # [21,2,40] per-UE timely (0) and failed (1) original bytes of the same barrier; training-only credit input.
++    ue_feedback: torch.Tensor | None = None
+ 
+ 
+ @dataclass(frozen=True)
+@@ -208,6 +210,13 @@
+         return torch.stack([r.feedback for r in self.records])
+ 
+     @property
++    def physical_ue_feedback(self) -> torch.Tensor | None:
++        """[T,21,2,40] per-UE timely/failed bytes per barrier, or None if any record lacks it."""
++        if any(r.ue_feedback is None for r in self.records):
++            return None
++        return torch.stack([r.ue_feedback for r in self.records])
++
++    @property
+     def actor_presence(self) -> torch.Tensor:
+         result = torch.zeros(len(self.records), NUM_CELLS, dtype=torch.bool)
+         for record in self.records:
+@@ -253,8 +262,11 @@
+             if transition.cells[cell].prefix_count != PREFIX_COUNTS[self.architecture]:
+                 raise ValueError('Physical prefix count disagrees with native architecture')
+         rows = []
++        ue_rows = []
+         for cid in range(NUM_CELLS):
+             c = transition.cells[cid]
++            tim, fail = getattr(c, 'timely_by_ue', ()), getattr(c, 'failed_by_ue', ())
++            ue_rows.append(torch.tensor((tim, fail), dtype=torch.float64) if len(tim) == len(fail) == 40 else None)
+             if getattr(c, 'feedback_tti', None) not in (None, expected + 1):
+                 raise ValueError('Feedback must belong to the transition-ending boundary')
+             initial = getattr(c, 'initialization_feedback', None)
+@@ -270,9 +282,10 @@
+             if not bool(torch.isfinite(row).all()):
+                 raise ValueError('World feedback contains NaN or Inf')
+             rows.append(row)
++        ue = torch.stack(ue_rows) if all(r is not None for r in ue_rows) else None
+         self._records.append(PortfolioPhysicalTTIRecord(
+             tti_index=expected,feedback=torch.stack(rows),
+-            actors=MappingProxyType(actor_map),terminated=transition.terminated,
++            actors=MappingProxyType(actor_map),terminated=transition.terminated,ue_feedback=ue,
+         ))
+ 
+     def freeze(self, *, require_terminal: bool = True) -> PortfolioPhysicalTrajectory:
+diff -ruN -x __pycache__ -x '*.pyc' start/oran-phase4-integrated/src/oran_scheduler/rl/portfolio/x_credit.py frozen/oran-phase4-integrated/src/oran_scheduler/rl/portfolio/x_credit.py
+--- start/oran-phase4-integrated/src/oran_scheduler/rl/portfolio/x_credit.py	1969-12-31 17:00:00.000000000 -0700
++++ frozen/oran-phase4-integrated/src/oran_scheduler/rl/portfolio/x_credit.py	2026-11-22 17:05:26.000000000 -0700
+@@ -0,0 +1,150 @@
++"""X credit assignment from the physically observed outcome of each cell-TTI's own transmissions (training only).
++
++Evidence (x_repair2/ROOT_CAUSE.md, experiments E6-E9 on the canonical initial actor):
++  * The native X advantage is one scalar per world TTI, G_t - V(prefix), for every goal, bundle and residual decision of
++    both cells. The X critic is exactly zero at start (zero heads, /1024 loss scale) and stays near zero in a bounded
++    run, so the scalar is the uncentered world return: 72% of its variance is the TTI index (time to go).
++  * Per-cohort native update directions push the greedy residual STOP margin toward STOP in 10 of 12 independent cohorts
++    (mean cosine +0.32 with the margin gradient); centering by TTI reduces this to 7/12.
++  * A TB transmitted at TTI t is first acknowledged in feedback record t + ack_delay - 1 (allocation/timely-byte
++    correlation 0.35 at that lag, ~0 at the neighbouring lags); single residual decisions changed nothing in the other
++    cell in matched common-random-number counterfactuals.
++  * Per-UE credit rules whose STOP credit sums several users (STOP and picks not on one scale) give highly consistent
++    but STOP-biased directions (11-12 of 12 toward STOP): consistency alone does not certify a correct direction.
++
++Estimator `cell_immediate`. Every genuine decision of cell c at TTI t (all 16 components share it, as in the native
++estimator, so every alternative at every decision is credited on one scale) receives
++
++    A[t,c] = I[t,c] - b[t,c],   I[t,c] = D[t + lag, c],   lag = ack_delay - 1
++    D[t,c] = s * (sum_u (1 + lam_u) timely_u[t] - sum_k lam_k failed_k[t]),   s = 8 / SCALE_BITS
++
++D is exactly the action-dependent part of the cell's native Lagrangian step (the offered-demand terms are exogenous and
++are dropped; D + exogenous = native step, checked). I is the cell's own ACK/deadline outcome at the barrier where the TB
++of (t, c) is first acknowledged. The baseline b[t,c] is the mean of I at the same (TTI, cell) over the other cohorts of
++the update block (block_loo) or over the previous W cohorts (window); training cohorts share the layout, so it removes
++channel- and time-dependent expectations without depending on the credited cohort's actions. The batch is a drop-in
++replacement for the native FrozenPrefixBatch: native PPO, the evidence gate and the trust guards are unchanged. Nothing
++is predicted or fabricated, no future channel state is used and no actor input changes.
++"""
++from __future__ import annotations
++
++from dataclasses import dataclass
++
++import torch
++
++from oran_scheduler.simulator.phase4_objective import SCALE_BITS, TARGET_Q, CLASS_MISS
++from .campaign_contract import validate_x_credit, X_CREDIT_ESTIMATORS as ESTIMATORS, X_CREDIT_BASELINES as BASELINES  # noqa: F401
++
++
++def cell_action_rewards(trajectory, duals, *, active_cells):
++    """[T,A] action-dependent Lagrangian step D of each active cell; verifies D + exogenous terms == native step."""
++    ue = trajectory.physical_ue_feedback
++    if ue is None:
++        raise ValueError('X credit needs per-UE timely/failed feedback in every trajectory record')
++    A = active_cells
++    ue = ue[:, :A].double()                                        # [T,A,2,40]
++    fb = trajectory.physical_feedback[:, :A].double()              # [T,A,44]
++    lam = duals.detach().cpu().double()[:A]                        # [A,43]
++    s = 8.0 / SCALE_BITS
++    timely, failed = ue[:, :, 0], ue[:, :, 1]
++    if not torch.allclose(s * timely.sum(-1), fb[:, :, 0], atol=1e-12, rtol=1e-9):
++        raise ValueError('Per-UE timely bytes do not reconcile with the cell reward')
++    cls = torch.arange(40) % 3
++    failed_cls = torch.stack([failed[:, :, cls == k].sum(-1) for k in range(3)], -1)        # [T,A,3]
++    D = s * ((1 + lam[None, :, :40]) * timely).sum(-1) - s * (lam[None, :, 40:] * failed_cls).sum(-1)
++    # exogenous part from the per-UE costs: s(q offered_u - timely_u) => offered_u
++    offered = (fb[:, :, 1:41] / s + timely) / TARGET_Q
++    offered_cls = torch.stack([offered[:, :, cls == k].sum(-1) for k in range(3)], -1)
++    E = s * (-(lam[None, :, :40] * TARGET_Q * offered).sum(-1)
++             + (lam[None, :, 40:] * torch.tensor(CLASS_MISS, dtype=torch.float64) * offered_cls).sum(-1))
++    native = fb[:, :, 0] - (fb[:, :, 1:] * lam[None]).sum(-1)
++    if not torch.allclose(D + E, native, atol=1e-12, rtol=1e-9):
++        raise ValueError('Action/exogenous decomposition does not reproduce the native Lagrangian step')
++    return D
++
++
++def immediate_credit(trajectory, duals, *, lag, active_cells):
++    """[T,A] I[t,c] = D[t + lag, c] (0 beyond the cohort end)."""
++    D = cell_action_rewards(trajectory, duals, active_cells=active_cells)
++    out = torch.zeros_like(D)
++    if lag < D.shape[0]:
++        out[:D.shape[0] - lag] = D[lag:]
++    return out
++
++
++@dataclass
++class CreditBatch:
++    """Drop-in for FrozenPrefixBatch in prefix_ppo_epochs / pooled_prefix_ppo_epochs / surrogate_gradient."""
++    trajectory: object
++    frames: tuple
++    advantages: dict
++    advantage_scale: float
++    credit: torch.Tensor
++    baseline: torch.Tensor
++
++
++def _batch(trajectory, credit, baseline, scale=None):
++    adv = {}
++    for rec in trajectory.records:
++        t = rec.tti_index
++        for c, snap in sorted(rec.actors.items()):
++            a = float(credit[t, c] - baseline[t, c])
++            for j, g in enumerate(snap.genuine.bool().tolist()):
++                if g:
++                    adv[(t, c, j)] = a
++    if scale is None:
++        scale = component_scale([adv])
++    return CreditBatch(trajectory, (None,) * len(trajectory.records), adv, scale, credit, baseline)
++
++
++def component_scale(advantage_dicts):
++    vals = torch.tensor([v for d in advantage_dicts for v in d.values()], dtype=torch.float64)
++    if vals.numel() < 2 or not bool(torch.isfinite(vals).all()):
++        raise ValueError('Insufficient finite credit-assigned advantages')
++    scale = float(vals.std(unbiased=False))
++    if scale < 1e-12:
++        raise ValueError('No physical-outcome contrast in this block; do not claim actor learning')
++    return scale
++
++
++def block_batches(trajectories, duals, *, lag, active_cells):
++    """Leave-one-out baselines over the block's cohorts; one common advantage scale for the block."""
++    I = torch.stack([immediate_credit(t, duals, lag=lag, active_cells=active_cells) for t in trajectories])
++    K = I.shape[0]
++    if K < 2:
++        raise ValueError('Leave-one-out baselines need at least two cohorts')
++    base = (I.sum(0, keepdim=True) - I) / (K - 1)
++    raw = [_batch(t, I[k], base[k], scale=1.) for k, t in enumerate(trajectories)]
++    scale = component_scale([b.advantages for b in raw])
++    for b in raw:
++        b.advantage_scale = scale
++    return raw
++
++
++class CreditWindow:
++    """Baseline from the previous W cohorts' credit at the same (TTI, cell): per-cohort (native schedule) updates."""
++
++    def __init__(self, window):
++        self.window = window
++        self.history = []
++
++    def ready(self):
++        return len(self.history) >= 1
++
++    def batch(self, trajectory, duals, *, lag, active_cells):
++        credit = immediate_credit(trajectory, duals, lag=lag, active_cells=active_cells)
++        if not self.ready():
++            raise ValueError('No baseline history yet')
++        return _batch(trajectory, credit, torch.stack(self.history).mean(0))
++
++    def push(self, trajectory, duals, *, lag, active_cells):
++        self.history.append(immediate_credit(trajectory, duals, lag=lag, active_cells=active_cells))
++        self.history = self.history[-self.window:]
++
++    def state_dict(self):
++        return dict(window=self.window, history=[h.clone() for h in self.history])
++
++    def load_state_dict(self, state):
++        if state['window'] != self.window:
++            raise ValueError('Credit window size mismatch')
++        self.history = [h.clone() for h in state['history']]
+diff -ruN -x __pycache__ -x '*.pyc' start/oran-phase4-integrated/src/oran_scheduler/simulator/phase4_objective.py frozen/oran-phase4-integrated/src/oran_scheduler/simulator/phase4_objective.py
+--- start/oran-phase4-integrated/src/oran_scheduler/simulator/phase4_objective.py	2026-11-20 00:00:00.000000000 -0700
++++ frozen/oran-phase4-integrated/src/oran_scheduler/simulator/phase4_objective.py	2026-11-22 16:13:47.000000000 -0700
+@@ -32,6 +32,10 @@
+     offered_bytes: int
+     timely_bytes: int
+     failed_bytes: int
++    # Per-UE decomposition of the same event batch (bytes). Training-only post-barrier feedback for per-UE credit
++    # assignment; never an actor input. sum(timely_by_ue) == timely_bytes, sum(failed_by_ue) == failed_bytes.
++    timely_by_ue: tuple[int, ...] = ()
++    failed_by_ue: tuple[int, ...] = ()
+ 
+     def as_vector(self) -> tuple[float, ...]:
+         return (self.reward, *self.costs)
+@@ -116,6 +120,7 @@
+         timely_ue = [0] * self.num_ues
+         offered_cls = [0] * 3
+         failed_cls = [0] * 3
++        failed_ue = [0] * self.num_ues
+         for event in events:
+             if not isinstance(event, PacketEvent) or event.tti != tti_index:
+                 raise ValueError('Invalid event or event TTI')
+@@ -158,6 +163,7 @@
+                         raise ValueError('Duplicate original-packet failure')
+                     staged_outcome[ident] = 'failed'
+                     failed_cls[k] += offer.size_bytes
++                    failed_ue[ue] += offer.size_bytes
+                 elif event.kind == 'overflow':
+                     if offer.admitted or offer.arrival_tti != tti_index:
+                         raise ValueError('Overflow must be a nonadmitted arrival')
+@@ -185,6 +191,8 @@
+             offered_bytes=sum(offered_ue),
+             timely_bytes=sum(timely_ue),
+             failed_bytes=sum(failed_cls),
++            timely_by_ue=tuple(timely_ue),
++            failed_by_ue=tuple(failed_ue),
+         )
+ 
+     def close(self, *, rows: Sequence[PacketLedgerRow]) -> ClosedCohort:
+diff -ruN -x __pycache__ -x '*.pyc' start/oran-phase4-integrated/src/oran_scheduler/simulator/phase4_training_world.py frozen/oran-phase4-integrated/src/oran_scheduler/simulator/phase4_training_world.py
+--- start/oran-phase4-integrated/src/oran_scheduler/simulator/phase4_training_world.py	2026-11-20 00:00:00.000000000 -0700
++++ frozen/oran-phase4-integrated/src/oran_scheduler/simulator/phase4_training_world.py	2026-11-22 16:13:47.000000000 -0700
+@@ -88,6 +88,9 @@
+     dual_version: int
+     initialization_feedback: tuple[float, ...] | None = None
+     feedback_tti: int | None = None
++    # Per-UE timely/failed original bytes of the feedback batch (training-only; see ObjectiveIncrement).
++    timely_by_ue: tuple[int, ...] = ()
++    failed_by_ue: tuple[int, ...] = ()
+ 
+     @property
+     def reward_and_costs(self) -> tuple[float, ...]:
+@@ -339,4 +342,6 @@
+             dual_version=old.dual_version,
+             initialization_feedback=self.initialization_feedback if t == 0 else None,
+             feedback_tti=t + 1,
++            timely_by_ue=inc.timely_by_ue,
++            failed_by_ue=inc.failed_by_ue,
+         )
+diff -ruN -x __pycache__ -x '*.pyc' start/oran-phase4-integrated/scripts/scientific_phase4_x.py frozen/oran-phase4-integrated/scripts/scientific_phase4_x.py
+--- start/oran-phase4-integrated/scripts/scientific_phase4_x.py	2026-11-20 00:00:00.000000000 -0700
++++ frozen/oran-phase4-integrated/scripts/scientific_phase4_x.py	2026-11-22 15:45:13.000000000 -0700
+@@ -1,161 +1,287 @@
+ #!/usr/bin/env python3
+-"""Fail-closed scientific acceptance for Architecture X on matched physical evaluation units.
++"""Fail-closed scientific acceptance for Architecture X, v2: every training replicate is judged on its own.
+ 
+ A Slurm or process exit status of zero is never evidence of a working scheduler. This gate reads one JSON unit per
+-(arm, seed, mode) produced by scripts/x_eval_unit.py, checks provenance bindings, offered-packet identity and ledger
+-closure, and then applies the scientific criteria below. It writes ACCEPTANCE.json in all cases (evidence is never
+-erased) and exits 0 only on PASS, 3 on scientific FAIL, 2 on missing or mismatched evidence.
+-
+-Arms: initial (pre-training actor stored in the candidate checkpoint), candidate (repaired trained), reference
+-(previous trained, its own source and checkpoint), PF (unchanged SU-PF on the same world).
+-Criteria (thresholds in THRESHOLDS; all must hold):
+-  C1 complete matrix: every arm x seed x {greedy, sampled} (PF once per seed), physical_ttis 16, no duplicate units;
+-  C2 bindings: source, checkpoint, weights and device of every unit match bindings.json; runtime deterministic on CUDA;
+-  C3 packet identity: offered bytes/packets equal across all arms of a seed; timely + failed = offered;
+-  C4 service: candidate trained GREEDY has >= 1 UE-RBG assignment and >= 1 timely byte on EVERY seed;
+-  C5 learning: paired mean candidate-minus-initial GREEDY timely-packet fraction > 0 on the pilot split AND on the
+-     predeclared confirmation split (historical fresh seeds are reported separately and also must be > 0);
+-  C6 no regression against the previous trained policy: paired mean candidate-minus-reference greedy >= 0 per split;
+-  C7 sampled: paired mean candidate-minus-initial SAMPLED >= -THRESHOLDS['max_sampled_loss_pp'] per split;
+-  C8 exact checkpoint resume recorded for the candidate run (bindings.resume_check.exact is True).
++(arm, seed, mode) written by scripts/x_eval_unit.py:
++
++    <root>/units/<arm>/<seed>-<mode>.json    arm in: initial, PF, candidate_<rep>, reference_<rep>
++
++and <root>/bindings.json written by chpc_x/make_bindings.py. Replicates are DECLARED in bindings.json ("replicates");
++a declared replicate without its units is missing evidence, never a smaller sample. The gate writes ACCEPTANCE.json in
++every case (evidence is never erased) and exits 0 only on PASS, 3 on scientific FAIL and 2 on missing or mismatched
++evidence.
++
++Evidence checks (whole matrix):
++  C1 complete matrix: initial, PF and every declared candidate/reference replicate on every seed of every split, in
++     greedy and sampled modes (PF once per seed), 16 physical TTIs, no duplicate or unreadable unit;
++  C2 bindings: source, checkpoint, weights and device of every unit (PF: source and device) match bindings.json;
++     deterministic CUDA runtime on CUDA;
++  C3 packet identity: offered bytes and packets are equal across ALL arms and replicates of a seed; every ledger closes
++     (timely + failed = offered > 0).
++Per-replicate scientific checks (each declared candidate replicate r):
++  R1 service: greedy has >= 1 UE-RBG assignment and >= 1 timely byte on EVERY seed;
++  R2 learning: paired mean (candidate_r - initial) GREEDY timely-byte percentage > 0 on the pilot, the historical fresh
++     and the predeclared confirmation split, each separately;
++  R3 no loss against the replicate-matched previous learner: paired mean (candidate_r - reference_r) greedy >= 0 per
++     split;
++  R4 sampled delivery: paired mean (candidate_r - initial) SAMPLED >= -max_sampled_loss_pp per split;
++  R5 real updates: >= 1 accepted actor update, a recorded actor parameter change > 0 and trained weights that differ
++     from the initial weights. An unchanged actor therefore fails, whatever its delivery.
++Whole-run checks:
++  C4 every declared replicate passes R1-R5 (one successful replicate cannot conceal collapsed ones);
++  C5 exact checkpoint continuation of an interrupted candidate run with >= 1 accepted actor update in the cohorts
++     recollected after the restored checkpoint (bindings.resume_check: exact True, accepted_after_resume_point >= 1);
++  C6 baselines reported: SU-PF units present for every seed and the MU-PF status declared in bindings.baselines.
++Replicate means, standard deviations and two-sided 95% t-intervals over replicates (R >= 3) are reported per split; they
++describe the spread and are not an additional pass condition.
+ """
+ import argparse
+ import json
++import math
+ import sys
+ from pathlib import Path
+ 
+ PILOT = (22490017, 22491026, 22492035, 22493044)
+ FRESH = (23590019, 23591028)
+-CONFIRMATION = (24690017, 24691026)          # predeclared 2026-11-20 before the repair decision (TRACKER.md)
+-ARMS = ('initial', 'candidate', 'reference')
++CONFIRMATION = (24690017, 24691026)          # predeclared 2026-11-20 before any repair decision (x_repair/TRACKER.md)
++SPLITS = (('pilot', PILOT), ('fresh', FRESH), ('confirmation', CONFIRMATION))
+ THRESHOLDS = dict(min_trained_greedy_assignments=1, min_trained_greedy_timely_bytes=1, min_learning_gain_pp=0.,
+-                  min_gain_vs_reference_pp=0., max_sampled_loss_pp=2.0, physical_ttis=16)
++                  min_gain_vs_reference_pp=0., max_sampled_loss_pp=2.0, physical_ttis=16, min_accepted_actor_updates=1,
++                  min_actor_parameter_change_l2=0.)
++# Two-sided 95% Student t quantiles by degrees of freedom (replicates - 1).
++T975 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262, 10: 2.228}
++EXIT = dict(PASS=0, INCOMPLETE=2, SCIENTIFIC=3)
+ 
+ 
+ def load_units(root):
+     units, errors = {}, []
+     for path in sorted((Path(root) / 'units').glob('*/*.json')):
+-        if path.name.endswith('.trace.jsonl.gz'):
+-            continue
+         try:
+             u = json.loads(path.read_text())
+         except (OSError, ValueError) as exc:
+-            errors.append(f'unreadable unit {path}: {exc}'); continue
+-        arm = path.parent.name
+-        key = (arm, u.get('seed'), u.get('mode'))
++            errors.append(f'unreadable unit {path}: {exc}')
++            continue
++        key = (path.parent.name, u.get('seed'), u.get('mode'))
+         if key in units:
+             errors.append(f'duplicate unit {key}')
+         units[key] = u
+     return units, errors
+ 
+ 
+-def assess(units, bindings, *, pilot=PILOT, fresh=FRESH, confirmation=CONFIRMATION, required_device=None):
+-    report = dict(schema='x-scientific-acceptance-v1', thresholds=THRESHOLDS, splits=dict(pilot=list(pilot),
+-                  fresh=list(fresh), confirmation=list(confirmation)), checks={}, errors=[], seeds={})
++def interval(values):
++    n = len(values)
++    if not n:
++        return None
++    mean = sum(values) / n
++    out = dict(n=n, mean=mean, min=min(values), max=max(values), negative=sum(v <= 0 for v in values))
++    if n >= 2:
++        sd = math.sqrt(sum((v - mean) ** 2 for v in values) / (n - 1))
++        out['sd'] = sd
++        if n >= 3:
++            half = T975.get(n - 1, 1.96) * sd / math.sqrt(n)
++            out['ci95'] = [mean - half, mean + half]
++    return out
++
++
++def _metrics_ok(m):
++    if m.get('physical_ttis') != THRESHOLDS['physical_ttis']:
++        raise ValueError('physical TTI count')
++    for k in ('offered_bytes', 'timely_bytes', 'failed_bytes', 'scheduled_user_rbg_assignments'):
++        if type(m.get(k)) is not int or m[k] < 0:
++            raise ValueError(f'{k}: nonnegative integer required')
++    if m['timely_bytes'] + m['failed_bytes'] != m['offered_bytes'] or m['offered_bytes'] <= 0:
++        raise ValueError('ledger does not close')
++
++
++def assess(units, bindings, *, splits=SPLITS, required_device=None):
++    reps = [str(r) for r in (bindings.get('replicates') or [])]
++    report = dict(schema='x-scientific-acceptance-v2', thresholds=THRESHOLDS, replicates=reps,
++                  splits={n: list(s) for n, s in splits}, checks={}, errors=[], seeds={}, replicate_results={})
+     err = report['errors']
+-    seeds = tuple(pilot) + tuple(fresh) + tuple(confirmation)
+     device = required_device or bindings.get('device')
+-    expect = dict(initial=(bindings.get('candidate_source'), bindings.get('candidate_checkpoint_sha256'), bindings.get('initial_weights_sha256')),
+-                  candidate=(bindings.get('candidate_source'), bindings.get('candidate_checkpoint_sha256'), bindings.get('candidate_weights_sha256')),
+-                  reference=(bindings.get('reference_source'), bindings.get('reference_checkpoint_sha256'), bindings.get('reference_weights_sha256')))
+-    complete = binding_ok = identity_ok = service_ok = True
+-    frac = {}
++    if not reps:
++        err.append('bindings declare no candidate replicates')
++    cand = bindings.get('candidate') or {}
++    ref = bindings.get('reference') or {}
++    expect = {'initial': (bindings.get('candidate_source'), None, bindings.get('initial_weights_sha256'))}
++    for r in reps:
++        c, f = cand.get(r) or {}, ref.get(r) or {}
++        expect[f'candidate_{r}'] = (bindings.get('candidate_source'), c.get('checkpoint_sha256'), c.get('weights_sha256'))
++        expect[f'reference_{r}'] = (bindings.get('reference_source'), f.get('checkpoint_sha256'), f.get('weights_sha256'))
++    model_arms = ['initial'] + [f'{a}_{r}' for r in reps for a in ('candidate', 'reference')]
++    seeds = [s for _, ss in splits for s in ss]
++    complete = bool(reps)
++    binding_ok = identity_ok = True
++    frac, assign, timely = {}, {}, {}
+     for seed in seeds:
+-        row = dict(errors=[]); report['seeds'][str(seed)] = row
+-        needed = [(a, seed, m) for a in ARMS for m in ('greedy', 'sampled')] + [('PF', seed, 'PF')]
++        row = dict(errors=[])
++        report['seeds'][str(seed)] = row
++        needed = [(a, seed, m) for a in model_arms for m in ('greedy', 'sampled')] + [('PF', seed, 'PF')]
+         missing = [k for k in needed if k not in units]
+         if missing:
+-            complete = False; row['errors'].append(f'missing units {missing}'); continue
++            complete = False
++            row['errors'].append(f'missing units {missing}')
++            continue
+         offered = set()
+         for key in needed:
+-            u = units[key]; m = u.get('metrics', {})
++            u = units[key]
++            m = u.get('metrics') or {}
+             try:
+-                if m['physical_ttis'] != THRESHOLDS['physical_ttis']:
+-                    raise ValueError('physical TTI count')
+-                if any(type(m[k]) is not int or m[k] < 0 for k in ('offered_bytes', 'timely_bytes', 'failed_bytes',
+-                                                                      'scheduled_user_rbg_assignments')):
+-                    raise ValueError('nonnegative integer counts required')
+-                if m['timely_bytes'] + m['failed_bytes'] != m['offered_bytes'] or m['offered_bytes'] <= 0:
+-                    raise ValueError('ledger does not close')
+-            except (KeyError, ValueError, TypeError) as exc:
+-                identity_ok = False; row['errors'].append(f'{key}: {exc}'); continue
++                _metrics_ok(m)
++            except ValueError as exc:
++                identity_ok = False
++                row['errors'].append(f'{key}: {exc}')
++                continue
+             offered.add((m['offered_bytes'], m.get('offered_packets')))
++            if key[0] == 'PF' and (u.get('source_sha256') != bindings.get('candidate_source') or u.get('weights') != 'PF'
++                                   or (device is not None and u.get('device') != device)):
++                binding_ok = False
++                row['errors'].append(f'{key}: PF source/device binding mismatch')
+             if key[0] in expect:
+                 src, ck, w = expect[key[0]]
+-                if (None in (src, ck, w) or u.get('source_sha256') != src or u.get('checkpoint_sha256') != ck
+-                        or u.get('weights_sha256') != w or (device is not None and u.get('device') != device)):
+-                    binding_ok = False; row['errors'].append(f'{key}: source/checkpoint/weights/device binding mismatch')
++                bad = (src is None or w is None or u.get('source_sha256') != src or u.get('weights_sha256') != w
++                       or (ck is not None and u.get('checkpoint_sha256') != ck)
++                       or (key[0] != 'initial' and ck is None)
++                       or (device is not None and u.get('device') != device))
++                if bad:
++                    binding_ok = False
++                    row['errors'].append(f'{key}: source/checkpoint/weights/device binding mismatch')
+             if device == 'cuda:0':
+                 rt = u.get('runtime') or {}
+                 if not rt.get('cuda') or not rt.get('deterministic'):
+-                    binding_ok = False; row['errors'].append(f'{key}: missing deterministic CUDA runtime')
++                    binding_ok = False
++                    row['errors'].append(f'{key}: missing deterministic CUDA runtime')
++            frac[key] = 100. * m['timely_bytes'] / m['offered_bytes']
++            assign[key] = m['scheduled_user_rbg_assignments']
++            timely[key] = m['timely_bytes']
++            row[f'{key[0]}-{key[2]}'] = dict(timely_pct=frac[key], assignments=assign[key],
++                                             timely_packets=m.get('timely_packets'), offered_packets=m.get('offered_packets'),
++                                             stop=u.get('stop'))
+         if len(offered) != 1:
+-            identity_ok = False; row['errors'].append(f'offered demand differs across arms: {sorted(offered)}'); continue
+-        total = next(iter(offered))[0]
+-        g = units[('candidate', seed, 'greedy')]['metrics']
+-        if g['scheduled_user_rbg_assignments'] < THRESHOLDS['min_trained_greedy_assignments']:
+-            service_ok = False; row['errors'].append('zero trained greedy assignments')
+-        if g['timely_bytes'] < THRESHOLDS['min_trained_greedy_timely_bytes']:
+-            service_ok = False; row['errors'].append('zero trained greedy timely bytes')
+-        for arm in ARMS + ('PF',):
+-            for mode in (('PF',) if arm == 'PF' else ('greedy', 'sampled')):
+-                m = units[(arm, seed, mode)]['metrics']
+-                frac[(arm, seed, mode)] = 100. * m['timely_bytes'] / total
+-                row[f'{arm}-{mode}'] = dict(timely_packets=m.get('timely_packets'), offered_packets=m.get('offered_packets'),
+-                                            assignments=m['scheduled_user_rbg_assignments'], timely_pct=frac[(arm, seed, mode)],
+-                                            stop=units[(arm, seed, mode)].get('stop'))
++            identity_ok = False
++            row['errors'].append(f'offered demand differs across arms: {sorted(offered, key=str)}')
+     checks = report['checks']
+     checks['C1_complete_matrix'] = complete
+     checks['C2_bindings'] = binding_ok
+     checks['C3_packet_identity'] = identity_ok
+-    checks['C4_trained_greedy_service_every_seed'] = service_ok and complete
+-    gains = {}
+-    for split, ss in (('pilot', pilot), ('fresh', fresh), ('confirmation', confirmation)):
+-        if not ss or not all(all((a, s, m) in frac for a in ARMS for m in ('greedy', 'sampled')) for s in ss):
+-            gains[split] = None; continue
+-        mean = lambda a, b, m: sum(frac[(a, s, m)] - frac[(b, s, m)] for s in ss) / len(ss)
+-        gains[split] = dict(learning_greedy_pp=mean('candidate', 'initial', 'greedy'),
+-                            vs_reference_greedy_pp=mean('candidate', 'reference', 'greedy'),
+-                            learning_sampled_pp=mean('candidate', 'initial', 'sampled'),
+-                            reference_learning_greedy_pp=mean('reference', 'initial', 'greedy'),
+-                            per_seed_learning_greedy_pp={str(s): frac[('candidate', s, 'greedy')] - frac[('initial', s, 'greedy')] for s in ss})
+-    report['gains'] = gains
+-    learn_splits = [name for name, ss in (('pilot', pilot), ('fresh', fresh), ('confirmation', confirmation)) if ss]
+-    checks['C5_learning_gain'] = bool(learn_splits) and all(
+-        gains[s] is not None and gains[s]['learning_greedy_pp'] > THRESHOLDS['min_learning_gain_pp'] for s in learn_splits)
+-    checks['C6_no_loss_vs_reference'] = bool(learn_splits) and all(
+-        gains[s] is not None and gains[s]['vs_reference_greedy_pp'] >= THRESHOLDS['min_gain_vs_reference_pp'] for s in learn_splits)
+-    checks['C7_sampled_not_degraded'] = bool(learn_splits) and all(
+-        gains[s] is not None and gains[s]['learning_sampled_pp'] >= -THRESHOLDS['max_sampled_loss_pp'] for s in learn_splits)
+-    checks['C8_exact_resume'] = (bindings.get('resume_check') or {}).get('exact') is True
++    evidence = complete and binding_ok and identity_ok
++
++    def paired(a, b, mode, ss):
++        keys = [((a, s, mode), (b, s, mode)) for s in ss]
++        if not all(x in frac and y in frac for x, y in keys):
++            return None
++        return sum(frac[x] - frac[y] for x, y in keys) / len(ss)
++
++    rep_pass = {}
++    for r in reps:
++        res = dict(checks={}, gains={}, zero_service_seeds=[], negative_seeds={})
++        report['replicate_results'][r] = res
++        c = f'candidate_{r}'
++        service = complete
++        for s in seeds:
++            k = (c, s, 'greedy')
++            if k not in assign or assign[k] < THRESHOLDS['min_trained_greedy_assignments'] or \
++                    timely[k] < THRESHOLDS['min_trained_greedy_timely_bytes']:
++                service = False
++                res['zero_service_seeds'].append(s)
++        res['checks']['R1_greedy_service_every_seed'] = service
++        ok2 = ok3 = ok4 = bool(splits)
++        for name, ss in splits:
++            g = dict(learning_greedy_pp=paired(c, 'initial', 'greedy', ss),
++                     vs_reference_greedy_pp=paired(c, f'reference_{r}', 'greedy', ss),
++                     learning_sampled_pp=paired(c, 'initial', 'sampled', ss),
++                     reference_learning_greedy_pp=paired(f'reference_{r}', 'initial', 'greedy', ss),
++                     vs_PF_greedy_pp=(sum(frac[(c, s, 'greedy')] - frac[('PF', s, 'PF')] for s in ss) / len(ss)
++                                      if all((c, s, 'greedy') in frac and ('PF', s, 'PF') in frac for s in ss) else None))
++            res['gains'][name] = g
++            res['negative_seeds'][name] = [s for s in ss if (c, s, 'greedy') in frac and ('initial', s, 'greedy') in frac
++                                           and frac[(c, s, 'greedy')] - frac[('initial', s, 'greedy')] <= 0]
++            ok2 &= g['learning_greedy_pp'] is not None and g['learning_greedy_pp'] > THRESHOLDS['min_learning_gain_pp']
++            ok3 &= g['vs_reference_greedy_pp'] is not None and g['vs_reference_greedy_pp'] >= THRESHOLDS['min_gain_vs_reference_pp']
++            ok4 &= g['learning_sampled_pp'] is not None and g['learning_sampled_pp'] >= -THRESHOLDS['max_sampled_loss_pp']
++        res['checks']['R2_learning_gain_every_split'] = ok2
++        res['checks']['R3_no_loss_vs_matched_reference'] = ok3
++        res['checks']['R4_sampled_not_degraded'] = ok4
++        info = cand.get(r) or {}
++        accepted = info.get('accepted_actor_updates')
++        change = info.get('actor_parameter_change_l2')
++        moved = (type(accepted) is int and accepted >= THRESHOLDS['min_accepted_actor_updates']
++                 and isinstance(change, (int, float)) and change > THRESHOLDS['min_actor_parameter_change_l2']
++                 and info.get('weights_sha256') not in (None, bindings.get('initial_weights_sha256')))
++        res['accepted_actor_updates'] = accepted
++        res['actor_parameter_change_l2'] = change
++        res['checks']['R5_accepted_actor_updates'] = moved
++        rep_pass[r] = all(res['checks'].values())
++        res['verdict'] = 'PASS' if rep_pass[r] else 'FAIL'
++    checks['C4_every_replicate_passes'] = bool(reps) and all(rep_pass.values())
++    resume = bindings.get('resume_check') or {}
++    checks['C5_exact_resume_with_accepted_update'] = (resume.get('exact') is True
++                                                    and type(resume.get('accepted_after_resume_point')) is int
++                                                    and resume['accepted_after_resume_point'] >= 1)
++    mu = (bindings.get('baselines') or {}).get('MU-PF')
++    checks['C6_baselines_reported'] = complete and isinstance(mu, dict) and 'available' in mu
++    agg = {}
++    for name, _ in splits:
++        agg[name] = {k: interval([report['replicate_results'][r]['gains'][name][k] for r in reps
++                                  if report['replicate_results'][r]['gains'][name][k] is not None])
++                     for k in ('learning_greedy_pp', 'vs_reference_greedy_pp', 'learning_sampled_pp',
++                               'reference_learning_greedy_pp', 'vs_PF_greedy_pp')}
++    report['aggregate'] = agg
++    report['baselines'] = bindings.get('baselines')
+     for name, ok in checks.items():
+         if not ok:
+             err.append(f'{name} failed')
+-    report['evidence_complete'] = complete and binding_ok and identity_ok
+-    report['passed'] = all(checks.values())
++    report['evidence_complete'] = evidence
++    report['passed'] = evidence and all(checks.values())
+     report['verdict'] = ('PASS' if report['passed'] else
+-                         'FAIL: incomplete or mismatched evidence' if not report['evidence_complete'] else 'FAIL: scientific criteria')
++                         'FAIL: incomplete or mismatched evidence' if not evidence else 'FAIL: scientific criteria')
++    report['classification'] = classify(report)
+     return report
+ 
+ 
+-def main():
++def classify(report):
++    """Plain-language reading of the verdict: proven learning, stabilization only, degradation, or inconclusive."""
++    if not report['evidence_complete']:
++        return 'inconclusive: incomplete or mismatched evidence'
++    if report['passed']:
++        return 'proven learning (all replicates, every split)'
++    res = report['replicate_results'].values()
++    if any(not r['checks']['R1_greedy_service_every_seed'] for r in res):
++        return 'failure: trained greedy zero-service collapse in at least one replicate'
++    if all(not r['checks']['R5_accepted_actor_updates'] for r in res):
++        return 'stabilization only: no replicate accepted an actor update'
++    if any(r['checks']['R2_learning_gain_every_split'] for r in res):
++        return 'inconsistent: learning gain in some replicates or splits only'
++    return 'no learning: accepted updates did not improve greedy timely delivery'
++
++
++def exit_code(report):
++    return EXIT['PASS'] if report['passed'] else (EXIT['INCOMPLETE'] if not report['evidence_complete'] else EXIT['SCIENTIFIC'])
++
++
++def main(argv=None):
+     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+     ap.add_argument('--root', type=Path, required=True)
+     ap.add_argument('--device', choices=('cpu', 'cuda:0'))
+-    a = ap.parse_args()
++    a = ap.parse_args(argv)
+     units, errors = load_units(a.root)
+     try:
+         bindings = json.loads((a.root / 'bindings.json').read_text())
+     except (OSError, ValueError) as exc:
+-        bindings = {}; errors.append(f'bindings.json: {exc}')
++        bindings = {}
++        errors.append(f'bindings.json: {exc}')
+     report = assess(units, bindings, required_device=a.device)
+     report['errors'] = errors + report['errors']
+     if errors:
+-        report['passed'] = False; report['evidence_complete'] = False; report['verdict'] = 'FAIL: incomplete or mismatched evidence'
+-    report['qualification'] = 'CUDA acceptance' if a.device == 'cuda:0' else 'CPU diagnostic only (not CUDA evidence)'
++        report['passed'] = False
++        report['evidence_complete'] = False
++        report['verdict'] = 'FAIL: incomplete or mismatched evidence'
++        report['classification'] = classify(report)
++    report['qualification'] = 'CUDA acceptance' if a.device == 'cuda:0' else 'CPU evidence only (not CUDA evidence)'
+     (a.root / 'ACCEPTANCE.json').write_text(json.dumps(report, indent=1, sort_keys=True, default=str) + '\n')
+-    print(json.dumps(dict(verdict=report['verdict'], checks=report['checks'], gains=report['gains']), indent=1, default=str))
+-    return 0 if report['passed'] else (2 if not report['evidence_complete'] else 3)
++    print(json.dumps(dict(verdict=report['verdict'], classification=report['classification'], checks=report['checks'],
++                          replicates={r: v['verdict'] for r, v in report['replicate_results'].items()}), indent=1))
++    return exit_code(report)
+ 
+ 
+ if __name__ == '__main__':
+diff -ruN -x __pycache__ -x '*.pyc' start/oran-phase4-integrated/scripts/scientific_phase4_x_v1.py frozen/oran-phase4-integrated/scripts/scientific_phase4_x_v1.py
+--- start/oran-phase4-integrated/scripts/scientific_phase4_x_v1.py	1969-12-31 17:00:00.000000000 -0700
++++ frozen/oran-phase4-integrated/scripts/scientific_phase4_x_v1.py	2026-11-22 15:33:36.000000000 -0700
+@@ -0,0 +1,162 @@
++#!/usr/bin/env python3
++"""[v1, retained for the 2026-11-20 evidence; superseded by scientific_phase4_x.py v2] Fail-closed scientific acceptance for Architecture X on matched physical evaluation units.
++
++A Slurm or process exit status of zero is never evidence of a working scheduler. This gate reads one JSON unit per
++(arm, seed, mode) produced by scripts/x_eval_unit.py, checks provenance bindings, offered-packet identity and ledger
++closure, and then applies the scientific criteria below. It writes ACCEPTANCE.json in all cases (evidence is never
++erased) and exits 0 only on PASS, 3 on scientific FAIL, 2 on missing or mismatched evidence.
++
++Arms: initial (pre-training actor stored in the candidate checkpoint), candidate (repaired trained), reference
++(previous trained, its own source and checkpoint), PF (unchanged SU-PF on the same world).
++Criteria (thresholds in THRESHOLDS; all must hold):
++  C1 complete matrix: every arm x seed x {greedy, sampled} (PF once per seed), physical_ttis 16, no duplicate units;
++  C2 bindings: source, checkpoint, weights and device of every unit match bindings.json; runtime deterministic on CUDA;
++  C3 packet identity: offered bytes/packets equal across all arms of a seed; timely + failed = offered;
++  C4 service: candidate trained GREEDY has >= 1 UE-RBG assignment and >= 1 timely byte on EVERY seed;
++  C5 learning: paired mean candidate-minus-initial GREEDY timely-packet fraction > 0 on the pilot split AND on the
++     predeclared confirmation split (historical fresh seeds are reported separately and also must be > 0);
++  C6 no regression against the previous trained policy: paired mean candidate-minus-reference greedy >= 0 per split;
++  C7 sampled: paired mean candidate-minus-initial SAMPLED >= -THRESHOLDS['max_sampled_loss_pp'] per split;
++  C8 exact checkpoint resume recorded for the candidate run (bindings.resume_check.exact is True).
++"""
++import argparse
++import json
++import sys
++from pathlib import Path
++
++PILOT = (22490017, 22491026, 22492035, 22493044)
++FRESH = (23590019, 23591028)
++CONFIRMATION = (24690017, 24691026)          # predeclared 2026-11-20 before the repair decision (TRACKER.md)
++ARMS = ('initial', 'candidate', 'reference')
++THRESHOLDS = dict(min_trained_greedy_assignments=1, min_trained_greedy_timely_bytes=1, min_learning_gain_pp=0.,
++                  min_gain_vs_reference_pp=0., max_sampled_loss_pp=2.0, physical_ttis=16)
++
++
++def load_units(root):
++    units, errors = {}, []
++    for path in sorted((Path(root) / 'units').glob('*/*.json')):
++        if path.name.endswith('.trace.jsonl.gz'):
++            continue
++        try:
++            u = json.loads(path.read_text())
++        except (OSError, ValueError) as exc:
++            errors.append(f'unreadable unit {path}: {exc}'); continue
++        arm = path.parent.name
++        key = (arm, u.get('seed'), u.get('mode'))
++        if key in units:
++            errors.append(f'duplicate unit {key}')
++        units[key] = u
++    return units, errors
++
++
++def assess(units, bindings, *, pilot=PILOT, fresh=FRESH, confirmation=CONFIRMATION, required_device=None):
++    report = dict(schema='x-scientific-acceptance-v1', thresholds=THRESHOLDS, splits=dict(pilot=list(pilot),
++                  fresh=list(fresh), confirmation=list(confirmation)), checks={}, errors=[], seeds={})
++    err = report['errors']
++    seeds = tuple(pilot) + tuple(fresh) + tuple(confirmation)
++    device = required_device or bindings.get('device')
++    expect = dict(initial=(bindings.get('candidate_source'), bindings.get('candidate_checkpoint_sha256'), bindings.get('initial_weights_sha256')),
++                  candidate=(bindings.get('candidate_source'), bindings.get('candidate_checkpoint_sha256'), bindings.get('candidate_weights_sha256')),
++                  reference=(bindings.get('reference_source'), bindings.get('reference_checkpoint_sha256'), bindings.get('reference_weights_sha256')))
++    complete = binding_ok = identity_ok = service_ok = True
++    frac = {}
++    for seed in seeds:
++        row = dict(errors=[]); report['seeds'][str(seed)] = row
++        needed = [(a, seed, m) for a in ARMS for m in ('greedy', 'sampled')] + [('PF', seed, 'PF')]
++        missing = [k for k in needed if k not in units]
++        if missing:
++            complete = False; row['errors'].append(f'missing units {missing}'); continue
++        offered = set()
++        for key in needed:
++            u = units[key]; m = u.get('metrics', {})
++            try:
++                if m['physical_ttis'] != THRESHOLDS['physical_ttis']:
++                    raise ValueError('physical TTI count')
++                if any(type(m[k]) is not int or m[k] < 0 for k in ('offered_bytes', 'timely_bytes', 'failed_bytes',
++                                                                      'scheduled_user_rbg_assignments')):
++                    raise ValueError('nonnegative integer counts required')
++                if m['timely_bytes'] + m['failed_bytes'] != m['offered_bytes'] or m['offered_bytes'] <= 0:
++                    raise ValueError('ledger does not close')
++            except (KeyError, ValueError, TypeError) as exc:
++                identity_ok = False; row['errors'].append(f'{key}: {exc}'); continue
++            offered.add((m['offered_bytes'], m.get('offered_packets')))
++            if key[0] in expect:
++                src, ck, w = expect[key[0]]
++                if (None in (src, ck, w) or u.get('source_sha256') != src or u.get('checkpoint_sha256') != ck
++                        or u.get('weights_sha256') != w or (device is not None and u.get('device') != device)):
++                    binding_ok = False; row['errors'].append(f'{key}: source/checkpoint/weights/device binding mismatch')
++            if device == 'cuda:0':
++                rt = u.get('runtime') or {}
++                if not rt.get('cuda') or not rt.get('deterministic'):
++                    binding_ok = False; row['errors'].append(f'{key}: missing deterministic CUDA runtime')
++        if len(offered) != 1:
++            identity_ok = False; row['errors'].append(f'offered demand differs across arms: {sorted(offered)}'); continue
++        total = next(iter(offered))[0]
++        g = units[('candidate', seed, 'greedy')]['metrics']
++        if g['scheduled_user_rbg_assignments'] < THRESHOLDS['min_trained_greedy_assignments']:
++            service_ok = False; row['errors'].append('zero trained greedy assignments')
++        if g['timely_bytes'] < THRESHOLDS['min_trained_greedy_timely_bytes']:
++            service_ok = False; row['errors'].append('zero trained greedy timely bytes')
++        for arm in ARMS + ('PF',):
++            for mode in (('PF',) if arm == 'PF' else ('greedy', 'sampled')):
++                m = units[(arm, seed, mode)]['metrics']
++                frac[(arm, seed, mode)] = 100. * m['timely_bytes'] / total
++                row[f'{arm}-{mode}'] = dict(timely_packets=m.get('timely_packets'), offered_packets=m.get('offered_packets'),
++                                            assignments=m['scheduled_user_rbg_assignments'], timely_pct=frac[(arm, seed, mode)],
++                                            stop=units[(arm, seed, mode)].get('stop'))
++    checks = report['checks']
++    checks['C1_complete_matrix'] = complete
++    checks['C2_bindings'] = binding_ok
++    checks['C3_packet_identity'] = identity_ok
++    checks['C4_trained_greedy_service_every_seed'] = service_ok and complete
++    gains = {}
++    for split, ss in (('pilot', pilot), ('fresh', fresh), ('confirmation', confirmation)):
++        if not ss or not all(all((a, s, m) in frac for a in ARMS for m in ('greedy', 'sampled')) for s in ss):
++            gains[split] = None; continue
++        mean = lambda a, b, m: sum(frac[(a, s, m)] - frac[(b, s, m)] for s in ss) / len(ss)
++        gains[split] = dict(learning_greedy_pp=mean('candidate', 'initial', 'greedy'),
++                            vs_reference_greedy_pp=mean('candidate', 'reference', 'greedy'),
++                            learning_sampled_pp=mean('candidate', 'initial', 'sampled'),
++                            reference_learning_greedy_pp=mean('reference', 'initial', 'greedy'),
++                            per_seed_learning_greedy_pp={str(s): frac[('candidate', s, 'greedy')] - frac[('initial', s, 'greedy')] for s in ss})
++    report['gains'] = gains
++    learn_splits = [name for name, ss in (('pilot', pilot), ('fresh', fresh), ('confirmation', confirmation)) if ss]
++    checks['C5_learning_gain'] = bool(learn_splits) and all(
++        gains[s] is not None and gains[s]['learning_greedy_pp'] > THRESHOLDS['min_learning_gain_pp'] for s in learn_splits)
++    checks['C6_no_loss_vs_reference'] = bool(learn_splits) and all(
++        gains[s] is not None and gains[s]['vs_reference_greedy_pp'] >= THRESHOLDS['min_gain_vs_reference_pp'] for s in learn_splits)
++    checks['C7_sampled_not_degraded'] = bool(learn_splits) and all(
++        gains[s] is not None and gains[s]['learning_sampled_pp'] >= -THRESHOLDS['max_sampled_loss_pp'] for s in learn_splits)
++    checks['C8_exact_resume'] = (bindings.get('resume_check') or {}).get('exact') is True
++    for name, ok in checks.items():
++        if not ok:
++            err.append(f'{name} failed')
++    report['evidence_complete'] = complete and binding_ok and identity_ok
++    report['passed'] = all(checks.values())
++    report['verdict'] = ('PASS' if report['passed'] else
++                         'FAIL: incomplete or mismatched evidence' if not report['evidence_complete'] else 'FAIL: scientific criteria')
++    return report
++
++
++def main():
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument('--root', type=Path, required=True)
++    ap.add_argument('--device', choices=('cpu', 'cuda:0'))
++    a = ap.parse_args()
++    units, errors = load_units(a.root)
++    try:
++        bindings = json.loads((a.root / 'bindings.json').read_text())
++    except (OSError, ValueError) as exc:
++        bindings = {}; errors.append(f'bindings.json: {exc}')
++    report = assess(units, bindings, required_device=a.device)
++    report['errors'] = errors + report['errors']
++    if errors:
++        report['passed'] = False; report['evidence_complete'] = False; report['verdict'] = 'FAIL: incomplete or mismatched evidence'
++    report['qualification'] = 'CUDA acceptance' if a.device == 'cuda:0' else 'CPU diagnostic only (not CUDA evidence)'
++    (a.root / 'ACCEPTANCE.json').write_text(json.dumps(report, indent=1, sort_keys=True, default=str) + '\n')
++    print(json.dumps(dict(verdict=report['verdict'], checks=report['checks'], gains=report['gains']), indent=1, default=str))
++    return 0 if report['passed'] else (2 if not report['evidence_complete'] else 3)
++
++
++if __name__ == '__main__':
++    sys.exit(main())
+diff -ruN -x __pycache__ -x '*.pyc' start/oran-phase4-integrated/configs/temporal/X_credit.json frozen/oran-phase4-integrated/configs/temporal/X_credit.json
+--- start/oran-phase4-integrated/configs/temporal/X_credit.json	1969-12-31 17:00:00.000000000 -0700
++++ frozen/oran-phase4-integrated/configs/temporal/X_credit.json	2026-11-22 17:04:23.000000000 -0700
+@@ -0,0 +1,35 @@
++{
++  "schema": "phase4-integrated-v2",
++  "architecture": "X",
++  "learner": "prefix_ppo",
++  "mode": "acceptance",
++  "seed": 20490017,
++  "active_cells": 2,
++  "packet_bytes": 128,
++  "epochs": 2,
++  "gae_lambda": 0.95,
++  "dual_interval_world_ttis": 8192,
++  "max_cohorts": 24,
++  "s_candidates": 4,
++  "s_batch": 2,
++  "temporal": {
++    "active_cells": 2,
++    "users": 12,
++    "prbs": 18,
++    "injection": 6,
++    "deadline": 8,
++    "ack_delay": 2,
++    "report_age": 2,
++    "report_period": 2,
++    "missing": 0.05,
++    "nmse_db": -20.0,
++    "speed_kmh": 30.0,
++    "packet_bytes": 128,
++    "arrival_probability": 0.35
++  },
++  "x_credit": {
++    "estimator": "cell_immediate",
++    "baseline": "window",
++    "block_cohorts": 6
++  }
++}
+diff -ruN -x __pycache__ -x '*.pyc' start/oran-phase4-integrated/configs/temporal/X_credit_gated.json frozen/oran-phase4-integrated/configs/temporal/X_credit_gated.json
+--- start/oran-phase4-integrated/configs/temporal/X_credit_gated.json	1969-12-31 17:00:00.000000000 -0700
++++ frozen/oran-phase4-integrated/configs/temporal/X_credit_gated.json	2026-11-22 17:04:23.000000000 -0700
+@@ -0,0 +1,40 @@
++{
++  "schema": "phase4-integrated-v2",
++  "architecture": "X",
++  "learner": "prefix_ppo",
++  "mode": "acceptance",
++  "seed": 20490017,
++  "active_cells": 2,
++  "packet_bytes": 128,
++  "epochs": 2,
++  "gae_lambda": 0.95,
++  "dual_interval_world_ttis": 8192,
++  "max_cohorts": 24,
++  "s_candidates": 4,
++  "s_batch": 2,
++  "temporal": {
++    "active_cells": 2,
++    "users": 12,
++    "prbs": 18,
++    "injection": 6,
++    "deadline": 8,
++    "ack_delay": 2,
++    "report_age": 2,
++    "report_period": 2,
++    "missing": 0.05,
++    "nmse_db": -20.0,
++    "speed_kmh": 30.0,
++    "packet_bytes": 128,
++    "arrival_probability": 0.35
++  },
++  "x_credit": {
++    "estimator": "cell_immediate",
++    "baseline": "block_loo",
++    "block_cohorts": 6
++  },
++  "x_update_gate": {
++    "block_cohorts": 6,
++    "alpha": 0.05,
++    "statistic": "sign-flip-unit-direction-v1"
++  }
++}
+diff -ruN -x __pycache__ -x '*.pyc' start/oran-phase4-integrated/configs/temporal/X_credit_pooled.json frozen/oran-phase4-integrated/configs/temporal/X_credit_pooled.json
+--- start/oran-phase4-integrated/configs/temporal/X_credit_pooled.json	1969-12-31 17:00:00.000000000 -0700
++++ frozen/oran-phase4-integrated/configs/temporal/X_credit_pooled.json	2026-11-22 17:04:23.000000000 -0700
+@@ -0,0 +1,35 @@
++{
++  "schema": "phase4-integrated-v2",
++  "architecture": "X",
++  "learner": "prefix_ppo",
++  "mode": "acceptance",
++  "seed": 20490017,
++  "active_cells": 2,
++  "packet_bytes": 128,
++  "epochs": 2,
++  "gae_lambda": 0.95,
++  "dual_interval_world_ttis": 8192,
++  "max_cohorts": 24,
++  "s_candidates": 4,
++  "s_batch": 2,
++  "temporal": {
++    "active_cells": 2,
++    "users": 12,
++    "prbs": 18,
++    "injection": 6,
++    "deadline": 8,
++    "ack_delay": 2,
++    "report_age": 2,
++    "report_period": 2,
++    "missing": 0.05,
++    "nmse_db": -20.0,
++    "speed_kmh": 30.0,
++    "packet_bytes": 128,
++    "arrival_probability": 0.35
++  },
++  "x_credit": {
++    "estimator": "cell_immediate",
++    "baseline": "block_loo",
++    "block_cohorts": 6
++  }
++}
+diff -ruN -x __pycache__ -x '*.pyc' start/oran-phase4-integrated/configs/temporal/X_credit_tiny_test.json frozen/oran-phase4-integrated/configs/temporal/X_credit_tiny_test.json
+--- start/oran-phase4-integrated/configs/temporal/X_credit_tiny_test.json	1969-12-31 17:00:00.000000000 -0700
++++ frozen/oran-phase4-integrated/configs/temporal/X_credit_tiny_test.json	2026-11-22 17:04:23.000000000 -0700
+@@ -0,0 +1,40 @@
++{
++  "schema": "phase4-integrated-v2",
++  "architecture": "X",
++  "learner": "prefix_ppo",
++  "mode": "acceptance",
++  "seed": 20490017,
++  "active_cells": 2,
++  "packet_bytes": 128,
++  "epochs": 2,
++  "gae_lambda": 0.95,
++  "dual_interval_world_ttis": 8192,
++  "max_cohorts": 24,
++  "s_candidates": 4,
++  "s_batch": 2,
++  "temporal": {
++    "active_cells": 2,
++    "users": 4,
++    "prbs": 18,
++    "injection": 2,
++    "deadline": 3,
++    "ack_delay": 1,
++    "report_age": 1,
++    "report_period": 1,
++    "missing": 0.05,
++    "nmse_db": -20.0,
++    "speed_kmh": 30.0,
++    "packet_bytes": 128,
++    "arrival_probability": 0.35
++  },
++  "x_credit": {
++    "estimator": "cell_immediate",
++    "baseline": "block_loo",
++    "block_cohorts": 5
++  },
++  "x_update_gate": {
++    "block_cohorts": 5,
++    "alpha": 0.1,
++    "statistic": "sign-flip-unit-direction-v1"
++  }
++}
+diff -ruN -x __pycache__ -x '*.pyc' start/oran-phase4-integrated/configs/temporal/X_native.json frozen/oran-phase4-integrated/configs/temporal/X_native.json
+--- start/oran-phase4-integrated/configs/temporal/X_native.json	1969-12-31 17:00:00.000000000 -0700
++++ frozen/oran-phase4-integrated/configs/temporal/X_native.json	2026-11-22 16:25:17.000000000 -0700
+@@ -0,0 +1,30 @@
++{
++  "schema": "phase4-integrated-v2",
++  "architecture": "X",
++  "learner": "prefix_ppo",
++  "mode": "acceptance",
++  "seed": 20490017,
++  "active_cells": 2,
++  "packet_bytes": 128,
++  "epochs": 2,
++  "gae_lambda": 0.95,
++  "dual_interval_world_ttis": 8192,
++  "max_cohorts": 4,
++  "s_candidates": 4,
++  "s_batch": 2,
++  "temporal": {
++    "active_cells": 2,
++    "users": 12,
++    "prbs": 18,
++    "injection": 6,
++    "deadline": 8,
++    "ack_delay": 2,
++    "report_age": 2,
++    "report_period": 2,
++    "missing": 0.05,
++    "nmse_db": -20.0,
++    "speed_kmh": 30.0,
++    "packet_bytes": 128,
++    "arrival_probability": 0.35
++  }
++}
+diff -ruN -x __pycache__ -x '*.pyc' start/oran-phase4-integrated/tests/portfolio/test_x_acceptance_workflow.py frozen/oran-phase4-integrated/tests/portfolio/test_x_acceptance_workflow.py
+--- start/oran-phase4-integrated/tests/portfolio/test_x_acceptance_workflow.py	1969-12-31 17:00:00.000000000 -0700
++++ frozen/oran-phase4-integrated/tests/portfolio/test_x_acceptance_workflow.py	2026-11-22 15:47:12.000000000 -0700
+@@ -0,0 +1,152 @@
++"""Job-level exit status of the X GPU acceptance workflow (chpc_x/run_x_gpu_acceptance.sh and the Slurm wrapper).
++
++A failed scientific acceptance must make the shell and the Slurm batch script exit nonzero (a Slurm COMPLETED 0:0 is not
++a working scheduler). The run directory is synthetic: genuine checkpoint-format files, results and eval units bound to
++this source's fingerprint, so only the acceptance step runs (STEPS=accept). No GPU and no Slurm are used: the batch
++script is executed with bash and a stub conda."""
++import hashlib
++import json
++import os
++import subprocess
++import sys
++from pathlib import Path
++import shutil
++import pytest
++import torch
++
++REPO = Path(__file__).resolve().parents[2]
++sys.path.insert(0, str(REPO / 'src'))
++from oran_scheduler.rl.portfolio.campaign_contract import source_fingerprint  # noqa: E402
++from oran_scheduler.rl.portfolio.checkpoint_v2 import pack  # noqa: E402
++from oran_scheduler.utils.repro_trace import digest  # noqa: E402
++
++SEEDS = (22490017, 22491026, 22492035, 22493044, 23590019, 23591028, 24690017, 24691026)
++REPS = (0, 1, 2)
++ROOT = FP = None
++
++
++@pytest.fixture(scope='module', autouse=True)
++def source_copy(tmp_path_factory):
++    """A self-consistent copy of this checkout (SOURCE_SHA256 = its own fingerprint): the orchestrator refuses a tree
++    whose recorded fingerprint differs, which is the case in a development tree between freezes."""
++    global ROOT, FP
++    root = tmp_path_factory.mktemp('src') / 'oran-phase4-integrated'
++    ignore = shutil.ignore_patterns('__pycache__', '*.pyc')
++    for d in ('src', 'scripts', 'configs', 'tests', 'chpc_x'):
++        shutil.copytree(REPO / d, root / d, ignore=ignore)
++    for f in ('pyproject.toml', 'requirements-phase4-cpu.txt'):
++        if (REPO / f).exists():
++            shutil.copy2(REPO / f, root / f)
++    FP = source_fingerprint(root)
++    (root / 'SOURCE_SHA256').write_text(FP + '\n')
++    ROOT = root
++    yield
++
++
++def _weights(v):
++    return {'w': torch.full((3,), float(v)), 'b': torch.zeros(2)}
++
++
++def build(run, *, cand_timely, accepted=2, drop=()):
++    """cand_timely: {rep: timely packets per seed} ; drop: arms whose eval units are omitted."""
++    initial = _weights(0.)
++    sha = {}
++    for kind in ('cand', 'ref'):
++        for b in REPS:
++            d = run / 'train' / f'{kind}_b{b}'; d.mkdir(parents=True)
++            actor = _weights(1. + b) if (kind == 'ref' or accepted) else initial
++            torch.save(pack(dict(learner=dict(x_initial=initial, modules=dict(actor=actor)), next_cohort=18)), d / 'checkpoint.pt')
++            reports = [dict(cohort=i, update=dict(actor=[dict(accepted=i < accepted)])) for i in range(18)]
++            (d / 'results.json').write_text(json.dumps(dict(reports=reports)))
++            sha[(kind, b)] = (hashlib.sha256((d / 'checkpoint.pt').read_bytes()).hexdigest(), digest(actor))
++    (run / 'resume').mkdir()
++    (run / 'resume' / 'resume_check.json').write_text(json.dumps(dict(exact=True, accepted_actor_updates=accepted,
++        accepted_after_resume_point=1 if accepted else 0, cohorts=12, interrupt_after=8, config='x')))
++
++    def unit(arm, seed, mode, timely, assignments, ck, w):
++        o = 128 * 70
++        p = run / 'eval' / arm / f'{seed}-{mode}.json'; p.parent.mkdir(parents=True, exist_ok=True)
++        p.write_text(json.dumps(dict(seed=seed, mode=mode, source_sha256=FP, checkpoint_sha256=ck, weights_sha256=w,
++            weights='PF' if arm == 'PF' else 'trained', device='cpu',
++            metrics=dict(offered_bytes=o, timely_bytes=128 * timely, failed_bytes=o - 128 * timely, physical_ttis=16,
++                         scheduled_user_rbg_assignments=assignments, offered_packets=70, timely_packets=timely))))
++    for s in SEEDS:
++        unit('PF', s, 'PF', 8, 300, None, None)
++        for m in ('greedy', 'sampled'):
++            unit('initial', s, m, 20, 900, sha[('cand', 0)][0], digest(initial))
++            for b in REPS:
++                t = cand_timely[b]
++                if f'candidate_b{b}' not in drop:
++                    unit(f'candidate_b{b}', s, m, t if m == 'greedy' else 20, 0 if (t == 0 and m == 'greedy') else 900, *sha[('cand', b)])
++                if f'reference_b{b}' not in drop:
++                    unit(f'reference_b{b}', s, m, 18 if m == 'greedy' else 20, 900, *sha[('ref', b)])
++
++
++def env(run, **extra):
++    e = dict(os.environ, RUN=str(run), DEVICE='cpu', STEPS='accept', REPLICATES='0 1 2', PYTHON=sys.executable,
++             CANDIDATE_CONFIG='temporal/X_gated_pilot.json', REFERENCE_CONFIG='temporal/X.json', ABLATIONS='')
++    e.update(extra)
++    return e
++
++
++def orchestrate(run, **extra):
++    return subprocess.run(['bash', str(ROOT / 'chpc_x' / 'run_x_gpu_acceptance.sh')], env=env(run, **extra),
++                          capture_output=True, text=True, timeout=600)
++
++
++def slurm(run, tmp, **extra):
++    base = tmp / 'conda'; (base / 'etc' / 'profile.d').mkdir(parents=True)
++    (base / 'etc' / 'profile.d' / 'conda.sh').write_text('conda() { :; }\n')
++    return subprocess.run(['bash', str(ROOT / 'chpc_x' / 'x_gpu_acceptance.slurm')],
++                          env=env(run, X_SOURCE=str(ROOT), X_CONDA_BASE=str(base), **extra), capture_output=True, text=True, timeout=600)
++
++
++def acceptance(run):
++    return json.loads((run / 'acceptance' / 'ACCEPTANCE.json').read_text())
++
++
++def status(run):
++    return json.loads((run / 'ENGINEERING_STATUS.json').read_text())
++
++
++def test_unchanged_actor_c5_failure_gives_nonzero_shell_and_slurm_exit(tmp_path):
++    run = tmp_path / 'run'; build(run, cand_timely={b: 20 for b in REPS}, accepted=0)
++    p = orchestrate(run)
++    assert p.returncode == 3, p.stdout[-2000:] + p.stderr[-2000:]
++    assert acceptance(run)['verdict'] == 'FAIL: scientific criteria' and status(run)['engineering_complete'] is True
++    assert 'SCIENTIFIC_ACCEPTANCE: FAIL (scientific criteria)' in p.stdout
++    s = slurm(run, tmp_path)
++    assert s.returncode == 3, s.stdout[-2000:] + s.stderr[-2000:]
++
++
++def test_zero_service_replicate_gives_nonzero_exit(tmp_path):
++    run = tmp_path / 'run'; build(run, cand_timely={0: 30, 1: 0, 2: 30})
++    p = orchestrate(run)
++    assert p.returncode == 3, p.stdout[-2000:] + p.stderr[-2000:]
++    acc = acceptance(run)
++    assert acc['replicate_results']['b1']['zero_service_seeds'] == list(SEEDS) and acc['replicate_results']['b0']['verdict'] == 'PASS'
++    assert slurm(run, tmp_path).returncode == 3
++
++
++def test_missing_replicate_units_are_incomplete_evidence(tmp_path):
++    run = tmp_path / 'run'; build(run, cand_timely={b: 30 for b in REPS}, drop=('candidate_b2',))
++    p = orchestrate(run)
++    assert p.returncode == 2 and acceptance(run)['verdict'] == 'FAIL: incomplete or mismatched evidence'
++
++
++def test_learning_in_every_replicate_passes(tmp_path):
++    run = tmp_path / 'run'; build(run, cand_timely={0: 26, 1: 28, 2: 30})
++    p = orchestrate(run)
++    assert p.returncode == 0, p.stdout[-2000:] + p.stderr[-2000:]
++    assert acceptance(run)['verdict'] == 'PASS' and slurm(run, tmp_path).returncode == 0
++
++
++def test_engineering_failure_is_exit_4_and_keeps_artifacts(tmp_path):
++    run = tmp_path / 'run'; build(run, cand_timely={b: 30 for b in REPS})
++    (run / 'eval' / 'candidate_b1' / f'{SEEDS[0]}-greedy.json').unlink()    # re-evaluation fails on the stub checkpoint
++    p = orchestrate(run, STEPS='eval accept')
++    assert p.returncode == 4, p.stdout[-2000:] + p.stderr[-2000:]
++    st = status(run)
++    assert st['engineering_complete'] is False and any(s['step'].startswith('eval_cand_b1') for s in st['failed_steps'])
++    assert acceptance(run)['verdict'] == 'FAIL: incomplete or mismatched evidence'
++    assert (run / 'train' / 'cand_b1' / 'checkpoint.pt').exists() and (run / 'acceptance.log').exists()
+diff -ruN -x __pycache__ -x '*.pyc' start/oran-phase4-integrated/tests/portfolio/test_x_credit.py frozen/oran-phase4-integrated/tests/portfolio/test_x_credit.py
+--- start/oran-phase4-integrated/tests/portfolio/test_x_credit.py	1969-12-31 17:00:00.000000000 -0700
++++ frozen/oran-phase4-integrated/tests/portfolio/test_x_credit.py	2026-11-22 17:06:34.000000000 -0700
+@@ -0,0 +1,158 @@
++"""X cell-immediate credit assignment (rl/portfolio/x_credit.py) on real tiny-world cohorts.
++
++Three cohorts of the canonical initial X actor are collected once on the tiny temporal world (4 UEs per cell). The
++deterministic Sionna CIR of (receiver, TTI) is memoized inside this module only to shorten the test (outcomes are
++identical; the PHY source is untouched)."""
++import copy
++import json
++from pathlib import Path
++import pytest
++import torch
++
++from oran_scheduler.rl.portfolio import x_credit as XC
++from oran_scheduler.rl.portfolio.campaign_contract import validate_config, validate_x_credit
++from oran_scheduler.simulator.phase4_objective import SCALE_BITS, TARGET_Q
++
++ROOT = Path(__file__).resolve().parents[2]
++CFG = json.loads((ROOT / 'configs' / 'temporal' / 'X_credit_tiny_test.json').read_text())
++
++
++@pytest.fixture(scope='module')
++def cohorts():
++    from oran_scheduler.simulator import phase4_temporal_radio as R
++    src, memo = R.TemporalRadio._cir, {}
++
++    def cir(self, u, t, *, dense=False):
++        if dense:
++            return src(self, u, t, dense=True)
++        key = (self.seed, u, t)
++        if key not in memo:
++            memo[key] = src(self, u, t)
++        return memo[key]
++    R.TemporalRadio._cir = cir
++    try:
++        from run_phase4_portfolio_world_smoke import ACTORS
++        from oran_scheduler.rl.portfolio.integrated_training import IndependentLearner
++        from oran_scheduler.rl.portfolio.temporal_collection import collect_temporal
++        from oran_scheduler.rl.portfolio.w_service_duals import WServiceDualController
++        from oran_scheduler.simulator.phase4_temporal_protocol import TemporalProtocol
++        from oran_scheduler.utils.physical_rng import bootstrap
++        torch.use_deterministic_algorithms(True)
++        cfg = validate_config(copy.deepcopy(CFG))
++        bootstrap(cfg['seed'], 'X')
++        actor = ACTORS['X']()
++        learner = IndependentLearner('X', actor, cfg)
++        duals = WServiceDualController().snapshot()
++        p = TemporalProtocol(**cfg['temporal'])
++        out = []
++        for k in range(3):
++            row, traj = collect_temporal('X', actor.eval(), p, layout_seed=cfg['seed'], cohort_seed=cfg['seed'] + 1009 * k,
++                                         prices=duals, device='cpu')
++            out.append((row, traj))
++        yield dict(cfg=cfg, learner=learner, actor=actor, duals=duals, data=out, protocol=p)
++    finally:
++        R.TemporalRadio._cir = src
++
++
++def test_config_validation():
++    ok = dict(estimator='cell_immediate', baseline='block_loo', block_cohorts=6)
++    assert validate_x_credit(dict(ok)) == ok
++    for bad in (dict(ok, estimator='ue_band'), dict(ok, baseline='critic'), dict(ok, block_cohorts=1), dict(estimator='cell_immediate')):
++        with pytest.raises(ValueError):
++            validate_x_credit(bad)
++    base = json.loads((ROOT / 'configs' / 'temporal' / 'X_native.json').read_text())
++    gate = dict(block_cohorts=6, alpha=.05, statistic='sign-flip-unit-direction-v1')
++    with pytest.raises(ValueError):   # window baseline cannot be gated
++        validate_config(dict(base, x_credit=dict(ok, baseline='window'), x_update_gate=gate))
++    with pytest.raises(ValueError):   # block sizes must agree
++        validate_config(dict(base, x_credit=ok, x_update_gate=dict(gate, block_cohorts=8)))
++    for name in ('X_native', 'X_credit', 'X_credit_gated', 'X_credit_pooled', 'X_gated_pilot'):
++        validate_config(json.loads((ROOT / 'configs' / 'temporal' / f'{name}.json').read_text()))
++
++
++def test_per_ue_feedback_reconciles_with_cell_reward_costs_and_closure(cohorts):
++    A = cohorts['protocol'].active_cells
++    for row, traj in cohorts['data']:
++        ue = traj.physical_ue_feedback
++        assert ue is not None and ue.shape == (len(traj.records), 21, 2, 40)
++        fb = traj.physical_feedback
++        assert torch.allclose(8 * ue[:, :, 0].sum(-1) / SCALE_BITS, fb[:, :, 0], atol=1e-12)
++        # per-UE cost = s (q offered_u - timely_u) => q offered_u = cost_u / s + timely_u >= 0 and a multiple of q*128
++        q_offered = fb[:, :A, 1:41] * SCALE_BITS / 8 + ue[:, :A, 0]
++        assert bool((q_offered > -1e-6).all())
++        assert torch.allclose(q_offered / (TARGET_Q * 128), (q_offered / (TARGET_Q * 128)).round(), atol=1e-6)
++        assert int(ue[:, :, 0].sum()) == row['timely_bytes'] and int(ue[:, :, 1].sum()) == row['failed_bytes']
++        assert bool((ue[:, A:] == 0).all())                       # silent cells carry nothing
++
++
++def test_action_part_reproduces_native_step_and_lag_shift(cohorts):
++    duals = cohorts['duals']; A = cohorts['protocol'].active_cells
++    for _, traj in cohorts['data']:
++        D = XC.cell_action_rewards(traj, duals, active_cells=A)          # raises unless D + exogenous == native step
++        ue = traj.physical_ue_feedback.double(); s = 8.0 / SCALE_BITS
++        lam = duals.double()
++        assert torch.allclose(D, s * ((1 + lam[None, :A, :40]) * ue[:, :A, 0]).sum(-1)
++                              - s * sum(lam[None, :A, 40 + k] * ue[:, :A, 1, k::3].sum(-1) for k in range(3)), atol=1e-12)
++        I = XC.immediate_credit(traj, duals, lag=1, active_cells=A)
++        assert torch.allclose(I[:-1], D[1:]) and bool((I[-1] == 0).all())
++        assert torch.equal(XC.immediate_credit(traj, duals, lag=0, active_cells=A), D)
++
++
++def test_block_loo_advantages_are_shared_by_all_components_of_a_cell_tti(cohorts):
++    duals = cohorts['duals']; A = cohorts['protocol'].active_cells
++    trajs = [t for _, t in cohorts['data']]
++    batches = XC.block_batches(trajs, duals, lag=0, active_cells=A)
++    I = torch.stack([XC.immediate_credit(t, duals, lag=0, active_cells=A) for t in trajs])
++    assert torch.allclose(batches[0].baseline, (I[1] + I[2]) / 2) and len({b.advantage_scale for b in batches}) == 1
++    for k, b in enumerate(batches):
++        assert len(b.frames) == len(trajs[k].records)
++        for rec in trajs[k].records:
++            for c, snap in rec.actors.items():
++                vals = {b.advantages[(rec.tti_index, c, j)] for j, g in enumerate(snap.genuine.tolist()) if g}
++                assert len(vals) <= 1
++                if vals:
++                    assert vals.pop() == pytest.approx(float(I[k, rec.tti_index, c] - b.baseline[rec.tti_index, c]))
++
++
++def test_credit_batches_drive_the_unchanged_native_ppo_and_gate(cohorts):
++    from oran_scheduler.rl.portfolio.prefix_training import prefix_ppo_epochs
++    from oran_scheduler.rl.portfolio.x_evidence_gate import surrogate_gradient, pooled_prefix_ppo_epochs, sign_flip_agreement
++    duals = cohorts['duals']; A = cohorts['protocol'].active_cells
++    batches = XC.block_batches([t for _, t in cohorts['data']], duals, lag=0, active_cells=A)
++    actor = copy.deepcopy(cohorts['actor']).train()
++    reference = copy.deepcopy(actor).eval().requires_grad_(False)
++    grads = [surrogate_gradient(actor, b, entropy_coefficient=0.) for b in batches]
++    assert all(bool(torch.isfinite(g).all()) and float(g.norm()) > 0 for g in grads)
++    assert 0 < sign_flip_agreement(grads)['p_value'] <= 1
++    a1 = copy.deepcopy(actor); opt = torch.optim.Adam(a1.parameters(), lr=1e-4)
++    reps = pooled_prefix_ppo_epochs(a1, reference, opt, batches, epochs=2)
++    assert reps and reps[0]['accepted'] and reps[0]['max_log_ratio'] <= .2 and reps[0]['world_kl_estimate'] <= .42
++    assert any(not torch.equal(v, actor.state_dict()[k]) for k, v in a1.state_dict().items())
++    a2 = copy.deepcopy(actor); opt2 = torch.optim.Adam(a2.parameters(), lr=1e-4)
++    assert prefix_ppo_epochs(a2, reference, opt2, batches[0], epochs=2)[0]['accepted']
++
++
++def test_learner_window_and_block_modes_and_checkpoint_boundaries(cohorts):
++    from run_phase4_portfolio_world_smoke import ACTORS
++    from oran_scheduler.rl.portfolio.integrated_training import IndependentLearner
++    from oran_scheduler.utils.physical_rng import bootstrap
++    duals = cohorts['duals']
++    base = {k: v for k, v in cohorts['cfg'].items() if k not in ('x_credit', 'x_update_gate')}
++    win = validate_config(dict(base, x_credit=dict(estimator='cell_immediate', baseline='window', block_cohorts=3)))
++    bootstrap(win['seed'], 'X'); lw = IndependentLearner('X', ACTORS['X'](), win)
++    r0 = lw.update(cohorts['data'][0][1], (), duals)
++    assert r0['actor'] == [] and r0['x_gate']['decision'].startswith('no baseline yet') and r0['critic'] == []
++    r1 = lw.update(cohorts['data'][1][1], (), duals)
++    assert r1['x_gate']['decision'] in ('per-cohort PPO update', 'PPO rejected by trust guard')
++    st = lw.state_dict(); assert len(st['x_credit_window']['history']) == 2
++    bootstrap(win['seed'], 'X'); lw2 = IndependentLearner('X', ACTORS['X'](), win); lw2.load_state_dict(st)
++    assert all(torch.equal(a, b) for a, b in zip(lw.x_credit_window.history, lw2.x_credit_window.history))
++    blk = validate_config(dict(base, x_credit=dict(estimator='cell_immediate', baseline='block_loo', block_cohorts=2)))
++    bootstrap(blk['seed'], 'X'); lb = IndependentLearner('X', ACTORS['X'](), blk)
++    r = lb.update(cohorts['data'][0][1], (), duals)
++    assert r['x_gate']['decision'] == 'collecting block' and not lb.commit_boundary()
++    with pytest.raises(ValueError):
++        lb.state_dict()
++    r = lb.update(cohorts['data'][1][1], (), duals)
++    assert r['x_gate']['decision'] in ('pooled PPO update', 'pooled PPO rejected by trust guard') and lb.commit_boundary()
++    assert 'p_value' in r['x_gate'] and r['x_gate']['cohorts'] == 2
+diff -ruN -x __pycache__ -x '*.pyc' start/oran-phase4-integrated/tests/portfolio/test_x_scientific_acceptance.py frozen/oran-phase4-integrated/tests/portfolio/test_x_scientific_acceptance.py
+--- start/oran-phase4-integrated/tests/portfolio/test_x_scientific_acceptance.py	2026-11-20 00:00:00.000000000 -0700
++++ frozen/oran-phase4-integrated/tests/portfolio/test_x_scientific_acceptance.py	2026-11-22 15:33:36.000000000 -0700
+@@ -6,7 +6,7 @@
+ import json
+ from pathlib import Path
+ import pytest
+-import scientific_phase4_x as gate
++import scientific_phase4_x_v1 as gate
+ 
+ DATA = Path(__file__).parent / 'data' / 'x_cuda_16852770_rows.json'
+ B = dict(candidate_source='cand', reference_source='ref', candidate_checkpoint_sha256='ckc', reference_checkpoint_sha256='ckr',
+diff -ruN -x __pycache__ -x '*.pyc' start/oran-phase4-integrated/tests/portfolio/test_x_scientific_acceptance_v2.py frozen/oran-phase4-integrated/tests/portfolio/test_x_scientific_acceptance_v2.py
+--- start/oran-phase4-integrated/tests/portfolio/test_x_scientific_acceptance_v2.py	1969-12-31 17:00:00.000000000 -0700
++++ frozen/oran-phase4-integrated/tests/portfolio/test_x_scientific_acceptance_v2.py	2026-11-22 15:46:13.000000000 -0700
+@@ -0,0 +1,152 @@
++"""X scientific acceptance v2 (scripts/scientific_phase4_x.py): every declared replicate is judged on its own.
++
++Synthetic units carry only the fields the gate reads. The historical CUDA job-16852770 rows (zero greedy service with
++Slurm COMPLETED 0:0) are reused as one collapsed replicate."""
++import copy
++import json
++from pathlib import Path
++import pytest
++import scientific_phase4_x as gate
++
++DATA = Path(__file__).parent / 'data' / 'x_cuda_16852770_rows.json'
++ALL = gate.PILOT + gate.FRESH + gate.CONFIRMATION
++REPS = ('b0', 'b1', 'b2')
++
++
++def bindings(reps=REPS, *, accepted=3, change=0.5, resume_after=1, mu=True):
++    return dict(replicates=list(reps), device='cpu', candidate_source='src', reference_source='src', initial_weights_sha256='w0',
++                candidate={r: dict(checkpoint_sha256=f'ck{r}', weights_sha256=f'wc{r}', accepted_actor_updates=accepted,
++                                   actor_parameter_change_l2=change) for r in reps},
++                reference={r: dict(checkpoint_sha256=f'rk{r}', weights_sha256=f'wr{r}') for r in reps},
++                resume_check=dict(exact=True, accepted_actor_updates=2, accepted_after_resume_point=resume_after),
++                baselines={'SU-PF': 'x', 'MU-PF': dict(available=False, reason='not on this path')} if mu else {})
++
++
++def unit(arm, seed, mode, offered, timely, assignments):
++    if arm == 'initial':
++        prov = ('src', 'ckb0', 'w0')
++    elif arm == 'PF':
++        prov = ('src', None, None)
++    else:
++        kind, r = arm.split('_')
++        prov = ('src', ('ck' if kind == 'candidate' else 'rk') + r, ('wc' if kind == 'candidate' else 'wr') + r)
++    return dict(seed=seed, mode=mode, source_sha256=prov[0], checkpoint_sha256=prov[1], weights_sha256=prov[2], device='cpu',
++                weights='PF' if arm == 'PF' else 'trained',
++                metrics=dict(offered_bytes=offered, timely_bytes=timely, failed_bytes=offered - timely, physical_ttis=16,
++                             scheduled_user_rbg_assignments=assignments, offered_packets=offered // 128, timely_packets=timely // 128))
++
++
++def matrix(reps=REPS, *, cand=None, init=20, ref=22, sampled=20, cand_sampled=None, seeds=ALL):
++    cand = cand or {r: 26 for r in reps}
++    u = {}
++    for s in seeds:
++        o = 128 * 80
++        u[('initial', s, 'greedy')] = unit('initial', s, 'greedy', o, 128 * init, 900)
++        u[('initial', s, 'sampled')] = unit('initial', s, 'sampled', o, 128 * sampled, 800)
++        u[('PF', s, 'PF')] = unit('PF', s, 'PF', o, 128 * 8, 300)
++        for r in reps:
++            c = cand[r](s) if callable(cand[r]) else cand[r]
++            u[(f'candidate_{r}', s, 'greedy')] = unit(f'candidate_{r}', s, 'greedy', o, 128 * c, 0 if c == 0 else 900)
++            u[(f'candidate_{r}', s, 'sampled')] = unit(f'candidate_{r}', s, 'sampled', o, 128 * (cand_sampled or sampled), 800)
++            u[(f'reference_{r}', s, 'greedy')] = unit(f'reference_{r}', s, 'greedy', o, 128 * ref, 900)
++            u[(f'reference_{r}', s, 'sampled')] = unit(f'reference_{r}', s, 'sampled', o, 128 * sampled, 800)
++    return u
++
++
++def test_all_replicates_learning_passes_with_interval():
++    r = gate.assess(matrix(cand={'b0': 25, 'b1': 26, 'b2': 28}), bindings())
++    assert r['passed'] and r['verdict'] == 'PASS' and gate.exit_code(r) == 0
++    assert r['classification'].startswith('proven learning')
++    agg = r['aggregate']['pilot']['learning_greedy_pp']
++    assert agg['n'] == 3 and agg['ci95'][0] < agg['mean'] < agg['ci95'][1] and agg['negative'] == 0
++
++
++def test_unchanged_actor_fails_learning_and_update_checks():
++    u = matrix(cand={r: 20 for r in REPS})          # candidate = initial delivery
++    r = gate.assess(u, bindings(accepted=0, change=0.0))
++    assert r['evidence_complete'] and not r['passed'] and gate.exit_code(r) == 3
++    for rep in r['replicate_results'].values():
++        assert not rep['checks']['R2_learning_gain_every_split'] and not rep['checks']['R5_accepted_actor_updates']
++    assert r['classification'].startswith('stabilization only')
++
++
++def test_improvement_without_accepted_update_is_not_learning():
++    b = bindings(accepted=0, change=0.0)
++    for r in REPS:
++        b['candidate'][r]['weights_sha256'] = 'w0'
++    u = matrix()
++    for k, v in u.items():
++        if k[0].startswith('candidate_'):
++            v['weights_sha256'] = 'w0'
++    r = gate.assess(u, b)
++    assert not r['passed'] and not r['checks']['C4_every_replicate_passes']
++
++
++def test_one_success_cannot_conceal_two_collapsed_replicates():
++    u = matrix(cand={'b0': 35, 'b1': 0, 'b2': 0})
++    r = gate.assess(u, bindings())
++    assert r['evidence_complete'] and not r['passed'] and gate.exit_code(r) == 3
++    assert r['replicate_results']['b0']['verdict'] == 'PASS'
++    assert r['replicate_results']['b1']['zero_service_seeds'] == list(ALL)
++    assert r['classification'].startswith('failure: trained greedy zero-service')
++
++
++def test_historical_cuda_zero_service_replicate_fails():
++    rows = [r for r in json.loads(DATA.read_text()) if r['arm'] == 'previous-candidate' and r['weights'] == 'trained'
++            and r['mode'] == 'greedy' and r['seed'] in gate.PILOT + gate.FRESH]
++    assert rows and all(r['scheduled_user_rbg_assignments'] == 0 for r in rows)   # Slurm COMPLETED 0:0, zero service
++    u = matrix(reps=('b0',), seeds=gate.PILOT + gate.FRESH)
++    for row in rows:
++        m = u[('candidate_b0', row['seed'], 'greedy')]['metrics']
++        m.update(timely_bytes=row['timely_bytes'], scheduled_user_rbg_assignments=0, failed_bytes=m['offered_bytes'] - row['timely_bytes'])
++    r = gate.assess(u, bindings(reps=('b0',)), splits=(('pilot', gate.PILOT), ('fresh', gate.FRESH)))
++    assert r['evidence_complete'] and not r['passed'] and gate.exit_code(r) == 3
++    assert not r['replicate_results']['b0']['checks']['R1_greedy_service_every_seed']
++
++
++def test_missing_declared_replicate_is_incomplete_not_a_smaller_sample():
++    u = {k: v for k, v in matrix().items() if k[0] not in ('candidate_b2', 'reference_b2')}
++    r = gate.assess(u, bindings())
++    assert not r['evidence_complete'] and gate.exit_code(r) == 2
++    assert r['verdict'] == 'FAIL: incomplete or mismatched evidence'
++
++
++def test_partial_matrix_and_no_declared_replicates_fail_closed():
++    u = matrix(); del u[('candidate_b1', gate.CONFIRMATION[0], 'sampled')]
++    assert gate.exit_code(gate.assess(u, bindings())) == 2
++    assert gate.exit_code(gate.assess(matrix(), dict(bindings(), replicates=[]))) == 2
++
++
++def test_offered_demand_mismatch_and_binding_mismatch_fail_closed():
++    u = matrix(); m = u[('reference_b0', gate.PILOT[0], 'greedy')]['metrics']
++    m['offered_bytes'] += 128; m['failed_bytes'] += 128
++    assert gate.exit_code(gate.assess(u, bindings())) == 2
++    u = matrix(); u[('candidate_b1', gate.FRESH[0], 'greedy')]['weights_sha256'] = 'other'
++    r = gate.assess(u, bindings())
++    assert not r['checks']['C2_bindings'] and gate.exit_code(r) == 2
++
++
++def test_sampled_degradation_and_resume_without_update_fail():
++    r = gate.assess(matrix(cand_sampled=17), bindings())
++    assert not r['passed'] and not r['replicate_results']['b0']['checks']['R4_sampled_not_degraded']
++    r = gate.assess(matrix(), bindings(resume_after=0))
++    assert not r['passed'] and not r['checks']['C5_exact_resume_with_accepted_update']
++    r = gate.assess(matrix(), bindings(mu=False))
++    assert not r['checks']['C6_baselines_reported']
++
++
++def test_loss_on_confirmation_only_fails_that_replicate():
++    conf = set(gate.CONFIRMATION)
++    u = matrix(cand={'b0': 26, 'b1': lambda s: 18 if s in conf else 30, 'b2': 26})
++    r = gate.assess(u, bindings())
++    assert not r['passed'] and r['replicate_results']['b1']['negative_seeds']['confirmation'] == list(gate.CONFIRMATION)
++    assert r['classification'].startswith('inconsistent')
++
++
++def test_main_writes_acceptance_and_returns_exit_code(tmp_path):
++    for (arm, s, m), v in matrix(cand={r: 20 for r in REPS}).items():
++        p = tmp_path / 'units' / arm / f'{s}-{m}.json'; p.parent.mkdir(parents=True, exist_ok=True); p.write_text(json.dumps(v))
++    (tmp_path / 'bindings.json').write_text(json.dumps(bindings(accepted=0, change=0.0)))
++    assert gate.main(['--root', str(tmp_path), '--device', 'cpu']) == 3
++    acc = json.loads((tmp_path / 'ACCEPTANCE.json').read_text())
++    assert acc['verdict'] == 'FAIL: scientific criteria' and acc['schema'] == 'x-scientific-acceptance-v2'
+diff -ruN -x __pycache__ -x '*.pyc' start/oran-phase4-integrated/chpc_x/README_CHPC_X.md frozen/oran-phase4-integrated/chpc_x/README_CHPC_X.md
+--- start/oran-phase4-integrated/chpc_x/README_CHPC_X.md	2026-11-20 00:00:00.000000000 -0700
++++ frozen/oran-phase4-integrated/chpc_x/README_CHPC_X.md	2026-11-23 00:00:32.282021016 -0700
+@@ -1,79 +1,96 @@
+-# Architecture X — bounded CHPC acceptance (one GPU)
++# Architecture X — bounded CHPC acceptance v2 (one GPU) and historical job 16852770
+ 
+-Nothing here has been run on CUDA. All commands run from the unpacked checkout; every script prints the source
+-fingerprint and config hashes. The scripts never submit jobs themselves except `submit_x_gpu_acceptance.sh` when you
+-run it without `--dry-run`. They write only under the run directory you name.
++Nothing in this package has been run on CUDA, and no Slurm job has been submitted. Every script prints the source
++fingerprint and config hashes, and writes only under the run directory you name. The only command that submits anything
++is `submit_x_gpu_acceptance.sh` without `--dry-run`; run it only when you have authorized the job.
+ 
+-## 0. Login-node checks (no GPU)
++## 0. Login-node checks (no GPU, no Slurm)
+ 
+ ```bash
+ cd /path/to/oran-phase4-integrated
+-sha256sum -c --quiet SHA256SUMS.txt && cat SOURCE_SHA256      # expect a5fb4e9c…1b86
+-python scripts/run_phase4_integrated.py --config configs/temporal/X_gated_pilot.json --preflight
+-bash chpc_x/collect_x_history.sh                             # optional, read-only: job 16852770 step files -> small .tgz
++sha256sum -c --quiet SHA256SUMS.txt && cat SOURCE_SHA256      # must print the fingerprint in x_repair2/README.md
++python scripts/run_phase4_integrated.py --config configs/temporal/X_credit.json --preflight
++bash chpc_x/submit_x_gpu_acceptance.sh --dry-run           # prints the exact sbatch line; submits nothing
+ ```
+ 
+-`collect_x_history.sh` copies `candidate-X-steps.json`, `candidate-steps/*.pt`, `candidate/X/checkpoint.pt`,
+-`frozen/*.json` and any `*root*.json` from `~/oran-sx-review-20261111/corrected-X-20261112T013357Z/` (or the directory
+-you pass) into a new archive with SHA256s. It lists anything missing and exits 3 if nothing was found. To locate the
+-first historical CUDA crossing from those files (GPU node, a few minutes):
++## 1. Historical CUDA job 16852770 (read-only; login node, then a few GPU minutes)
+ 
+ ```bash
+-tar xzf x-history-16852770-*.tgz
+-python chpc_x/x_history_probe.py --device cuda:0 --initial-from x-history/candidate/X/checkpoint.pt \
+-  --steps x-history/candidate-steps/*.pt --out x-history-probe.json
++bash chpc_x/collect_x_history.sh ~/oran-sx-review-20261111/corrected-X-20261112T013357Z ~/x-history-16852770.tgz
++tar xzf ~/x-history-16852770.tgz -C ~                       # -> ~/x-history/...
++ls ~/x-history/candidate-steps | head                      # per-update actor files; none -> the crossing cannot be located
++# on a GPU node you are already allowed to use (salloc/srun is a Slurm job: only with your authorization). --device cpu
++# also runs on the login node, but its panel public inputs are the CPU ones, so it does not verify the CUDA crossing:
++python chpc_x/x_history_probe.py --device cuda:0 --initial-from ~/x-history/candidate/X/checkpoint.pt \
++  --steps ~/x-history/candidate-steps/*.pt --out ~/x-history-probe.json
++python -c "import json,os; r=json.load(open(os.path.expanduser('~/x-history-probe.json'))); print('first zero-service step:', r['first_zero_service_step']); print(json.dumps(r['first_service_loss_per_state'][:5], indent=1))"
+ ```
+ 
+-## 1. One-command acceptance (sbatch)
++The collector copies `candidate-X-steps.json`, `candidate-steps/*.pt`, `candidate/X/{checkpoint.pt,results.json,runtime.json}`,
++`frozen/*.json`, `*root*.json` and `reference/X/checkpoint.pt` into a new archive with SHA256s, lists anything missing,
++and exits 3 if nothing was found. It never writes into the job directory. The probe evaluates every saved step on the
++fixed pilot-seed panel and reports, per step, greedy goal/residual STOP margins and service; the first step whose greedy
++residual decisions all become STOP is the first recorded crossing. If `candidate-steps/` was not saved by that job, the
++crossing cannot be located from the saved evidence. Report that result as it is; do not infer it.
++
++## 2. One-command acceptance (sbatch; only after you authorize it)
+ 
+ ```bash
+-bash chpc_x/submit_x_gpu_acceptance.sh --dry-run          # prints the exact sbatch line; submits nothing
+-bash chpc_x/submit_x_gpu_acceptance.sh                    # soc-gpu-np, 1 GPU, 4 CPUs, 32 GB, 8 h, mail BEGIN/END/FAIL
+-bash chpc_x/submit_x_gpu_acceptance.sh --run-dir <RUN> --resume   # continue the same run after a stop
++bash chpc_x/submit_x_gpu_acceptance.sh --dry-run
++bash chpc_x/submit_x_gpu_acceptance.sh                      # soc-gpu-np, 1 GPU, 4 CPUs, 32 GB, 12 h, mail BEGIN/END/FAIL
++bash chpc_x/submit_x_gpu_acceptance.sh --run-dir <RUN> --resume
+ ```
+ 
+ Or inside an existing allocation:
+ 
+ ```bash
+-salloc --account=soc-gpu-np --partition=soc-gpu-np --gres=gpu:1 --cpus-per-task=4 --mem=32G --time=08:00:00
+ conda activate oran_scheduler
+-RUN=$HOME/oran-x-acceptance/x-$(date -u +%Y%m%dT%H%M%SZ) bash chpc_x/run_x_gpu_acceptance.sh
++EXTRA_SEEDS="25790023 25791032 25792041 25793050" RUN=$HOME/oran-x-acceptance/x-$(date -u +%Y%m%dT%H%M%SZ) \
++  bash chpc_x/run_x_gpu_acceptance.sh; echo "exit=$?"
+ ```
+ 
+-Monitor with `tail -f <RUN>/acceptance.log` and `squeue -u $USER`. Steps run in order and each one skips committed work:
++Monitor with `tail -f <RUN>/acceptance.log`, `squeue -u $USER`, `sacct -j <JOBID> --format=JobID,State,ExitCode,Elapsed`.
+ 
+ | Step | What it does | Output |
+ |---|---|---|
+-| preflight | fingerprints of candidate and reference (2a89, from `reference/`), config hashes, torch/CUDA/Sionna | `preflight.json` |
+-| smoke | serializes the CPU canonical initial weights; CUDA determinism (two greedy rollouts); CPU vs CUDA greedy decisions on identical weights and inputs | `smoke/gpu_smoke.json` |
+-| first_update | 8 behavior-seed replicates of the first update, CUDA init; then the device-matched control (CPU weights + CPU sampling streams on CUDA) | `first_update/*/summary.json` |
+-| resume | gated learner, 12 cohorts straight vs interrupted after 8 and resumed; field-by-field comparison | `resume/resume_check.json` |
+-| train | repaired (gated, `X_gated_pilot.json`) and reference (2a89 native, `temporal/X.json`) learners, `COHORTS` each (default 18 = three gate blocks), behavior offsets `REPLICATES` (default 0 1 2) | `train/{rep,ref}_b*/` |
+-| eval | 8 seeds × {greedy, sampled} for every trained model, the initial actor, and SU-PF | `eval/*/<seed>-<mode>.json`, `replicates.json` |
+-| accept | `scripts/scientific_phase4_x.py` on candidate = rep_b0, reference = ref_b0 | `acceptance/ACCEPTANCE.json`, exit code in the log |
+-
+-Seeds: pilot 22490017 22491026 22492035 22493044; historical fresh 23590019 23591028; confirmation 24690017 24691026,
+-predeclared before the repair decision. Run a subset with `STEPS="smoke first_update"` etc.
+-
+-## 2. Budget
+-
+-The historical job 16852770 took 26:46 for two 4-cohort trainings plus 48 evaluation rollouts, i.e. roughly 1.5–2 min per
+-16-TTI cohort with an update and well under a minute per evaluation rollout on an RTX 6000 Ada. Defaults are 6 runs × 18
+-cohorts (108 cohorts), 24 resume-check cohorts, 16 first-update replicates and about 120 evaluation units: about 4.5–6 h.
+-For a shorter job use `--cohorts 12 --replicates "0 1"`. The `x_update_gate` block is 6: give a multiple of 6 cohorts,
+-because the gated learner checkpoints only at block boundaries.
++| preflight | fingerprint, config hashes, torch/CUDA/Sionna | `preflight.json` |
++| smoke | serialized CPU initial weights; CUDA determinism; CPU vs CUDA greedy on identical weights and inputs | `smoke/gpu_smoke.json` |
++| first_update | native first-update replicates on CUDA init, plus the device-matched control | `first_update/*/summary.json` |
++| resume | candidate learner, 12 cohorts straight vs interrupted after 8 and resumed; counts accepted updates after the restore | `resume/resume_check.json` |
++| train | for every replicate b in `REPLICATES`: candidate C (`X_credit.json`), reference A (`X_native.json`), ablations B (`X_gated_pilot.json`) and D (`X_credit_pooled.json`) | `train/{cand,ref,ablB,ablD}_b*/` |
++| eval | 8 predeclared + 4 extra seeds × {greedy, sampled} for every trained model and the initial actor; SU-PF once per seed | `eval/*/<seed>-<mode>.json` |
++| accept | `scripts/scientific_phase4_x.py` v2 over ALL declared replicates, then `chpc_x/x_extra_split.py` on the extra seeds (can only turn a PASS into a FAIL) | `acceptance/ACCEPTANCE.json`, `acceptance/EXTRA_SPLIT.json` |
++
++Seeds: pilot 22490017 22491026 22492035 22493044; historical fresh 23590019 23591028; confirmation 24690017 24691026
++(predeclared 2026-11-20). Extra replication seeds 25790023 25791032 25792041 25793050 (declared 2026-11-23, never
++evaluated by any run). They are needed because the CPU ablation picked C as the GPU candidate after C's results on the
++predeclared seeds were known, so those seeds alone cannot confirm C. Run a subset with `STEPS="smoke resume"` etc. `ABLATIONS=""` drops B and C, which takes about
++half the training time.
++
++### Exit status: engineering completion is not scientific acceptance
++
++| Exit (Slurm state) | Meaning |
++|---|---|
++| 0 (COMPLETED) | every step completed and ACCEPTANCE.json says PASS |
++| 3 (FAILED) | every step completed; scientific criteria failed (e.g. no learning gain, zero-service replicate) |
++| 2 (FAILED) | evidence incomplete or mismatched (a declared replicate or unit missing, binding mismatch) |
++| 4 (FAILED) | an engineering step failed; logs, checkpoints, units and ACCEPTANCE.json are kept |
++
++`ENGINEERING_STATUS.json` lists every step and its exit status. `ACCEPTANCE.json` gives a verdict for each replicate and
++for the run as a whole, the per-split gains, replicate means, standard deviations and 95% t-intervals, the seeds where
++a replicate lost delivery, and a classification (proven learning / stabilization only / inconsistent / failure /
++inconclusive). The run passes only if every replicate passes.
++
++## 3. Budget
++
++Historical job 16852770: about 1.5–2 min per 16-TTI native cohort with an update on an RTX 6000 Ada. The credit arms skip
++the X critic, so their cohorts are cheaper. Defaults: 4 arms × 3 replicates × 18 cohorts, 24 resume-check cohorts,
++about 330 evaluation units (12 seeds), and smoke and first-update checks: about 9–11 h. The job asks for 12 h. A shorter job:
++`--cohorts 12` (two blocks) or `ABLATIONS=""`. The credit and gate blocks are 6 cohorts, so give a multiple of 6.
+ 
+-## 3. Result collection
++## 4. Result collection
+ 
+ ```bash
+-tar czf x-acceptance-results.tgz -C <RUN> acceptance.log preflight.json smoke first_update resume/resume_check.json \
+-   train/*/results.json train/*/replicate.json eval replicates.json acceptance
++tar czf x-acceptance-results.tgz -C <RUN> acceptance.log ENGINEERING_STATUS.json preflight.json smoke first_update \
++   resume/resume_check.json train/*/results.json train/*/replicate.json eval replicates.json acceptance
+ ```
+-
+-## 4. Reading the result
+-
+-`ACCEPTANCE.json` is PASS only if the repaired policy serves on every seed, beats the initial actor on pilot, fresh and
+-confirmation splits, is not worse than the reference trained policy, keeps sampled delivery within 2 pp, and resumed
+-exactly. A Slurm COMPLETED state or exit 0 of the training steps says nothing about this. Report a FAIL as it is; with
+-the gate closed throughout (no agreed direction in any block), the repaired actor equals the initial actor and C5 fails
+-by construction. That is the expected negative outcome if the policy gradient stays below the noise level.
+diff -ruN -x __pycache__ -x '*.pyc' start/oran-phase4-integrated/chpc_x/make_bindings.py frozen/oran-phase4-integrated/chpc_x/make_bindings.py
+--- start/oran-phase4-integrated/chpc_x/make_bindings.py	2026-11-20 00:00:00.000000000 -0700
++++ frozen/oran-phase4-integrated/chpc_x/make_bindings.py	2026-11-22 15:45:13.000000000 -0700
+@@ -1,32 +1,88 @@
+ #!/usr/bin/env python3
+-"""Write bindings.json for scripts/scientific_phase4_x.py from the two training runs (no evaluation results are read)."""
+-import argparse, hashlib, json, sys
++"""Write bindings.json (v2) for scripts/scientific_phase4_x.py from the training runs. No evaluation result is read.
++
++Every DECLARED replicate is listed, also when its run is missing or unreadable: the acceptance gate then fails closed on
++the missing evidence instead of judging a smaller sample.
++
++    make_bindings.py --train-root RUN/train --replicates b0 b1 b2 --candidate-prefix cand_ --reference-prefix ref_ \
++        --candidate-source SRC --reference-source REF --resume RUN/resume/resume_check.json --device cuda:0 --out FILE
++"""
++import argparse, hashlib, json, math, sys
+ from pathlib import Path
+ 
+-def main():
+-    ap = argparse.ArgumentParser()
+-    for k in ('--candidate-run', '--reference-run', '--candidate-source', '--reference-source', '--out'):
+-        ap.add_argument(k, type=Path, required=True)
+-    ap.add_argument('--resume', type=Path); ap.add_argument('--device', required=True)
+-    a = ap.parse_args()
++MU_PF = dict(available=False, reason='no MU-PF scheduler exists on the temporal X simulator path; only the reported-CSI '
++                                     'SU-PF baseline (scheduler arch PF in temporal_collection.policy_step) is evaluated')
++
++
++def accepted_updates(reports):
++    """Cohorts whose update applied an accepted actor step (native PPO epoch or a pooled gated update)."""
++    n = 0
++    for r in reports:
++        actor = (r.get('update') or {}).get('actor') or []
++        if isinstance(actor, list) and any(isinstance(x, dict) and x.get('accepted') for x in actor):
++            n += 1
++    return n
++
++
++def run_entry(run, digest, unpack, torch):
++    p = run / 'checkpoint.pt'
++    entry = dict(run=str(run))
++    try:
++        payload = unpack(torch.load(p, map_location='cpu', weights_only=True))
++        initial, actor = payload['learner']['x_initial'], payload['learner']['modules']['actor']
++        entry.update(checkpoint_sha256=hashlib.sha256(p.read_bytes()).hexdigest(), weights_sha256=digest(actor),
++                     initial_weights_sha256=digest(initial), cohorts=payload['next_cohort'],
++                     actor_parameter_change_l2=math.sqrt(sum(float((actor[k].double() - initial[k].double()).square().sum())
++                                                             for k in actor)))
++    except Exception as exc:  # recorded, never silently skipped
++        entry['error'] = f'checkpoint: {type(exc).__name__}: {exc}'
++    try:
++        reports = json.loads((run / 'results.json').read_text())['reports']
++        entry['accepted_actor_updates'] = accepted_updates(reports)
++        entry['results_cohorts'] = len(reports)
++    except Exception as exc:
++        entry['error'] = (entry.get('error', '') + f' results: {type(exc).__name__}: {exc}').strip()
++    return entry
++
++
++def main(argv=None):
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument('--train-root', type=Path, required=True)
++    ap.add_argument('--replicates', nargs='+', required=True)
++    ap.add_argument('--candidate-prefix', default='cand_'); ap.add_argument('--reference-prefix', default='ref_')
++    ap.add_argument('--candidate-source', type=Path, required=True); ap.add_argument('--reference-source', type=Path, required=True)
++    ap.add_argument('--resume', type=Path); ap.add_argument('--device', required=True); ap.add_argument('--out', type=Path, required=True)
++    a = ap.parse_args(argv)
+     sys.path.insert(0, str(a.candidate_source / 'src'))
+     import torch
+     from oran_scheduler.rl.portfolio.campaign_contract import source_fingerprint
+     from oran_scheduler.rl.portfolio.checkpoint_v2 import unpack
+     from oran_scheduler.utils.repro_trace import digest
+-    def ck(run):
+-        p = run / 'checkpoint.pt'; payload = unpack(torch.load(p, map_location='cpu', weights_only=True))
+-        return hashlib.sha256(p.read_bytes()).hexdigest(), payload
+-    csha, cpay = ck(a.candidate_run); rsha, rpay = ck(a.reference_run)
+-    resume = json.loads(a.resume.read_text()) if a.resume and a.resume.exists() else {}
+-    b = dict(candidate_source=source_fingerprint(a.candidate_source), reference_source=source_fingerprint(a.reference_source),
+-             candidate_checkpoint_sha256=csha, reference_checkpoint_sha256=rsha,
+-             initial_weights_sha256=digest(cpay['learner']['x_initial']),
+-             candidate_weights_sha256=digest(cpay['learner']['modules']['actor']),
+-             reference_weights_sha256=digest(rpay['learner']['modules']['actor']), device=a.device,
+-             candidate_cohorts=cpay['next_cohort'], reference_cohorts=rpay['next_cohort'],
+-             resume_check=dict(exact=resume.get('exact') is True, file=str(a.resume) if a.resume else None,
+-                               config=resume.get('config'), cohorts=resume.get('cohorts')))
+-    a.out.write_text(json.dumps(b, indent=1)); print(json.dumps(b, indent=1))
++    cand = {r: run_entry(a.train_root / f'{a.candidate_prefix}{r}', digest, unpack, torch) for r in a.replicates}
++    ref = {r: run_entry(a.train_root / f'{a.reference_prefix}{r}', digest, unpack, torch) for r in a.replicates}
++    initial = sorted({e.get('initial_weights_sha256') for e in cand.values() if e.get('initial_weights_sha256')})
++    resume = {}
++    if a.resume and a.resume.exists():
++        try:
++            resume = json.loads(a.resume.read_text())
++        except ValueError:
++            resume = {}
++    b = dict(schema='x-acceptance-bindings-v2', replicates=list(a.replicates), device=a.device,
++             candidate_source=source_fingerprint(a.candidate_source), reference_source=source_fingerprint(a.reference_source),
++             initial_weights_sha256=initial[0] if len(initial) == 1 else None, initial_weights_conflict=len(initial) > 1,
++             candidate=cand, reference=ref,
++             resume_check=dict(exact=resume.get('exact') is True, accepted_actor_updates=resume.get('accepted_actor_updates'),
++                               accepted_after_resume_point=resume.get('accepted_after_resume_point'),
++                               file=str(a.resume) if a.resume else None, config=resume.get('config'),
++                               cohorts=resume.get('cohorts'), interrupt_after=resume.get('interrupt_after')),
++             baselines={'SU-PF': 'reported-CSI SU-PF (x_eval_unit --weights PF)', 'MU-PF': MU_PF})
++    a.out.parent.mkdir(parents=True, exist_ok=True)
++    a.out.write_text(json.dumps(b, indent=1))
++    print(json.dumps(dict(replicates=b['replicates'], initial=b['initial_weights_sha256'],
++                          candidate={r: {k: e.get(k) for k in ('accepted_actor_updates', 'actor_parameter_change_l2', 'error')} for r, e in cand.items()},
++                          resume=b['resume_check']), indent=1))
++    return 0
++
+ 
+-if __name__ == '__main__': main()
++if __name__ == '__main__':
++    sys.exit(main())
+diff -ruN -x __pycache__ -x '*.pyc' start/oran-phase4-integrated/chpc_x/run_x_gpu_acceptance.sh frozen/oran-phase4-integrated/chpc_x/run_x_gpu_acceptance.sh
+--- start/oran-phase4-integrated/chpc_x/run_x_gpu_acceptance.sh	2026-11-20 00:00:00.000000000 -0700
++++ frozen/oran-phase4-integrated/chpc_x/run_x_gpu_acceptance.sh	2026-11-23 00:00:00.563251141 -0700
+@@ -1,76 +1,124 @@
+ #!/usr/bin/env bash
+-# Bounded, resumable X acceptance inside ONE GPU allocation (or on CPU for a dry wiring test with DEVICE=cpu).
+-# Every step skips work already committed in RUN, so re-running the same command after a wall-clock stop resumes.
+-#   RUN        run directory (required, absolute)          DEVICE     cuda:0 (default) | cpu
+-#   COHORTS    training cohorts per run (default 18 = three gate blocks)
+-#   REPLICATES behavior-seed offsets per arm (default "0 1 2")
+-#   STEPS      subset of: preflight smoke first_update resume train eval accept (default: all, in order)
+-set -euo pipefail
++# Bounded, resumable X acceptance inside ONE GPU allocation (DEVICE=cpu for a wiring test). v2.
++# Every step skips work already committed in RUN, so re-running the same command after a stop resumes.
++#   RUN               run directory (required, absolute)       DEVICE   cuda:0 (default) | cpu
++#   COHORTS           training cohorts per run (default 18 = three 6-cohort gate blocks)
++#   REPLICATES        behavior-seed offsets, each a separate replicate of every arm (default "0 1 2")
++#   CANDIDATE_CONFIG  candidate config in this source (default temporal/X_credit.json = C, cell-immediate credit with the
++#                     native per-cohort update; predeclared for the confirmatory GPU run on 2026-11-23, x_repair2/TRACKER.md)
++#   REFERENCE_CONFIG  previous native learner (A) in this source (default temporal/X_native.json)
++#   ABLATIONS         extra arms NAME=config, reported, not part of the verdict
++#                     (default "B=temporal/X_gated_pilot.json D=temporal/X_credit_pooled.json"; "" disables)
++#   EXTRA_SEEDS       never-used replication seeds checked by chpc_x/x_extra_split.py in addition to the predeclared
++#                     splits (default empty; the submit script passes "25790023 25791032 25792041 25793050")
++#   STEPS             subset of: preflight smoke first_update resume train eval accept (default: all, in order)
++# Exit status (also the Slurm job state): 0 = engineering complete AND scientific PASS; 3 = scientific FAIL;
++# 2 = incomplete or mismatched evidence; 4 = an engineering step failed (logs, checkpoints, units and ACCEPTANCE.json are
++# kept); 0 with "NOT EVALUATED" only when STEPS excludes accept. ENGINEERING_STATUS.json records every step.
++set -uo pipefail
+ HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"; SRC="$(dirname "$HERE")"
+ : "${RUN:?set RUN to an absolute run directory}"; DEVICE="${DEVICE:-cuda:0}"; COHORTS="${COHORTS:-18}"
+-REPLICATES="${REPLICATES:-0 1 2}"; REPLICATES="${REPLICATES//[:,]/ }"; STEPS="${STEPS:-preflight smoke first_update resume train eval accept}"
++REPLICATES="${REPLICATES:-0 1 2}"; REPLICATES="${REPLICATES//[:,]/ }"
++STEPS="${STEPS:-preflight smoke first_update resume train eval accept}"
++CANDIDATE_CONFIG="${CANDIDATE_CONFIG:-temporal/X_credit.json}"; REFERENCE_CONFIG="${REFERENCE_CONFIG:-temporal/X_native.json}"
++ABLATIONS="${ABLATIONS-B=temporal/X_gated_pilot.json D=temporal/X_credit_pooled.json}"; ABLATIONS="${ABLATIONS//[:,]/ }"
+ SEEDS="22490017 22491026 22492035 22493044 23590019 23591028 24690017 24691026"
++EXTRA_SEEDS="${EXTRA_SEEDS:-}"; EXTRA_SEEDS="${EXTRA_SEEDS//[:,]/ }"
+ PY="${PYTHON:-python}"; export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}" PYTHONHASHSEED=0 CUBLAS_WORKSPACE_CONFIG=:4096:8
+-mkdir -p "$RUN"; LOG="$RUN/acceptance.log"; exec > >(tee -a "$LOG") 2>&1
++mkdir -p "$RUN/status"; LOG="$RUN/acceptance.log"; exec > >(tee -a "$LOG") 2>&1
+ want() { [[ " $STEPS " == *" $1 "* ]]; }
++ENG_FAIL=0
++# step NAME CMD...: run, record exit status, never abort the remaining steps (their inputs may be complete).
++step() { local name="$1"; shift; local t0; t0="$(date -u +%FT%TZ)"; "$@"; local rc=$?
++  printf '{"step": "%s", "exit": %d, "started": "%s", "finished": "%s"}\n' "$name" "$rc" "$t0" "$(date -u +%FT%TZ)" >> "$RUN/status/steps.jsonl"
++  if [ "$rc" -ne 0 ]; then ENG_FAIL=1; echo "ENGINEERING_STEP_FAILED $name exit=$rc"; fi; return 0; }
+ fp() { "$PY" -I -c "import sys; sys.path[:0]=['$1/src']
+ from oran_scheduler.rl.portfolio.campaign_contract import source_fingerprint; print(source_fingerprint('$1'))"; }
+-echo "== X acceptance $(date -u +%FT%TZ) host=$(hostname) device=$DEVICE cohorts=$COHORTS replicates=[$REPLICATES]"
+-CAND_FP="$(fp "$SRC")"; echo "candidate source $CAND_FP (SOURCE_SHA256 $(cat "$SRC/SOURCE_SHA256"))"
+-[ "$CAND_FP" = "$(cat "$SRC/SOURCE_SHA256")" ] || { echo "candidate fingerprint mismatch" >&2; exit 2; }
+-REF="$RUN/reference-source/oran-phase4-integrated"
+-if [ ! -d "$REF" ]; then mkdir -p "$RUN/reference-source"; unzip -q "$SRC/reference/oran-phase4-integrated-2a89.zip" -d "$RUN/reference-source"; fi
+-REF_FP="$(fp "$REF")"; echo "reference source $REF_FP"
+-[ "$REF_FP" = "2a89c67b7e2631660dbe74f144afe3ed3e7e91c3ddd0d5c285e6a45bee3b3cee" ] || { echo "reference fingerprint mismatch" >&2; exit 2; }
+-for c in temporal/X.json temporal/X_gated_pilot.json; do echo "config $c $(sha256sum "$SRC/configs/$c" | cut -c1-64)"; done
+-if want preflight; then "$PY" "$SRC/scripts/run_phase4_integrated.py" --config "$SRC/configs/temporal/X_gated_pilot.json" --preflight > "$RUN/preflight.json"
+-  "$PY" -c "import torch,sionna; print('torch',torch.__version__,'cuda',torch.cuda.is_available(),torch.version.cuda,'sionna',sionna.__version__)"; fi
+-if want smoke; then [ -f "$RUN/smoke/gpu_smoke.json" ] || "$PY" "$HERE/x_gpu_smoke.py" --device "$DEVICE" --out "$RUN/smoke"; fi
++echo "== X acceptance v2 $(date -u +%FT%TZ) host=$(hostname) device=$DEVICE cohorts=$COHORTS replicates=[$REPLICATES]"
++echo "candidate=$CANDIDATE_CONFIG reference=$REFERENCE_CONFIG ablations=[$ABLATIONS] extra_seeds=[$EXTRA_SEEDS]"
++CAND_FP="$(fp "$SRC")"; echo "source $CAND_FP (SOURCE_SHA256 $(cat "$SRC/SOURCE_SHA256"))"
++[ "$CAND_FP" = "$(cat "$SRC/SOURCE_SHA256")" ] || { echo "source fingerprint mismatch: refusing to run" >&2; exit 2; }
++for c in "$CANDIDATE_CONFIG" "$REFERENCE_CONFIG" $(for x in $ABLATIONS; do echo "${x#*=}"; done); do
++  [ -f "$SRC/configs/$c" ] || { echo "missing config $c" >&2; exit 2; }; echo "config $c $(sha256sum "$SRC/configs/$c" | cut -c1-64)"; done
++TRAIN="$SRC/scripts/x_replicate_train.py"; EV="$SRC/scripts/x_eval_unit.py"
++train_arm() { local dir="$1" cfg="$2" b="$3"
++  "$PY" "$TRAIN" --source "$SRC" --config "$cfg" --run-dir "$RUN/train/$dir" --cohorts "$COHORTS" --behavior-seed-offset "$b" --device "$DEVICE"; }
++eval_arm() { local dir="$1" cfg="$2" ck="$3" weights="$4" s="$5" m="$6"
++  [ -f "$RUN/eval/$dir/$s-$m.json" ] && return 0
++  "$PY" "$EV" --source "$SRC" --config "$cfg" --checkpoint "$ck" --weights "$weights" --seed "$s" --mode "$m" --device "$DEVICE" \
++    --out "$RUN/eval/$dir/$s-$m.json"; }
++if want preflight; then
++  preflight() { "$PY" "$SRC/scripts/run_phase4_integrated.py" --config "$SRC/configs/$CANDIDATE_CONFIG" --preflight > "$RUN/preflight.json"; }
++  step preflight preflight
++  "$PY" -c "import torch,sionna; print('torch',torch.__version__,'cuda',torch.cuda.is_available(),torch.version.cuda,'sionna',sionna.__version__)"
++fi
++if want smoke; then [ -f "$RUN/smoke/gpu_smoke.json" ] || step smoke "$PY" "$HERE/x_gpu_smoke.py" --device "$DEVICE" --out "$RUN/smoke"; fi
+ if want first_update; then
+-  "$PY" "$HERE/x_first_update_replicates.py" --device "$DEVICE" --out "$RUN/first_update/device-init"
+-  "$PY" "$HERE/x_first_update_replicates.py" --summarize --out "$RUN/first_update/device-init"
+-  if [ "$DEVICE" != cpu ]; then
+-    "$PY" "$HERE/x_first_update_replicates.py" --device "$DEVICE" --initial "$RUN/smoke/cpu_initial.pt" --cpu-sampling --out "$RUN/first_update/cpu-matched"
+-    "$PY" "$HERE/x_first_update_replicates.py" --summarize --out "$RUN/first_update/cpu-matched"
++  step first_update "$PY" "$HERE/x_first_update_replicates.py" --device "$DEVICE" --out "$RUN/first_update/device-init"
++  step first_update_summary "$PY" "$HERE/x_first_update_replicates.py" --summarize --out "$RUN/first_update/device-init"
++  if [ "$DEVICE" != cpu ] && [ -f "$RUN/smoke/cpu_initial.pt" ]; then
++    step first_update_cpu_matched "$PY" "$HERE/x_first_update_replicates.py" --device "$DEVICE" --initial "$RUN/smoke/cpu_initial.pt" --cpu-sampling --out "$RUN/first_update/cpu-matched"
++    step first_update_cpu_matched_summary "$PY" "$HERE/x_first_update_replicates.py" --summarize --out "$RUN/first_update/cpu-matched"
+   fi
+ fi
+-if want resume; then [ -f "$RUN/resume/resume_check.json" ] || "$PY" "$HERE/x_gate_resume_check.py" --config temporal/X_gated_pilot.json \
+-  --cohorts 12 --interrupt-after 8 --device "$DEVICE" --out "$RUN/resume"; fi
++if want resume; then [ -f "$RUN/resume/resume_check.json" ] || step resume "$PY" "$HERE/x_gate_resume_check.py" \
++  --config "$CANDIDATE_CONFIG" --cohorts 12 --interrupt-after 8 --device "$DEVICE" --out "$RUN/resume"; fi
+ if want train; then
+   for b in $REPLICATES; do
+-    "$PY" "$SRC/scripts/x_replicate_train.py" --source "$SRC" --config temporal/X_gated_pilot.json --run-dir "$RUN/train/rep_b$b" \
+-      --cohorts "$COHORTS" --behavior-seed-offset "$b" --device "$DEVICE"
+-    "$PY" "$SRC/scripts/x_replicate_train.py" --source "$REF" --config temporal/X.json --run-dir "$RUN/train/ref_b$b" \
+-      --cohorts "$COHORTS" --behavior-seed-offset "$b" --device "$DEVICE"
++    step "train_cand_b$b" train_arm "cand_b$b" "$CANDIDATE_CONFIG" "$b"
++    step "train_ref_b$b" train_arm "ref_b$b" "$REFERENCE_CONFIG" "$b"
++    for x in $ABLATIONS; do step "train_abl${x%%=*}_b$b" train_arm "abl${x%%=*}_b$b" "${x#*=}" "$b"; done
+   done
+ fi
+-EV="$SRC/scripts/x_eval_unit.py"
+ if want eval; then
+   first="$(echo $REPLICATES | cut -d' ' -f1)"
+-  for s in $SEEDS; do
+-    "$PY" "$EV" --source "$SRC" --weights PF --seed "$s" --device "$DEVICE" --out "$RUN/eval/PF/$s-PF.json"
++  for s in $SEEDS $EXTRA_SEEDS; do
++    [ -f "$RUN/eval/PF/$s-PF.json" ] || step "eval_PF_$s" "$PY" "$EV" --source "$SRC" --weights PF --seed "$s" --device "$DEVICE" --out "$RUN/eval/PF/$s-PF.json"
+     for m in greedy sampled; do
+-      "$PY" "$EV" --source "$SRC" --config temporal/X_gated_pilot.json --checkpoint "$RUN/train/rep_b$first/checkpoint.pt" \
+-        --weights initial --seed "$s" --mode $m --device "$DEVICE" --out "$RUN/eval/initial/$s-$m.json"
++      step "eval_initial_$s-$m" eval_arm initial "$CANDIDATE_CONFIG" "$RUN/train/cand_b$first/checkpoint.pt" initial "$s" "$m"
+       for b in $REPLICATES; do
+-        "$PY" "$EV" --source "$SRC" --config temporal/X_gated_pilot.json --checkpoint "$RUN/train/rep_b$b/checkpoint.pt" \
+-          --weights trained --seed "$s" --mode $m --device "$DEVICE" --out "$RUN/eval/rep_b$b/$s-$m.json"
+-        "$PY" "$EV" --source "$REF" --config temporal/X.json --checkpoint "$RUN/train/ref_b$b/checkpoint.pt" \
+-          --weights trained --seed "$s" --mode $m --device "$DEVICE" --out "$RUN/eval/ref_b$b/$s-$m.json"
++        step "eval_cand_b$b-$s-$m" eval_arm "candidate_b$b" "$CANDIDATE_CONFIG" "$RUN/train/cand_b$b/checkpoint.pt" trained "$s" "$m"
++        step "eval_ref_b$b-$s-$m" eval_arm "reference_b$b" "$REFERENCE_CONFIG" "$RUN/train/ref_b$b/checkpoint.pt" trained "$s" "$m"
++        for x in $ABLATIONS; do
++          step "eval_abl${x%%=*}_b$b-$s-$m" eval_arm "ablation${x%%=*}_b$b" "${x#*=}" "$RUN/train/abl${x%%=*}_b$b/checkpoint.pt" trained "$s" "$m"
++        done
+       done
+     done
+   done
+-  "$PY" "$HERE/summarize_x_replicates.py" "$RUN"
++  step summarize "$PY" "$HERE/summarize_x_replicates.py" "$RUN"
+ fi
++SCI="NOT EVALUATED"; SCI_RC=0
+ if want accept; then
+-  first="$(echo $REPLICATES | cut -d' ' -f1)"; A="$RUN/acceptance"; mkdir -p "$A/units"
+-  for d in initial PF; do rm -rf "$A/units/$d"; cp -r "$RUN/eval/$d" "$A/units/$d"; done
+-  rm -rf "$A/units/candidate" "$A/units/reference"
+-  cp -r "$RUN/eval/rep_b$first" "$A/units/candidate"; cp -r "$RUN/eval/ref_b$first" "$A/units/reference"
++  A="$RUN/acceptance"; rm -rf "$A/units"; mkdir -p "$A/units"
++  for d in initial PF; do [ -d "$RUN/eval/$d" ] && cp -r "$RUN/eval/$d" "$A/units/$d"; done
++  REPS=""
++  for b in $REPLICATES; do REPS="$REPS b$b"
++    [ -d "$RUN/eval/candidate_b$b" ] && cp -r "$RUN/eval/candidate_b$b" "$A/units/candidate_b$b"
++    [ -d "$RUN/eval/reference_b$b" ] && cp -r "$RUN/eval/reference_b$b" "$A/units/reference_b$b"
++  done
+   find "$A/units" -name '*.trace.jsonl.gz' -delete
+-  "$PY" "$HERE/make_bindings.py" --candidate-run "$RUN/train/rep_b$first" --reference-run "$RUN/train/ref_b$first" \
+-    --candidate-source "$SRC" --reference-source "$REF" --resume "$RUN/resume/resume_check.json" --device "$DEVICE" --out "$A/bindings.json"
+-  set +e; ( cd "$SRC" && "$PY" scripts/scientific_phase4_x.py --root "$A" --device "$DEVICE" ); rc=$?; set -e
+-  echo "SCIENTIFIC_ACCEPTANCE_EXIT $rc (0 PASS, 3 scientific FAIL, 2 incomplete evidence)"
++  step bindings "$PY" "$HERE/make_bindings.py" --train-root "$RUN/train" --replicates $REPS --candidate-prefix cand_ \
++    --reference-prefix ref_ --candidate-source "$SRC" --reference-source "$SRC" --resume "$RUN/resume/resume_check.json" \
++    --device "$DEVICE" --out "$A/bindings.json"
++  ( cd "$SRC" && "$PY" scripts/scientific_phase4_x.py --root "$A" --device "$DEVICE" ); SCI_RC=$?
++  if [ -n "$EXTRA_SEEDS" ]; then
++    "$PY" "$HERE/x_extra_split.py" --eval "$A/units" --replicates $REPS --seeds $EXTRA_SEEDS --out "$A/EXTRA_SPLIT.json"; XRC=$?
++    echo "EXTRA_SPLIT_EXIT $XRC"
++    if [ $SCI_RC -eq 2 ] || [ $XRC -eq 2 ]; then SCI_RC=2; elif [ $SCI_RC -eq 0 ] && [ $XRC -ne 0 ]; then SCI_RC=$XRC; fi
++  fi
++  case $SCI_RC in 0) SCI=PASS;; 3) SCI="FAIL (scientific criteria)";; 2) SCI="FAIL (incomplete or mismatched evidence)";;
++    *) SCI="FAIL (acceptance tool error $SCI_RC)"; ENG_FAIL=1;; esac
+ fi
++"$PY" - "$RUN" "$ENG_FAIL" "$SCI" "$SCI_RC" <<'PYEOF'
++import json, sys, pathlib
++run, eng, sci, rc = pathlib.Path(sys.argv[1]), sys.argv[2] == '1', sys.argv[3], int(sys.argv[4])
++steps = [json.loads(l) for l in (run / 'status' / 'steps.jsonl').read_text().splitlines()] if (run / 'status' / 'steps.jsonl').exists() else []
++(run / 'ENGINEERING_STATUS.json').write_text(json.dumps(dict(engineering_complete=not eng, failed_steps=[s for s in steps if s['exit']],
++    steps=steps, scientific_acceptance=sci, scientific_exit=rc,
++    note='engineering completion is NOT scientific acceptance; see acceptance/ACCEPTANCE.json'), indent=1))
++PYEOF
++echo "ENGINEERING: $([ $ENG_FAIL -eq 0 ] && echo complete || echo 'FAILED (see ENGINEERING_STATUS.json)')"
++echo "SCIENTIFIC_ACCEPTANCE: $SCI (exit $SCI_RC)"
+ echo "== done $(date -u +%FT%TZ)"
++if [ $ENG_FAIL -ne 0 ]; then exit 4; fi
++exit $SCI_RC
+diff -ruN -x __pycache__ -x '*.pyc' start/oran-phase4-integrated/chpc_x/submit_x_gpu_acceptance.sh frozen/oran-phase4-integrated/chpc_x/submit_x_gpu_acceptance.sh
+--- start/oran-phase4-integrated/chpc_x/submit_x_gpu_acceptance.sh	2026-11-20 00:00:00.000000000 -0700
++++ frozen/oran-phase4-integrated/chpc_x/submit_x_gpu_acceptance.sh	2026-11-23 00:00:00.563894855 -0700
+@@ -8,7 +8,7 @@
+ set -euo pipefail
+ SRC="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+ RUN=""; ACCOUNT=soc-gpu-np; PARTITION=soc-gpu-np; MAIL=u1472438@umail.utah.edu; BASE=""; ENV=oran_scheduler
+-COHORTS=18; REPLICATES="0 1 2"; RESUME=0; DRY=0
++COHORTS=18; REPLICATES="0 1 2"; RESUME=0; DRY=0; EXTRA="25790023 25791032 25792041 25793050"
+ while (($#)); do case "$1" in
+   --run-dir) RUN="$2"; shift 2;; --account) ACCOUNT="$2"; shift 2;; --partition) PARTITION="$2"; shift 2;;
+   --mail-user) MAIL="$2"; shift 2;; --conda-base) BASE="$2"; shift 2;; --conda-env) ENV="$2"; shift 2;;
+@@ -23,11 +23,11 @@
+ ( cd "$SRC" && sha256sum -c --quiet SHA256SUMS.txt ) || { echo "package manifest check failed" >&2; exit 2; }
+ for c in temporal/X.json temporal/X_gated_pilot.json; do echo "config $c $(sha256sum "$SRC/configs/$c" | cut -c1-64)"; done
+ echo "reference zip $(sha256sum "$SRC/reference/oran-phase4-integrated-2a89.zip" | cut -c1-64)"
+-echo "run=$RUN account=$ACCOUNT partition=$PARTITION cohorts=$COHORTS replicates=[$REPLICATES]"
++echo "run=$RUN account=$ACCOUNT partition=$PARTITION cohorts=$COHORTS replicates=[$REPLICATES] extra_seeds=[$EXTRA]"
+ mkdir -p "$RUN/slurm"
+ CMD=(sbatch --parsable --account="$ACCOUNT" --partition="$PARTITION" --mail-user="$MAIL" --mail-type=BEGIN,END,FAIL
+      --chdir="$SRC" --output="$RUN/slurm/%x-%j.out" --error="$RUN/slurm/%x-%j.err"
+-     --export=ALL,X_SOURCE="$SRC",RUN="$RUN",X_CONDA_BASE="$BASE",X_CONDA_ENV="$ENV",COHORTS="$COHORTS",REPLICATES="${REPLICATES// /:}"
++     --export=ALL,X_SOURCE="$SRC",RUN="$RUN",X_CONDA_BASE="$BASE",X_CONDA_ENV="$ENV",COHORTS="$COHORTS",REPLICATES="${REPLICATES// /:}",EXTRA_SEEDS="${EXTRA// /:}"
+      "$SRC/chpc_x/x_gpu_acceptance.slurm")
+ if [ $DRY -eq 1 ]; then printf 'DRY RUN (not submitted):'; printf ' %q' "${CMD[@]}"; echo; exit 0; fi
+ "${CMD[@]}"
+diff -ruN -x __pycache__ -x '*.pyc' start/oran-phase4-integrated/chpc_x/x_extra_split.py frozen/oran-phase4-integrated/chpc_x/x_extra_split.py
+--- start/oran-phase4-integrated/chpc_x/x_extra_split.py	1969-12-31 17:00:00.000000000 -0700
++++ frozen/oran-phase4-integrated/chpc_x/x_extra_split.py	2026-11-22 23:59:45.346159496 -0700
+@@ -0,0 +1,73 @@
++#!/usr/bin/env python3
++"""Additional fail-closed replication split for the GPU acceptance (non-fingerprinted; can only make PASS harder).
++
++The CPU ablation (x_repair2/REPORT.md) selected the credit-only learner C after its results on the predeclared pilot,
++fresh and confirmation seeds were known. A confirmatory run must therefore also pass on seeds no run has ever used. These
++seeds were declared on 2026-11-23 before any evaluation on them (x_repair2/TRACKER.md):
++
++    25790023 25791032 25792041 25793050
++
++For every declared replicate b of the candidate this requires, on EVERY extra seed: greedy service (>= 1 assignment and
++>= 1 timely byte) and identical offered demand across initial, candidate, reference and PF. Over the split it also
++requires a paired mean (candidate - initial) greedy timely-byte percentage > 0 and a sampled loss of at most 2 pp.
++Writes <out>; exit 0 pass, 3 scientific fail, 2 missing or mismatched units.
++
++    x_extra_split.py --eval RUN/eval --replicates b0 b1 b2 --seeds 25790023 ... --out RUN/acceptance/EXTRA_SPLIT.json
++"""
++import argparse, json, sys
++from pathlib import Path
++
++
++def main(argv=None):
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument('--eval', type=Path, required=True); ap.add_argument('--replicates', nargs='+', required=True)
++    ap.add_argument('--seeds', type=int, nargs='+', required=True); ap.add_argument('--out', type=Path, required=True)
++    ap.add_argument('--candidate-prefix', default='candidate_'); ap.add_argument('--reference-prefix', default='reference_')
++    a = ap.parse_args(argv)
++    errors, res = [], dict(schema='x-extra-split-v1', seeds=a.seeds, replicates={})
++    def unit(arm, s, m):
++        p = a.eval / arm / f'{s}-{m}.json'
++        try:
++            u = json.loads(p.read_text()); mt = u['metrics']
++            if mt['timely_bytes'] + mt['failed_bytes'] != mt['offered_bytes'] or mt['offered_bytes'] <= 0 or mt['physical_ttis'] != 16:
++                raise ValueError('ledger')
++            return u
++        except Exception as exc:
++            errors.append(f'{p}: {type(exc).__name__}: {exc}')
++            return None
++    pct = lambda u: 100. * u['metrics']['timely_bytes'] / u['metrics']['offered_bytes']
++    ok_all = True
++    for b in a.replicates:
++        r = dict(service=True, greedy_gain_pp=None, sampled_gain_pp=None, per_seed={})
++        g, sm = [], []
++        for s in a.seeds:
++            us = {k: unit(*k) for k in [('initial', s, 'greedy'), ('initial', s, 'sampled'), (a.candidate_prefix + b, s, 'greedy'),
++                                        (a.candidate_prefix + b, s, 'sampled'), (a.reference_prefix + b, s, 'greedy'), ('PF', s, 'PF')]}
++            if any(v is None for v in us.values()):
++                continue
++            if len({v['metrics']['offered_bytes'] for v in us.values()}) != 1:
++                errors.append(f'offered demand differs on seed {s}'); continue
++            cg = us[(a.candidate_prefix + b, s, 'greedy')]['metrics']
++            if cg['scheduled_user_rbg_assignments'] < 1 or cg['timely_bytes'] < 1:
++                r['service'] = False
++            g.append(pct(us[(a.candidate_prefix + b, s, 'greedy')]) - pct(us[('initial', s, 'greedy')]))
++            sm.append(pct(us[(a.candidate_prefix + b, s, 'sampled')]) - pct(us[('initial', s, 'sampled')]))
++            r['per_seed'][str(s)] = dict(greedy_gain_pp=g[-1], sampled_gain_pp=sm[-1], assignments=cg['scheduled_user_rbg_assignments'])
++        if len(g) == len(a.seeds):
++            r['greedy_gain_pp'] = sum(g) / len(g); r['sampled_gain_pp'] = sum(sm) / len(sm)
++            r['passed'] = r['service'] and r['greedy_gain_pp'] > 0 and r['sampled_gain_pp'] >= -2.0
++        else:
++            r['passed'] = False
++        ok_all &= r['passed']
++        res['replicates'][b] = r
++    res['errors'] = errors
++    res['complete'] = not errors
++    res['verdict'] = 'FAIL: incomplete or mismatched evidence' if errors else ('PASS' if ok_all else 'FAIL: scientific criteria')
++    a.out.parent.mkdir(parents=True, exist_ok=True)
++    a.out.write_text(json.dumps(res, indent=1))
++    print(json.dumps(dict(verdict=res['verdict'], replicates={b: (v.get('greedy_gain_pp'), v.get('passed')) for b, v in res['replicates'].items()})))
++    return 2 if errors else (0 if ok_all else 3)
++
++
++if __name__ == '__main__':
++    sys.exit(main())
+diff -ruN -x __pycache__ -x '*.pyc' start/oran-phase4-integrated/chpc_x/x_gate_resume_check.py frozen/oran-phase4-integrated/chpc_x/x_gate_resume_check.py
+--- start/oran-phase4-integrated/chpc_x/x_gate_resume_check.py	2026-11-20 00:00:00.000000000 -0700
++++ frozen/oran-phase4-integrated/chpc_x/x_gate_resume_check.py	2026-11-22 21:31:22.705517147 -0700
+@@ -5,8 +5,9 @@
+ boundary), then resume to N in the same run directory (the partial block is recollected). N must be a block boundary.
+ Compares the final checkpoints field by field (learner modules, optimizers, version, RNG, reports) and every cohort
+ report (timely bytes, assignments, gate decision and p-value, actor/critic reports). Writes resume_check.json with exact=True
+-only if everything is identical."""
+-import argparse, hashlib, json, subprocess, sys
++only if everything is identical, and counts accepted actor updates in the straight run and in the resumed segment (the
++cohorts recollected after the restored checkpoint); acceptance requires at least one accepted update after the restore."""
++import argparse, hashlib, json, os, shlex, subprocess, sys
+ from pathlib import Path
+ 
+ HERE = Path(__file__).resolve().parent
+@@ -19,7 +20,8 @@
+     ap.add_argument('--interrupt-after', type=int, required=True); ap.add_argument('--device', default='cpu')
+     a = ap.parse_args(); root = a.source.resolve(); train = root / 'scripts' / 'x_replicate_train.py'
+     def run(d, n):
+-        cmd = [sys.executable, str(train), '--source', str(root), '--config', a.config, '--run-dir', str(d),
++        # X_TRAIN_LAUNCHER (optional): extra launcher tokens placed before the training script (e.g. a profiler).
++        cmd = [sys.executable, *shlex.split(os.environ.get('X_TRAIN_LAUNCHER', '')), str(train), '--source', str(root), '--config', a.config, '--run-dir', str(d),
+                '--cohorts', str(n), '--device', a.device]
+         subprocess.run(cmd, check=True)
+     A, B = a.out / 'straight', a.out / 'interrupted'
+@@ -41,8 +43,16 @@
+     strip = lambda r: {k: v for k, v in r.items() if k not in ('seconds', 'checkpointed')}
+     reports_equal = [strip(x) == strip(y) for x, y in zip(ra, rb)] if len(ra) == len(rb) else [False]
+     exact = all(x == y for x, y in fields.values()) and all(reports_equal) and ca['next_cohort'] == a.cohorts
+-    out = dict(schema='x-gate-resume-check-v1', exact=exact, cohorts=a.cohorts, interrupt_after=a.interrupt_after,
++    accepted = lambda r: any(isinstance(x, dict) and x.get('accepted') for x in ((r.get('update') or {}).get('actor') or []))
++    cfgj = json.loads((root / 'configs' / a.config).read_text())
++    xc = cfgj.get('x_credit') or {}
++    block = (1 if xc.get('baseline') == 'window' else
++             int((xc or cfgj.get('x_update_gate') or {}).get('block_cohorts', 1)))   # cohorts per checkpoint block
++    resume_point = (a.interrupt_after // block) * block      # first cohort recollected after the restored checkpoint
++    out = dict(schema='x-gate-resume-check-v2', exact=exact, cohorts=a.cohorts, interrupt_after=a.interrupt_after,
+                config=a.config, device=a.device, field_digests=fields, reports_equal=reports_equal,
++               accepted_actor_updates=sum(map(accepted, ra)), resume_point=resume_point,
++               accepted_after_resume_point=sum(accepted(r) for r in rb if r['cohort'] >= resume_point),
+                straight_checkpoint_sha256=hashlib.sha256((A / 'checkpoint.pt').read_bytes()).hexdigest(),
+                gate_decisions=[(r['cohort'], (r['update'].get('x_gate') or {}).get('decision'),
+                                 (r['update'].get('x_gate') or {}).get('p_value')) for r in ra])
+diff -ruN -x __pycache__ -x '*.pyc' start/oran-phase4-integrated/chpc_x/x_gpu_acceptance.slurm frozen/oran-phase4-integrated/chpc_x/x_gpu_acceptance.slurm
+--- start/oran-phase4-integrated/chpc_x/x_gpu_acceptance.slurm	2026-11-20 00:00:00.000000000 -0700
++++ frozen/oran-phase4-integrated/chpc_x/x_gpu_acceptance.slurm	2026-11-22 17:21:02.377636995 -0700
+@@ -5,7 +5,7 @@
+ #SBATCH --cpus-per-task=4
+ #SBATCH --gres=gpu:1
+ #SBATCH --mem=32G
+-#SBATCH --time=08:00:00
++#SBATCH --time=12:00:00
+ # Account, partition, mail, chdir, output and RUN are supplied by submit_x_gpu_acceptance.sh on the sbatch line.
+ set -euo pipefail
+ : "${X_SOURCE:?X_SOURCE (absolute source path) must be exported by the submit script}"

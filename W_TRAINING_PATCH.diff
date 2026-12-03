@@ -1,0 +1,2367 @@
+--- a/src/oran_scheduler/rl/portfolio/rwt/collection.py
++++ b/src/oran_scheduler/rl/portfolio/rwt/collection.py
+@@ -2,7 +2,23 @@
+ from dataclasses import asdict
+ import torch
+ from .curriculum import CohortData
+-from .teacher import teacher_actions
++from .teacher import teacher_actions as _reference_teacher_actions
++
++
++def select_teacher_impl(name=None):
++    """MU PF teacher implementation: 'reference' (default, rwt/teacher.py), or the exact accelerated
++    'fast' (eager) / 'graph' (CUDA graphs) paths of rwt/teacher_fast.py (bitwise-identical labels; opt-in)."""
++    name = name or 'reference'
++    if name == 'reference':
++        return _reference_teacher_actions
++    if name in ('fast', 'graph'):
++        from .teacher_fast import teacher_actions_fast, teacher_actions_graph
++        return teacher_actions_fast if name == 'fast' else teacher_actions_graph
++    raise ValueError(f'Unknown RWT teacher implementation {name!r}')
++
++
++import os as _os
++teacher_actions = select_teacher_impl(_os.environ.get('ORAN_RWT_TEACHER_IMPL'))
+ from ..temporal_collection import TemporalWorld
+ from ..physical_trajectory import PortfolioPhysicalTrajectoryCollector
+ from ..network_models import capture_public_frame
+--- a/src/oran_scheduler/rl/portfolio/rwt/learner.py
++++ b/src/oran_scheduler/rl/portfolio/rwt/learner.py
+@@ -5,6 +5,11 @@
+ from ..integrated_training import IndependentLearner
+ from ..network_models import FullPoolNetworkValue
+ from ..prefix_training import freeze_prefix_batch, prefix_ppo_epochs, fit_prefix_values
++import os as _os
++if _os.environ.get('ORAN_W_ACTOR_IMPL', 'reference') != 'reference' or _os.environ.get('ORAN_W_VMPO_IMPL', 'reference') != 'reference':
++    # Opt-in exact W training accelerations (w_train_fast.py); default keeps the original W functions.
++    from ..w_train_fast import install as _install_w_train_fast
++    _install_w_train_fast()
+ from ..physical_returns import completed_cohort_targets, physical_boundary_gae
+ from ..w_physical_vmpo import make_w_physical_actor_batch
+ from ..w_adaptive_vmpo import w_adaptive_vmpo_step
+--- a/src/oran_scheduler/rl/portfolio/rwt/teacher_fast.py
++++ b/src/oran_scheduler/rl/portfolio/rwt/teacher_fast.py
+@@ -0,0 +1,513 @@
++"""Exact fast MU PF-Greedy SDS teacher for R/W/T (opt-in; reference: rwt/teacher.py, unchanged).
++
++Same algorithm, same floating-point operations, fewer host round trips. Per teacher call and cell:
++
++* Everything the reference re-derives inside every MU prediction but that depends only on the cell's published report,
++  shortlist and geometry is checked/derived ONCE: report tensor validation (types, ranks, shapes, devices, finiteness,
++  complex dtype), candidate identities, RBG spans, alpha / power / noise scalars as device tensors created with the
++  reference's own torch.as_tensor calls. Cache scope: one teacher_actions_fast call for one cell (nothing survives the
++  call; no reuse across TTIs, cells or channel states).
++* One MU prediction (reference: score() -> freeze_transmitter_from_report(single-band allocation) -> FrozenRBG ->
++  log2 rate) executes exactly the reference's tensor operations for the one non-empty band, in the same order: layer
++  gather from the published effective channels, optional DFT public beams for missing edges, Sionna RZF
++  (rzf_precoding_matrix with the same alpha tensor and precision), the post-precoder MRC SINR (verbatim operation
++  sequence of evaluate_mu_mimo_layer_sinr_with_post_precoder_mrc), the missing-layer zeroing, then
++  log2(1+sinr).mean(0).sum(0)*30000 and the per-UE sums. Host-decidable selections use host copies of the same values
++  (boolean masks -> contiguous slices / host lists). Validation predicates that depend on computed values (finite RZF,
++  positive norms/denominators, finite nonnegative SINR) become device flags.
++* PF-Greedy SDS: candidate sets are host lists; within one user slot every candidate is scored independently of the
++  others exactly as in the reference (the reference's evaluations within a slot do not interact), then ONE device->host
++  read of the slot's rates, PF sums and flags selects the winner with the reference's comparison rules
++  (skip rate <= current + epsilon; first strictly greater PF sum wins). Evaluation counts are identical.
++* Any failing flag or precondition re-runs the ORIGINAL teacher_actions for the whole call (identical result/exception).
++"""
++from __future__ import annotations
++
++import torch
++from dataclasses import replace  # noqa: F401  (kept for parity with the reference module's namespace)
++
++from oran_scheduler.rl.phase6_r_actor import from_phase4
++from oran_scheduler.schedulers.allocation import CellAllocation, NO_ALLOCATION
++from oran_scheduler.schedulers.pf_greedy_sds import (PFGreedySDSConfig, PFGreedyRBGScore, PFGreedySDSResult,
++                                                     validate_pf_greedy_initial_allocation)
++from oran_scheduler.simulator.phase6_r_phy_bridge import shortlist_with_required_retries
++from . import teacher as _ref
++from .teacher import su_new_data_allocation, allocation_labels
++
++
++DEBUG_SLOTS = None        # set to a list to record (rates, pf_sums, required, winner) per SDS slot (tests only)
++
++
++class _Fallback(Exception):
++    """Raised internally when the exact fast path must defer to the reference teacher."""
++
++
++class _CellPredictor:
++    """Exact single-band MU prediction for one cell within one teacher call (all caches die with the object)."""
++
++    def __init__(self, world, c, obs, ids, mapping, rates, state):
++        from oran_scheduler.simulator.phase4_frequency_geometry import resolve_sc_spans
++        r = world.radio
++        report = r.report
++        snap, eff, rank = report.csi_snapshot, report.effective_channels, report.recommended_rank
++        # ---- invariant preconditions of freeze_transmitter_from_report (else: reference raises / decides) ----
++        rt, dt_ = state.tensors.report_tti, state.tti_index
++        if type(rt) is not int or type(dt_) is not int or not 0 <= rt <= dt_:
++            raise _Fallback('report tti')
++        if type(r.geometry.nominal_sc_per_rbg) is not int or r.geometry.nominal_sc_per_rbg < 1 or type(c) is not int:
++            raise _Fallback('geometry')
++        for v in (r.power, r.noise):
++            if isinstance(v, bool) or not isinstance(v, (float, int)) or not float(v) > 0 or float(v) != float(v) or float(v) == float('inf'):
++                raise _Fallback('power/noise')
++        if any(not isinstance(x, torch.Tensor) for x in (snap, eff, rank)) or snap.ndim != 5 or eff.ndim != 5 or rank.ndim != 2:
++            raise _Fallback('report tensors')
++        if snap.shape[:3] != eff.shape[:3] or snap.shape[:2] != rank.shape or snap.shape[2] != 18 or eff.shape[3] != 2 \
++                or snap.shape[-1] != eff.shape[-1]:
++            raise _Fallback('report shapes')
++        if not torch.is_complex(snap) or not torch.is_complex(eff):
++            raise _Fallback('report dtype')
++        spans = resolve_sc_spans(18, r.geometry.nominal_sc_per_rbg, r.geometry.sc_spans)
++        if r.geometry.sc_spans is not None and getattr(report, 'rbg_subcarrier_spans', None) != spans:
++            raise _Fallback('spans')
++        self.physical = [mapping[u] for u in ids]
++        if any(g < 0 or g >= snap.shape[1] for g in self.physical) or len(set(self.physical)) != len(self.physical):
++            raise _Fallback('candidate identities')
++        dev = snap.device
++        if eff.device != dev or rank.device != dev or str(obs.ue.device) != str(dev):
++            raise _Fallback('devices')
++        finite = torch.stack((torch.isfinite(snap).all(), torch.isfinite(eff).all(), torch.isfinite(rank).all()))
++        if not bool(finite.all()):
++            raise _Fallback('nonfinite report')
++        # ---- host copies of the shortlist observation (same values the reference reads on device) ----
++        self.avail = (obs.rbg[:, 2] > .5).tolist()
++        self.eligible = obs.eligible.tolist()
++        self.ranks = obs.ranks.tolist()
++        self.edge_valid = obs.edge_valid.tolist()
++        self.snap, self.eff, self.dev = snap, eff, dev
++        self.p, self.n = float(r.power), float(r.noise)
++        self.i_floor = 0.0                                   # teacher passes no reported_interference_w
++        self.spans = spans
++        self.num_tx = snap.shape[-1]
++        self.zero_scalar = rates.new_zeros(())
++        self.rates = rates
++        self._alpha = {}
++        # torch.as_tensor(...) calls exactly as in evaluate_mu_mimo_layer_sinr_with_post_precoder_mrc
++        self.total_tx_power = torch.as_tensor(self.p, dtype=snap.real.dtype, device=dev)
++        self.noise_power = torch.as_tensor(self.n, dtype=snap.real.dtype, device=dev)
++        self.flags = []
++
++    def alpha_tensor(self, nl):
++        a = self._alpha.get(nl)
++        if a is None:
++            alpha = float(nl) * (self.n + self.i_floor) / self.p           # reference: Python float
++            a = (alpha, torch.as_tensor(alpha, dtype=self.eff.real.dtype, device=self.dev))   # compute_rzf_matrix
++            self._alpha[nl] = a
++        return a
++
++    def score(self, selected, band):
++        """Exact equivalent of rwt/teacher.py score(selected, band); selected = tuple of candidate positions."""
++        sel = list(selected)
++        if not self.avail[band] or not all(self.eligible[u] for u in sel):
++            return PFGreedyRBGScore(self.rates.new_zeros(()), self.rates.new_zeros(len(sel)))
++        if sum(self.ranks[u] for u in sel) > 16:
++            return PFGreedyRBGScore(self.rates.new_zeros(()), self.rates.new_zeros(len(sel)))
++        return self._predict(sel, band)
++
++    def _predict(self, sel, r):
++        from sionna.phy.mimo.precoding import rzf_precoding_matrix
++        dev, snap, eff = self.dev, self.snap, self.eff
++        phys = [self.physical[u] for u in sel]
++        ue_layer, local_layer = [], []
++        for j, u in enumerate(sel):
++            for l in range(self.ranks[u]):                   # rank in {1,2}; nonzero() row-major order
++                ue_layer.append(j); local_layer.append(l)
++        nl = len(ue_layer)
++        if nl > self.num_tx:                                 # compute_rzf_matrix raises here in the reference
++            raise _Fallback('streams exceed TX antennas')
++        missing = [not self.edge_valid[u][r] for u in sel]
++        idx = torch.tensor([phys[j] for j in ue_layer] + local_layer + phys, dtype=torch.long, device=dev)
++        pl, ll, pu = idx[:nl], idx[nl:2 * nl], idx[2 * nl:]
++        layer_eff = eff[0, pl, r, ll]                        # == eff[b, physical, r][ue_layer, local_layer]
++        public_beams = None
++        any_missing = any(missing)
++        if any_missing:
++            num_tx = self.num_tx
++            miss_t = torch.tensor(missing, dtype=torch.bool, device=dev)
++            ue_layer_t = torch.tensor(ue_layer, dtype=torch.long, device=dev)
++            physical = pu
++            antenna = torch.arange(num_tx, device=dev)
++            slots = (2 * physical[ue_layer_t] + ll) % num_tx
++            phases = 2 * torch.pi * slots[:, None] * antenna[None, :] / num_tx
++            public_beams = torch.polar(torch.ones_like(phases), phases).to(snap.dtype) / num_tx**.5
++            layer_eff = torch.where(miss_t[ue_layer_t, None], public_beams.conj() * ((self.n + self.i_floor) / self.p)**.5, layer_eff)
++        alpha, alpha_t = self.alpha_tensor(nl)
++        W = rzf_precoding_matrix(layer_eff, alpha=alpha_t, precision='single')   # == compute_rzf_matrix(...)
++        if public_beams is not None:
++            W = torch.where(miss_t[ue_layer_t][None, :], public_beams.T, W)
++        self.flags.append(torch.isfinite(W).all())
++        reported_snap = snap[0, pu, r]
++        if any_missing:
++            reported_snap = torch.where(miss_t[:, None, None], torch.zeros_like(reported_snap), reported_snap)
++            reported_snap = reported_snap.clone()
++            for layer in [i for i, j in enumerate(ue_layer) if missing[j]]:
++                reported_snap[ue_layer[layer], local_layer[layer]] = public_beams[layer].conj()
++            layer_snap = reported_snap[ue_layer_t]
++        else:
++            layer_snap = snap[0, pl, r]                      # == reported_snap[ue_layer]
++        sc_start, sc_stop = self.spans[r]
++        band_width = sc_stop - sc_start
++        layer_h = layer_snap[None, None, :, :, :].expand(1, band_width, -1, -1, -1)
++        sinr = self._sinr(layer_h, W)
++        if public_beams is not None:
++            sinr[..., miss_t[ue_layer_t]] = 0
++        self.flags.append(torch.isfinite(sinr).all() & ~(sinr < 0).any())
++        per_layer = torch.log2(1 + sinr).mean(0).sum(0) * 30000.
++        per_ue, start = [], 0
++        for j, u in enumerate(sel):                          # == per_layer[layer_ue_position == j].sum()
++            stop = start + self.ranks[u]
++            per_ue.append(per_layer[start:stop].sum())
++            start = stop
++        per_ue = torch.stack(per_ue)
++        return PFGreedyRBGScore(per_ue.sum(), per_ue)
++
++    def _sinr(self, layer_physical_channel, precoding_matrix):
++        """Verbatim operation sequence of evaluate_mu_mimo_layer_sinr_with_post_precoder_mrc (no covariance);
++        its raising checks become device flags."""
++        num_layers = layer_physical_channel.shape[-3]
++        precoded_spatial_channel = torch.matmul(layer_physical_channel, precoding_matrix)
++        desired_spatial_channel = torch.diagonal(precoded_spatial_channel, dim1=-3, dim2=-1).movedim(-1, -2)
++        desired_norm = torch.linalg.vector_norm(desired_spatial_channel, dim=-1, keepdim=True)
++        self.flags.append(~(desired_norm <= 0).any())
++        mrc_combiner = desired_spatial_channel / desired_norm
++        combined_channel = torch.einsum("...lr,...lrj->...lj", mrc_combiner.conj(), precoded_spatial_channel)
++        per_layer_power = self.total_tx_power / float(num_layers)
++        stream_power_shape = layer_physical_channel.shape[:-3] + (num_layers,)
++        stream_power_w = torch.broadcast_to(per_layer_power, stream_power_shape)
++        combined_power = torch.abs(combined_channel) ** 2
++        combined_power = combined_power * stream_power_w.unsqueeze(-2)
++        desired_power = torch.diagonal(combined_power, dim1=-2, dim2=-1)
++        total_serving_power = combined_power.sum(dim=-1)
++        intra_cell_interference_power = total_serving_power - desired_power
++        noise_power = torch.broadcast_to(self.noise_power, stream_power_shape)
++        inter_cell_interference_power = torch.zeros_like(desired_power)
++        denominator = intra_cell_interference_power + inter_cell_interference_power + noise_power
++        self.flags.append(~(denominator <= 0).any())
++        return desired_power / denominator
++
++
++def _pf_sum(score, sel_t, averages, eps):
++    """compute_pf_sum arithmetic (shape checks hold by construction)."""
++    denominators = torch.clamp(averages[sel_t], min=eps)
++    return (score.selected_candidate_rate_bps / denominators).sum()
++
++
++def run_pf_greedy_sds(initial_allocation, num_candidates, past_average_throughput, score_rbg, config,
++                      candidate_valid_mask=None):
++    """Exact PF-Greedy SDS with host-side candidate bookkeeping; score_rbg takes a TUPLE of candidate positions.
++
++    Decisions, allocation tensor, evaluation count, per-RBG rate and PF-sum tensors equal the reference
++    (schedulers/pf_greedy_sds.run_pf_greedy_sds) for the same score function."""
++    validate_pf_greedy_initial_allocation(allocation=initial_allocation, num_candidates=num_candidates)
++    if tuple(past_average_throughput.shape) != (num_candidates,) or config.improvement_epsilon_bps < 0.0 \
++            or config.pf_denominator_epsilon <= 0.0:
++        raise _Fallback('sds config')
++    actions = initial_allocation.candidate_by_user_slot.clone()
++    device = actions.device
++    host = actions.tolist()
++    valid = [True] * num_candidates if candidate_valid_mask is None else [bool(v) for v in candidate_valid_mask.tolist()]
++    init_sel = [v for row in host for v in row if v != NO_ALLOCATION]
++    if any(not valid[v] for v in init_sel):
++        raise _Fallback('invalid initial candidate')
++    if bool((past_average_throughput < 0).any()):
++        raise _Fallback('negative averages')
++    num_slots, num_rbgs = len(host), len(host[0])
++    rbg_rate_bps = torch.zeros(num_rbgs, dtype=torch.float32, device=device)
++    rbg_pf_sum = torch.zeros(num_rbgs, dtype=torch.float32, device=device)
++    eps, eps_rate = config.pf_denominator_epsilon, config.improvement_epsilon_bps
++    pos_t = torch.arange(num_candidates, device=device)
++    n_eval = 0
++    for r in range(num_rbgs):
++        cur = [host[s][r] for s in range(num_slots) if host[s][r] != NO_ALLOCATION]
++        if not cur:
++            continue
++        pred = getattr(score_rbg, '__self__', None)
++        if pred is not None and hasattr(pred, 'new_slot'):
++            pred.new_slot()
++        cs = score_rbg(tuple(cur), r); n_eval += 1
++        current_rate = torch.as_tensor(cs.total_rate_bps, dtype=torch.float32, device=device)
++        current_pf = (pred.pf_out.pop(id(cs)) if pred is not None and getattr(pred, 'pf_out', None) and id(cs) in pred.pf_out
++                      else _pf_sum(cs, pos_t[cur], past_average_throughput, eps))
++        rbg_rate_bps[r] = current_rate
++        rbg_pf_sum[r] = current_pf
++        for slot in range(1, num_slots):
++            cand = [c for c in range(num_candidates) if valid[c] and c not in cur]
++            if not cand:
++                break
++            scores, rates, pfs = [], [], []
++            for c in cand:
++                tent = cur + [c]
++                s = score_rbg(tuple(tent), r); n_eval += 1
++                rates.append(torch.as_tensor(s.total_rate_bps, dtype=torch.float32, device=device))
++                pred = getattr(score_rbg, '__self__', None)
++                pfs.append(pred.pf_out.pop(id(s)) if pred is not None and getattr(pred, 'pf_out', None) and id(s) in pred.pf_out
++                           else _pf_sum(s, pos_t[tent], past_average_throughput, eps))
++                scores.append(s)
++            required = current_rate + eps_rate
++            flags = getattr(score_rbg, '__self__', None)
++            fl = torch.stack(flags.flags).all().reshape(1).to(torch.float32) if flags is not None and flags.flags else \
++                torch.ones(1, dtype=torch.float32, device=device)
++            pack = torch.cat((torch.stack(rates), torch.stack(pfs), required.reshape(1), fl)).tolist()   # ONE sync / slot
++            if flags is not None:
++                flags.flags.clear()
++                if hasattr(flags, 'new_slot'):
++                    flags.new_slot()
++            k = len(cand)
++            if pack[-1] != 1.0:
++                raise _Fallback('device flag')
++            req = pack[2 * k]
++            best = None
++            for i in range(k):
++                if pack[i] <= req:                           # reference: tentative_rate <= required_rate -> skip
++                    continue
++                if best is None or pack[k + i] > pack[k + best]:
++                    best = i
++            if DEBUG_SLOTS is not None:
++                DEBUG_SLOTS.append((pack[:k], pack[k:2 * k], req, best))
++            if best is None:
++                break
++            c = cand[best]
++            host[slot][r] = c
++            actions[slot, r] = c
++            cur = cur + [c]
++            current_rate = rates[best]
++            current_pf = pfs[best]
++            rbg_rate_bps[r] = current_rate
++            rbg_pf_sum[r] = current_pf
++    flags = getattr(score_rbg, '__self__', None)
++    if flags is not None and flags.flags:
++        ok = bool(torch.stack(flags.flags).all()); flags.flags.clear()
++        if not ok:
++            raise _Fallback('device flag')
++    return PFGreedySDSResult(allocation=CellAllocation(candidate_by_user_slot=actions), rbg_rate_bps=rbg_rate_bps,
++                             rbg_pf_sum=rbg_pf_sum, num_phy_evaluations=n_eval)
++
++
++@torch.no_grad()
++def teacher_actions_fast(world, architecture, *, mu=True, shortlist_only=False):
++    """Drop-in for rwt/teacher.teacher_actions: identical labels and stats, exact arithmetic, fewer host syncs."""
++    try:
++        return _teacher_actions_fast(world, architecture, mu=mu, shortlist_only=shortlist_only)
++    except _Fallback:
++        return _ref.teacher_actions(world, architecture, mu=mu, shortlist_only=shortlist_only)
++
++
++def _teacher_actions_fast(world, architecture, *, mu=True, shortlist_only=False, graph=False):
++    # Verbatim rwt/teacher.teacher_actions control flow; only the MU branch's scorer and SDS loop differ.
++    if shortlist_only and architecture != 'T': raise ValueError('PF shortlist control is T-only')
++    result, stats = {}, dict(reported_group_evaluations=0)
++    for c in range(world.p.active_cells):
++        state, rates, ranking = world.policy_inputs(c)
++        ids = tuple(shortlist_with_required_retries(state, ranking))
++        if architecture == 'T': ids = tuple(sorted(ids))
++        if shortlist_only:
++            optional = torch.zeros(40, dtype=torch.bool, device=world.device)
++            if ids: optional[list(ids)] = True
++            for reservation in state.retry_reservations: optional[reservation.ue_index] = False
++            result[c] = dict(subset=optional, allocation_actions=None)
++            continue
++        obs = from_phase4(state.tensors, ids).to(world.device)
++        allowed = torch.zeros(world.p.users, dtype=torch.bool, device=world.device)
++        if ids: allowed[list(ids)] = True
++        physical = su_new_data_allocation(public=state.packets,
++            eligible=allowed & state.tensors.eligible[:world.p.users].to(world.device),
++            rates=rates, history=world.pf[c], reservations=state.retry_reservations)
++        matrix = torch.full_like(physical, -1)
++        for pos, u in enumerate(ids): matrix[physical == u] = pos
++        for reservation in state.retry_reservations: matrix[:, list(reservation.rbgs)] = -1
++        if mu and bool((matrix >= 0).any()):
++            mapping = world.net.cells[c].global_ue_by_local
++            averages = rates.new_tensor([max(world.pf[c].floor, world.pf[c].averages[u]) for u in ids])
++            if graph and torch.device(world.device).type == 'cuda':
++                predictor = _GraphCellPredictor(world, c, obs, ids, mapping, rates, state, averages)
++            else:
++                predictor = _CellPredictor(world, c, obs, ids, mapping, rates, state)
++            grown = run_pf_greedy_sds(CellAllocation(matrix), len(ids), averages, predictor.score, PFGreedySDSConfig(),
++                                      candidate_valid_mask=obs.eligible[:len(ids)])
++            matrix = grown.allocation.candidate_by_user_slot
++            stats['reported_group_evaluations'] += grown.num_phy_evaluations
++        labels = allocation_labels(matrix, architecture)
++        if architecture == 'T':
++            optional = torch.zeros(40, dtype=torch.bool, device=world.device)
++            if ids: optional[list(ids)] = True
++            for reservation in state.retry_reservations: optional[reservation.ue_index] = False
++            labels = dict(subset=optional, allocation_actions=labels)
++        result[c] = labels
++    return result, stats
++
++
++# ======================================================================================================================
++# Opt-in CUDA-graph MU predictor (mode='graph'). Same mathematics and the same operations as _CellPredictor._predict,
++# with every data-dependent branch expressed as an exact masked select:
++#   * public beams for missing edges are always computed; torch.where(mask, beam, x) returns x bit-for-bit where the
++#     mask is False, so the no-missing case equals the reference's skipped branch;
++#   * the reference's per-missing-layer row assignments become one masked row write (rows of non-missing layers are
++#     written back with their own values);
++#   * predicted_sinr[..., missing_layer] = 0 becomes where(missing_layer, 0, sinr) (+0.0 either way);
++#   * per-UE sums per_layer[ue==j].sum() become a [n,2] table (absent second layer = +0.0) summed over 2 entries:
++#     l0 + 0.0 == l0 and l0 + l1 is a single addition, so the sums are bit-identical.
++# Graphs are keyed by (num_ues, num_layers, band_width) and read report data from static buffers that are refreshed
++# (D2D copy) at the start of EVERY teacher call: graph structure is cached, physical data never is.
++# ======================================================================================================================
++class _GraphBank:
++    def __init__(self, snap, eff, n_cand_max=10):
++        dev = snap.device
++        self.dev = dev
++        self.snap = torch.empty_like(snap)
++        self.eff = torch.empty_like(eff)
++        self.maxl = 16
++        self.idx = torch.zeros(5 * self.maxl + 1, dtype=torch.long, device=dev)
++        self.miss = torch.zeros(self.maxl, dtype=torch.bool, device=dev)
++        self.avg = torch.zeros(n_cand_max, dtype=torch.float32, device=dev)
++        self.antenna = torch.arange(snap.shape[-1], device=dev)
++        self.graphs = {}
++        self.pool = torch.cuda.graph_pool_handle()
++        self.stage_i = torch.empty((n_cand_max + 1, 5 * self.maxl + 1), dtype=torch.long, pin_memory=True)
++        self.stage_m = torch.empty((n_cand_max + 1, self.maxl), dtype=torch.bool, pin_memory=True)
++        self.shape_key = (tuple(snap.shape), tuple(eff.shape), snap.dtype, eff.dtype, str(dev))
++
++    def refresh(self, snap, eff):
++        self.snap.copy_(snap)
++        self.eff.copy_(eff)
++
++
++_BANKS = {}
++
++
++class _GraphCellPredictor(_CellPredictor):
++    def __init__(self, world, c, obs, ids, mapping, rates, state, averages):
++        super().__init__(world, c, obs, ids, mapping, rates, state)
++        bank = _BANKS.get(self.dev)
++        key = (tuple(self.snap.shape), tuple(self.eff.shape), self.snap.dtype, self.eff.dtype, str(self.dev))
++        if bank is None or bank.shape_key != key:
++            bank = _BANKS[self.dev] = _GraphBank(self.snap, self.eff)
++        if getattr(world, '_teacher_fast_refreshed', None) != (id(self.snap), id(self.eff), state.tti_index):
++            bank.refresh(self.snap, self.eff)                # fresh physical data for this TTI / report
++            world._teacher_fast_refreshed = (id(self.snap), id(self.eff), state.tti_index)
++        # Every tensor a captured graph reads must outlive the predictor: scalars live in the bank (created with the
++        # reference's own torch.as_tensor calls); a change of power/noise discards all graphs.
++        if getattr(bank, 'pn', None) != (self.p, self.n, self.i_floor):
++            bank.graphs.clear()
++            bank.pn = (self.p, self.n, self.i_floor)
++            bank.total_tx_power, bank.noise_power, bank.alpha = self.total_tx_power, self.noise_power, {}
++        self.total_tx_power, self.noise_power, self._alpha = bank.total_tx_power, bank.noise_power, bank.alpha
++        self.bank = bank
++        self.n_ids = len(ids)
++        bank.avg[:self.n_ids].copy_(averages)
++        self.stage_row = 0
++        self.eps = PFGreedySDSConfig().pf_denominator_epsilon
++        self.pf_out = {}
++
++    def new_slot(self):
++        self.stage_row = 0
++
++    def _body(self, n, nl, bw):
++        bank = self
++        b = self.bank
++        eps = self.eps
++        p, nn, i_floor = self.p, self.n, self.i_floor
++
++        def body():
++            from sionna.phy.mimo.precoding import rzf_precoding_matrix
++            idx = b.idx
++            pl, ll, pu, ul, pos = idx[:nl], idx[nl:2 * nl], idx[2 * nl:2 * nl + n], idx[2 * nl + n:3 * nl + n], \
++                idx[3 * nl + n:3 * nl + 2 * n]
++            r_t = idx[3 * nl + 2 * n:3 * nl + 2 * n + 1]
++            miss_ue = b.miss[:n]
++            miss_layer = miss_ue[ul]
++            num_tx = b.snap.shape[-1]
++            layer_eff = b.eff[0, pl, r_t, ll]
++            slots = (2 * pu[ul] + ll) % num_tx
++            phases = 2 * torch.pi * slots[:, None] * b.antenna[None, :] / num_tx
++            public_beams = torch.polar(torch.ones_like(phases), phases).to(b.snap.dtype) / num_tx**.5
++            layer_eff = torch.where(miss_layer[:, None], public_beams.conj() * ((nn + i_floor) / p)**.5, layer_eff)
++            alpha, alpha_t = bank.alpha_tensor(nl)
++            W = rzf_precoding_matrix(layer_eff, alpha=alpha_t, precision='single')
++            W = torch.where(miss_layer[None, :], public_beams.T, W)
++            f1 = torch.isfinite(W).all()
++            reported_snap = b.snap[0, pu, r_t]
++            reported_snap = torch.where(miss_ue[:, None, None], torch.zeros_like(reported_snap), reported_snap)
++            reported_snap = reported_snap.clone()
++            reported_snap[ul, ll] = torch.where(miss_layer[:, None], public_beams.conj(), reported_snap[ul, ll])
++            layer_h = reported_snap[ul][None, None, :, :, :].expand(1, bw, -1, -1, -1)
++            fl = []
++            saved, bank.flags = bank.flags, fl
++            sinr = bank._sinr(layer_h, W)
++            bank.flags = saved
++            sinr = torch.where(miss_layer, torch.zeros_like(sinr), sinr)
++            f2 = torch.isfinite(sinr).all() & ~(sinr < 0).any()
++            per_layer = torch.log2(1 + sinr).mean(0).sum(0) * 30000.
++            table = torch.zeros((n, 2), dtype=per_layer.dtype, device=per_layer.device)
++            table[ul, ll] = per_layer
++            per_ue = table.sum(-1)
++            total = per_ue.sum()
++            pf = (per_ue / torch.clamp(b.avg[pos], min=eps)).sum()
++            flag = torch.stack([f1, f2] + fl).all()
++            return per_ue, total, pf, flag
++        return body
++
++    def _graph(self, n, nl, bw):
++        key = (n, nl, bw)
++        g = self.bank.graphs.get(key)
++        if g is None:
++            body = self._body(n, nl, bw)
++            side = torch.cuda.Stream(self.dev)
++            side.wait_stream(torch.cuda.current_stream(self.dev))
++            with torch.cuda.stream(side):
++                for _ in range(2):
++                    body()
++            torch.cuda.current_stream(self.dev).wait_stream(side)
++            graph = torch.cuda.CUDAGraph()
++            with torch.cuda.graph(graph, pool=self.bank.pool):
++                out = body()
++            g = self.bank.graphs[key] = (graph, out)
++        return g
++
++    def _predict(self, sel, r):
++        n = len(sel)
++        ul, ll = [], []
++        for j, u in enumerate(sel):
++            for l in range(self.ranks[u]):
++                ul.append(j); ll.append(l)
++        nl = len(ul)
++        if nl > self.num_tx:
++            raise _Fallback('streams exceed TX antennas')
++        phys = [self.physical[u] for u in sel]
++        vals = [phys[j] for j in ul] + ll + phys + ul + list(sel) + [r]
++        row = self.stage_row; self.stage_row += 1
++        b = self.bank
++        b.stage_i[row, :len(vals)] = torch.tensor(vals, dtype=torch.long)
++        b.stage_m[row, :n] = torch.tensor([not self.edge_valid[u][r] for u in sel], dtype=torch.bool)
++        b.idx[:len(vals)].copy_(b.stage_i[row, :len(vals)], non_blocking=True)
++        b.miss[:n].copy_(b.stage_m[row, :n], non_blocking=True)
++        sc_start, sc_stop = self.spans[r]
++        graph, (per_ue, total, pf, flag) = self._graph(n, nl, sc_stop - sc_start)
++        graph.replay()
++        per_ue, total, pf = per_ue.clone(), total.clone(), pf.clone()
++        self.flags.append(flag.clone())
++        s = PFGreedyRBGScore(total, per_ue)
++        self.pf_out[id(s)] = pf
++        return s
++
++
++def _pf_sum_graph(score, sel_t, averages, eps, predictor):
++    pf = predictor.pf_out.pop(id(score), None)
++    return pf if pf is not None else _pf_sum(score, sel_t, averages, eps)
++
++
++@torch.no_grad()
++def teacher_actions_graph(world, architecture, *, mu=True, shortlist_only=False):
++    """OPT-IN CUDA-graph variant of teacher_actions_fast (CUDA worlds only); falls back exactly like the eager path."""
++    try:
++        return _teacher_actions_fast(world, architecture, mu=mu, shortlist_only=shortlist_only, graph=True)
++    except _Fallback:
++        return _ref.teacher_actions(world, architecture, mu=mu, shortlist_only=shortlist_only)
+--- a/src/oran_scheduler/rl/portfolio/w_train_fast.py
++++ b/src/oran_scheduler/rl/portfolio/w_train_fast.py
+@@ -0,0 +1,163 @@
++"""Opt-in EXACT W training accelerations (reference: w_actor.py, w_physical_vmpo.py, w_adaptive_vmpo.py; unchanged).
++
++The reference files are protected originals; nothing here edits them. ``install()`` rebinds, at run time and only when
++requested through environment variables read by rwt/learner.py:
++
++* ORAN_W_ACTOR_IMPL=exact_fast -> WWholeGroupActor.logits: verbatim except the per-group slack minimum. The reference
++  runs a 1,013-iteration Python loop (``slack[catalogue[g]].min()`` with a blocking ``bool(catalogue[g].any())``); here
++  one masked ``amin`` over the same members. A minimum involves no rounding, so the values are bitwise identical, and
++  ``slack = obs.ue[:, 14]`` is observation data, so this branch carries no parameter gradient: forward AND parameter
++  gradients are unchanged. Every other operation (encoder, member/pair maxima with their gradient tie-splitting,
++  einsum sums, scoring MLP, cardinality prior) is the reference code.
++* ORAN_W_VMPO_IMPL=cached -> _whole_world_replay_and_reference_kl: per (batch, frozen reference) cache of the device
++  observations, legal masks and recorded actions, the recorded-action legality and live-support checks (functions of
++  the observation and the constant catalogue only), and the frozen reference logits with the behaviour-logp
++  verification. Live-policy logits, log-probabilities and the exact masked KL are recomputed on every call, in the
++  reference order. Validity: the reference must be frozen (requires_grad False) and its parameters unmodified
++  (tensor _version counters checked on every call); otherwise the cache is rebuilt.
++"""
++from __future__ import annotations
++import math
++import os
++import torch
++from torch.nn import functional as F
++
++STATS = dict(replay_calls=0, cache_builds=0, cached_reference_reuses=0)
++
++
++def logits_exact_fast(self, obs):
++    """WWholeGroupActor.logits with the slack-minimum loop vectorised (bitwise; no parameter gradient path)."""
++    obs.validate()
++    ue, rb, ctx = self.encoder(obs)
++    em = self.member(torch.cat((ue[None].expand(18, -1, -1), obs.edge.permute(1, 0, 2)), dim=-1))
++    mem = self.catalogue.to(ue.dtype)
++    counts = mem.sum(-1).clamp_min(1)
++    sums = torch.einsum('gk,mkd->mgd', mem, em)
++    member_max = []
++    for m in range(18):
++        mm = em[m][None, :, :].masked_fill(~self.catalogue[:, :, None], torch.finfo(ue.dtype).min)
++        v = mm.amax(dim=1)
++        member_max.append(torch.where(self.catalogue.any(1)[:, None], v, torch.zeros_like(v)))
++    member_max = torch.stack(member_max)
++    pairs = self.pair(obs.pair)
++    offdiag = (~torch.eye(10, dtype=torch.bool, device=mem.device))
++    pairmask = self.catalogue[:, :, None] & self.catalogue[:, None, :] & offdiag[None, :, :]
++    valid_pair = obs.pair[..., 2] > .5
++    pairs = pairs * valid_pair[..., None]
++    pc = torch.einsum('gij,mij->mg', pairmask.to(ue.dtype), valid_pair.to(ue.dtype)).clamp_min(1)
++    pair_mean = torch.einsum('gij,mijd->mgd', pairmask.to(ue.dtype), pairs) / pc[:, :, None]
++    pair_max = []
++    for m in range(18):
++        x = pairs[m][None, :, :, :].masked_fill(~(pairmask & valid_pair[m][None])[:, :, :, None], torch.finfo(ue.dtype).min)
++        x = x.amax((1, 2))
++        pair_max.append(torch.where((pairmask & valid_pair[m][None]).any((1, 2))[:, None], x, torch.zeros_like(x)))
++    pair_max = torch.stack(pair_max)
++    sizes = self.catalogue.sum(-1).to(ue.dtype)
++    rank = (mem @ obs.ranks.to(ue.dtype))
++    raw_backlog = torch.expm1(obs.ue[:, 0].clamp(0, 1) * math.log1p(2 ** 20))
++    backlog = torch.log1p(mem @ raw_backlog).clamp_max(math.log1p(2 ** 20)) / math.log1p(2 ** 20)
++    slack = obs.ue[:, 14]
++    # ---- the only change: exact vectorised group minimum (reference: 1,013-iteration loop) ----
++    member = self.catalogue
++    filled = slack[None, :].expand(member.shape[0], -1).masked_fill(~member, float('inf'))
++    slack_min = torch.where(member.any(1), filled.amin(1), slack.new_zeros(()))
++    # --------------------------------------------------------------------------------------------
++    extras = torch.stack((sizes / 8, rank / 16, backlog, slack_min), dim=-1)
++    extras = extras[None, :, :].expand(18, -1, -1)
++    feat = torch.cat((sums, member_max, pair_mean, pair_max, extras), dim=-1)
++    assert feat.shape == (18, 1013, 100)
++    raw = self.final(F.silu(self.group(feat) + self.rbg(rb)[:, None, :] + self.context(ctx)[None, None, :])).squeeze(-1)
++    return raw + self.cardinality_prior(obs)
++
++
++_CACHE = {}
++
++
++def _ref_versions(reference):
++    return tuple(p._version for p in reference.parameters()) + tuple(b._version for b in reference.buffers())
++
++
++def _build(actor, reference, batch, device):
++    from .learning_core import exact_masked_categorical_kl  # noqa: F401  (same helper as the reference)
++    entries = []
++    for t in batch.decision_ttis:
++        record = batch.trajectory.records[t]
++        cells = []
++        for cid, snap in sorted(record.actors.items()):
++            if snap.architecture != 'W' or snap.observation.tti_index != record.tti_index:
++                raise ValueError('Recorded W action/physical TTI mismatch')
++            if batch.dual_version is not None and snap.dual_version != batch.dual_version:
++                raise ValueError('W frozen dual versions differ')
++            obs = snap.observation.to(device)
++            trace = snap.native_trace
++            legal = trace.legal_masks.to(device)
++            actions = trace.actions.to(device).long()
++            if legal.shape != (18, 1013) or actions.shape != (18,):
++                raise ValueError('W must retain exactly 18 whole-group categorical distributions')
++            if not bool(legal.gather(-1, actions[:, None]).all()):
++                raise ValueError('Illegal recorded W action')
++            if not torch.equal(actor.valid_groups(obs), legal):          # obs + constant catalogue only
++                raise ValueError('W legal support changed since behavior sampling')
++            with torch.no_grad():
++                old_logits = reference.logits(obs)
++                old_masked = old_logits.masked_fill(~legal, torch.finfo(old_logits.dtype).min)
++                old_lp = F.log_softmax(old_masked, dim=-1).gather(-1, actions[:, None]).sum()
++                if not torch.allclose(old_lp.cpu(), snap.old_logp, atol=2e-4, rtol=2e-5):
++                    raise ValueError('Frozen W reference does not reproduce recorded behavior logp')
++            cells.append((obs, legal, actions, old_logits))
++        if not cells:
++            raise ValueError('W physical decision TTI must contain a sampled action')
++        entries.append(cells)
++    STATS['cache_builds'] += 1
++    return entries
++
++
++def replay_and_reference_kl_cached(actor, reference, batch):
++    """_whole_world_replay_and_reference_kl with cohort-scoped reuse of frozen-reference work (bitwise outputs)."""
++    from .learning_core import exact_masked_categorical_kl
++    device = next(actor.parameters()).device
++    if next(reference.parameters()).device != device:
++        raise ValueError('Behavior reference and live W actor must use one device')
++    if any(p.requires_grad for p in reference.parameters()):
++        raise ValueError('cached W replay requires a frozen reference')
++    key = (id(batch), id(reference), str(device))
++    hit = _CACHE.get(key)
++    if hit is None or hit[0] is not batch or hit[1] is not reference or hit[2] != _ref_versions(reference):
++        _CACHE.clear()                                           # one live cohort at a time
++        hit = (batch, reference, _ref_versions(reference), _build(actor, reference, batch, device))
++        _CACHE[key] = hit
++    else:
++        STATS['cached_reference_reuses'] += 1
++    STATS['replay_calls'] += 1
++    new_world_lps, kl_world = [], []
++    for cells in hit[3]:
++        cell_lps, cell_kls = [], []
++        for obs, legal, actions, old_logits in cells:
++            new_logits = actor.logits(obs)
++            new_masked = new_logits.masked_fill(~legal, torch.finfo(new_logits.dtype).min)
++            lp = F.log_softmax(new_masked, dim=-1).gather(-1, actions[:, None]).sum()
++            exact_kl = exact_masked_categorical_kl(old_logits, new_logits, legal).sum()
++            cell_lps.append(lp); cell_kls.append(exact_kl)
++        new_world_lps.append(torch.stack(cell_lps).sum())
++        kl_world.append(torch.stack(cell_kls).sum())
++    return torch.stack(new_world_lps), torch.stack(kl_world)
++
++
++_ORIG = {}
++
++
++def install(actor_impl=None, vmpo_impl=None):
++    """Opt-in rebinding; defaults read ORAN_W_ACTOR_IMPL / ORAN_W_VMPO_IMPL ('reference' = original functions)."""
++    from . import w_actor as WA, w_adaptive_vmpo as WAV, w_physical_vmpo as WPV
++    if not _ORIG:
++        _ORIG.update(logits=WA.WWholeGroupActor.logits, adaptive=WAV._whole_world_replay_and_reference_kl,
++                     physical=WPV._whole_world_replay_and_reference_kl)
++    actor_impl = actor_impl or os.environ.get('ORAN_W_ACTOR_IMPL', 'reference')
++    vmpo_impl = vmpo_impl or os.environ.get('ORAN_W_VMPO_IMPL', 'reference')
++    if actor_impl not in ('reference', 'exact_fast') or vmpo_impl not in ('reference', 'cached'):
++        raise ValueError(f'Unknown W implementation {actor_impl!r}/{vmpo_impl!r}')
++    WA.WWholeGroupActor.logits = logits_exact_fast if actor_impl == 'exact_fast' else _ORIG['logits']
++    WAV._whole_world_replay_and_reference_kl = replay_and_reference_kl_cached if vmpo_impl == 'cached' else _ORIG['adaptive']
++    WPV._whole_world_replay_and_reference_kl = replay_and_reference_kl_cached if vmpo_impl == 'cached' else _ORIG['physical']
++    _CACHE.clear()
++    return actor_impl, vmpo_impl
+--- a/teacher_opt/aggregate.py
++++ b/teacher_opt/aggregate.py
+@@ -0,0 +1,119 @@
++#!/usr/bin/env python3
++"""Aggregate parity / training-compatibility / benchmark results into the top-level deliverables."""
++import csv, glob, json, statistics, sys
++from pathlib import Path
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++import harness as H
++
++R = H.OUT
++
++
++def pct(xs, q):
++    xs = sorted(xs)
++    if not xs:
++        return None
++    k = (len(xs) - 1) * q
++    lo, hi = int(k), min(int(k) + 1, len(xs) - 1)
++    return xs[lo] + (xs[hi] - xs[lo]) * (k - lo)
++
++
++# ---------------- parity ----------------
++episodes, tot = [], dict(score_calls=0, ttis=0, exact_eager=True, exact_graph=True, fallbacks=0)
++ties = dict(slots=0, contested_slots=0, exact_top_ties=0, near_top_ties_rel1e6=0, slots_no_passing_candidate=0)
++for f in sorted(glob.glob(str(R / 'parity_both_*.json'))):
++    d = json.load(open(f))
++    e = dict(file=Path(f).name, arch=d['arch'], cells=d['cells'], users=d['users'], seed=d['seed'],
++             protocol_over=d['protocol_over'], ttis=len(d['rows']), score_calls=d['total_score_calls'],
++             fallbacks=d['fallbacks'], exact=d['all_exact'], ref_seconds=d['ref_seconds'], mode_seconds=d['mode_seconds'],
++             max_abs_score_diff=max(m['max_abs_score_diff'] for r in d['rows'] for m in r['modes'].values()),
++             nonzero_assignments=sum(r['nonzero_assignments'] for r in d['rows']),
++             retries=sum(r['retries'] for r in d['rows']), available_rbgs=sum(r['available_rbgs'] for r in d['rows']),
++             ttis_with_zero_available_rbgs=sum(r['available_rbgs'] == 0 for r in d['rows']),
++             tie_stats={k: sum(r.get('tie_stats', {}).get(k, 0) for r in d['rows']) for k in ties})
++    for k in ties:
++        ties[k] += e['tie_stats'][k]
++    episodes.append(e)
++    tot['score_calls'] += e['score_calls']; tot['ttis'] += e['ttis']; tot['fallbacks'] += e['fallbacks']
++    tot['exact_eager'] &= d['all_exact']['eager']; tot['exact_graph'] &= d['all_exact']['graph']
++early = []
++for f in ('parity_eager_R_c3_u40_s73100001.json', 'parity_graph_R_c3_u40_s73100001.json'):
++    if (R / f).exists():
++        d = json.load(open(R / f))
++        early.append(dict(file=f, arch=d['arch'], ttis=len(d['rows']), score_calls=d['total_score_calls'],
++                          all_exact=d['all_exact'], fallbacks=d['fallbacks']))
++tc = {m: json.load(open(R / f'train_compat_{m}.json')) for m in ('graph', 'eager') if (R / f'train_compat_{m}.json').exists()}
++bench_par = {}
++for f in sorted(glob.glob(str(R / 'benchmark_*_c15.json'))):
++    d = json.load(open(f))
++    bench_par[d['arch']] = dict(ttis=len(d['rows']), evaluations=sum(r['impl']['reference']['evaluations'] for r in d['rows']),
++                                labels_equal={n: all(r['impl'][n]['labels_equal_reference'] for r in d['rows'])
++                                              for n in ('eager', 'graph')})
++tests = {}
++for f in glob.glob(str(R / 'pytest_*.txt')) + glob.glob(str(R / 'existing_suites/pytest_*.txt')):
++    tail = [l for l in Path(f).read_text().splitlines() if l.strip()][-1:]
++    tests[str(Path(f).relative_to(R))] = tail[0] if tail else ''
++parity = dict(
++    definition='bitwise: every MU score call (band, candidate set, float32 bits of total and per-UE rates), every SDS result '
++               '(allocation tensor, rate/PF-sum bits, evaluation count), teacher labels (values, dtype, device) and stats',
++    corpus_totals=tot, tie_statistics=ties, corpus_episodes=episodes, early_runs=early,
++    benchmark_15cell_label_parity=bench_par, training_compatibility=tc, tests=tests)
++(H.WORK / 'RWT_TEACHER_PARITY_RESULTS.json').write_text(json.dumps(parity, indent=1, default=str))
++
++# ---------------- benchmark CSV ----------------
++cols = ['arch', 'impl', 'row', 'tti', 'evaluations', 'n_samples', 'seconds_p50', 'seconds_p95', 'seconds_p99', 'seconds_min',
++        'seconds_mean', 'ms_per_evaluation_p50', 'cpu_seconds_mean', 'cpu_to_wall', 'peak_gpu_mem_above_base_MiB',
++        'labels_equal_reference', 'speedup_vs_reference_p50', 'kernel_launches', 'graph_launches', 'stream_syncs',
++        'aten_item', 'aten_nonzero', 'memcpy', 'first_call_seconds', 'gpu']
++out = []
++for f in sorted(glob.glob(str(R / 'benchmark_*_c15.json'))):
++    d = json.load(open(f))
++    for n in ('reference', 'eager', 'graph'):
++        allt, allc, evs, mem, eq = [], [], 0, 0, True
++        for r in d['rows']:
++            v = r['impl'][n]
++            out.append(dict(arch=d['arch'], impl=n, row='tti', tti=r['tti'], evaluations=v['evaluations'],
++                            n_samples=len(v['seconds']), seconds_p50=pct(v['seconds'], .5), seconds_min=min(v['seconds']),
++                            seconds_mean=statistics.mean(v['seconds']),
++                            ms_per_evaluation_p50=1e3 * pct(v['seconds'], .5) / max(v['evaluations'], 1),
++                            cpu_seconds_mean=statistics.mean(v['cpu_seconds']),
++                            cpu_to_wall=sum(v['cpu_seconds']) / sum(v['seconds']),
++                            peak_gpu_mem_above_base_MiB=v['peak_gpu_mem_above_base_bytes'] / 2**20,
++                            labels_equal_reference=v['labels_equal_reference'], gpu=d['gpu']))
++            # steady-state samples: exclude the graph-capturing first call (reported separately)
++            secs = v['seconds'][1:] if (n == 'graph' and r['tti'] == d['first_graph_call']['tti']) else v['seconds']
++            if v['evaluations'] > 0:             # per-evaluation latency only where MU evaluations happened
++                allt += [s / v['evaluations'] for s in secs]
++            allc += v['cpu_seconds']; evs += v['evaluations']; mem = max(mem, v['peak_gpu_mem_above_base_bytes'])
++            eq &= v['labels_equal_reference']
++        ep = sum(pct(r['impl'][n]['seconds'], .5) for r in d['rows'])
++        pr = d['torch_profiler'].get(n, {})
++        cp = R / f"benchmark_{d['arch']}_c3.json"   # profiler counts from the bounded 3-cell profile run
++        if not pr and cp.exists():
++            pr = json.load(open(cp))['torch_profiler'].get(n, {})
++        per_ev = lambda k: (pr[k] / pr['evaluations']) if pr.get('evaluations') else None
++        out.append(dict(arch=d['arch'], impl=n, row='summary_all_ttis', tti='all', evaluations=evs, n_samples=len(allt),
++                        seconds_p50=ep, ms_per_evaluation_p50=1e3 * pct(allt, .5), seconds_p95=None, seconds_p99=None,
++                        cpu_seconds_mean=statistics.mean(allc), peak_gpu_mem_above_base_MiB=mem / 2**20,
++                        labels_equal_reference=eq, kernel_launches=per_ev('kernel_launches'),
++                        graph_launches=per_ev('graph_launches'), stream_syncs=per_ev('stream_syncs'),
++                        aten_item=per_ev('aten_item'), aten_nonzero=per_ev('aten_nonzero'), memcpy=per_ev('memcpy'),
++                        first_call_seconds=d['first_graph_call']['seconds'] if n == 'graph' else None, gpu=d['gpu']))
++        s = out[-1]
++        s['ms_per_evaluation_p95'] = 1e3 * pct(allt, .95); s['ms_per_evaluation_p99'] = 1e3 * pct(allt, .99)
++        s['episode_seconds_sum_of_tti_p50'] = ep
++    ref = {o['arch']: o for o in out if o['impl'] == 'reference' and o['row'] == 'summary_all_ttis'}
++for o in out:
++    r = ref.get(o['arch']) if out else None
++    if o['row'] == 'summary_all_ttis' and r:
++        o['speedup_vs_reference_p50'] = r['seconds_p50'] / o['seconds_p50']
++cols += ['ms_per_evaluation_p95', 'ms_per_evaluation_p99', 'episode_seconds_sum_of_tti_p50']
++for o in out:   # per-TTI p95/p99 of the repetitions
++    pass
++with open(H.WORK / 'RWT_TEACHER_BENCHMARK_RESULTS.csv', 'w', newline='') as fh:
++    w = csv.DictWriter(fh, fieldnames=cols, extrasaction='ignore'); w.writeheader(); w.writerows(out)
++print(json.dumps(dict(corpus=tot, ties=ties, bench=bench_par,
++                      tc={m: {a: v['all_identical'] for a, v in t['archs'].items()} for m, t in tc.items()}), indent=1))
++for o in out:
++    if o['row'] == 'summary_all_ttis':
++        print(o['arch'], o['impl'], f"episode={o['seconds_p50']:.1f}s ms/eval p50={o['ms_per_evaluation_p50']:.3f} "
++              f"p95={o['ms_per_evaluation_p95']:.3f} p99={o['ms_per_evaluation_p99']:.3f} speedup={o.get('speedup_vs_reference_p50')}")
+--- a/teacher_opt/benchmark.py
++++ b/teacher_opt/benchmark.py
+@@ -0,0 +1,72 @@
++#!/usr/bin/env python3
++"""Same-node benchmark of MU PF teacher-label generation: reference vs exact eager vs exact CUDA-graph (Task G).
++
++Training geometry (15 active cells x 40 UEs x 18 PRBs) teacher-forced world; at each measured TTI all implementations
++run on the SAME world state with repetitions (end-to-end teacher_actions call; graph capture is INCLUDED in the first
++graph call, reported separately as first-call time). Also: labels/stats parity at this scale, peak GPU memory, process CPU
++time, torch.profiler sync/kernel counts on one TTI, and per-evaluation latency. Sionna stepping is outside all timers.
++"""
++import argparse, json, os, sys, time
++from collections import Counter
++from pathlib import Path
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++import harness as H
++
++ap = argparse.ArgumentParser()
++ap.add_argument('--arch', default='R'); ap.add_argument('--cells', type=int, default=15); ap.add_argument('--ttis', type=int, default=5)
++ap.add_argument('--seed', type=int, default=73400001); ap.add_argument('--reps-ref', type=int, default=2)
++ap.add_argument('--reps-fast', type=int, default=3); ap.add_argument('--profile-tti', type=int, default=1)
++a = ap.parse_args()
++os.environ.setdefault('CUBLAS_WORKSPACE_CONFIG', ':4096:8')
++import torch
++torch.use_deterministic_algorithms(True)
++from torch.profiler import profile, ProfilerActivity
++from oran_scheduler.rl.portfolio.rwt import teacher as TM, teacher_fast as TF
++IMPLS = dict(reference=TM.teacher_actions, eager=TF.teacher_actions_fast, graph=TF.teacher_actions_graph)
++p = H.protocol(active_cells=a.cells)
++t0 = time.time(); world = H.make_world(p, a.seed); init_s = time.time() - t0
++actor = H.load_actor(a.arch)
++rows, prof = [], {}
++first_graph_call = None
++for t in range(min(a.ttis, p.total)):
++    row = dict(tti=t, impl={})
++    ref_rec = None
++    for name, fn in IMPLS.items():
++        reps = a.reps_ref if name == 'reference' else a.reps_fast
++        times, cpu = [], []
++        torch.cuda.reset_peak_memory_stats(); base = torch.cuda.memory_allocated()
++        for k in range(reps):
++            torch.cuda.synchronize(); c0 = time.process_time(); t1 = time.perf_counter()
++            with torch.no_grad():
++                lab, st = fn(world, a.arch, mu=True)
++            torch.cuda.synchronize(); times.append(time.perf_counter() - t1); cpu.append(time.process_time() - c0)
++            if name == 'graph' and first_graph_call is None:
++                first_graph_call = dict(tti=t, seconds=times[-1], graphs=len(TF._BANKS[torch.device('cuda:0')].graphs)
++                                        if TF._BANKS else None)
++        rec = (H.labels_record(lab), st)
++        if name == 'reference':
++            ref_rec, ref_lab = rec, lab
++        row['impl'][name] = dict(seconds=times, cpu_seconds=cpu, evaluations=st['reported_group_evaluations'],
++                                 peak_gpu_mem_above_base_bytes=torch.cuda.max_memory_allocated() - base,
++                                 labels_equal_reference=H.same_labels(ref_rec[0], rec[0]) and ref_rec[1] == rec[1])
++    if t == a.profile_tti:
++        for name, fn in IMPLS.items():
++            with torch.no_grad(), profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as tp:
++                fn(world, a.arch, mu=True); torch.cuda.synchronize()
++            c = Counter(e.name for e in tp.events())
++            prof[name] = dict(kernel_launches=c['cudaLaunchKernel'], graph_launches=c['cudaGraphLaunch'],
++                              stream_syncs=c['cudaStreamSynchronize'] + c['cudaEventSynchronize'], memcpy=c['cudaMemcpyAsync'],
++                              aten_item=c['aten::item'], aten_nonzero=c['aten::nonzero'],
++                              evaluations=row['impl'][name]['evaluations'])
++            del tp, c
++            import gc; gc.collect()
++    rows.append(row)
++    ev = row['impl']['reference']['evaluations']
++    print(f"t={t} evals={ev} " + ' '.join(f"{n}={min(v['seconds']):.2f}s(eq={v['labels_equal_reference']})" for n, v in row['impl'].items()), flush=True)
++    with torch.no_grad():
++        world.policy_step(a.arch, actor, greedy=False, forced_actions=ref_lab)
++out = dict(arch=a.arch, cells=a.cells, users=40, seed=a.seed, gpu=torch.cuda.get_device_name(0), world_init_s=init_s,
++           rows=rows, torch_profiler=prof, first_graph_call=first_graph_call,
++           graph_shapes_captured=len(TF._BANKS[torch.device('cuda:0')].graphs) if TF._BANKS else 0)
++(H.OUT / f'benchmark_{a.arch}_c{a.cells}.json').write_text(json.dumps(out, indent=1))
++print(json.dumps(dict(prof=prof, first_graph_call=first_graph_call)))
+--- a/teacher_opt/harness.py
++++ b/teacher_opt/harness.py
+@@ -0,0 +1,118 @@
++"""Shared harness for the R/W/T PF-teacher acceleration study (no training, no source edits at import).
++
++* builds a TemporalWorld exactly as rwt/collection.collect does for a teacher episode
++  (layout seed, cohort seed, channel_seed = event_seed(seed,'rwt-fading'), prices 0.1);
++* drives it teacher-forced, as collect(teacher='MU-PF') does: labels = teacher_actions(world, arch, mu=True),
++  then world.policy_step(arch, actor, greedy=False, forced_actions=labels) with the architecture's real checkpointed actor;
++* traces every MU score call (band, selected candidates, total rate bits, per-UE rate bits) and every SDS result by
++  wrapping run_pf_greedy_sds IN MEMORY in the module that calls it.
++"""
++from __future__ import annotations
++import hashlib, sys
++from pathlib import Path
++
++sys.dont_write_bytecode = True
++HOME = Path.home()
++WORK = HOME / 'ORAN_RWT_Teacher_Optimization'
++FROZEN = HOME / 'ORAN_RWT_15Cell_LongRun_20261119'
++OUT = WORK / 'teacher_opt' / 'results'
++CK = HOME / 'oran-rwt-long-15cells-20261119T211737Z'
++CHECKPOINTS = dict(R=CK / 'r/segment-0/cohort_001.pt', W=CK / 'w/segment-1/cohort_012.pt', T=CK / 't/segment-2/cohort_013.pt')
++TRAIN = dict(active_cells=15, users=40, prbs=18, injection=6, deadline=8, ack_delay=2, report_age=2, report_period=2,
++             missing=.05, nmse_db=-20., speed_kmh=30., packet_bytes=128, arrival_probability=.35)
++
++
++def sha256_file(p):
++    h = hashlib.sha256()
++    with open(p, 'rb') as f:
++        for c in iter(lambda: f.read(1 << 20), b''):
++            h.update(c)
++    return h.hexdigest()
++
++
++def protocol(**over):
++    from oran_scheduler.simulator.phase4_temporal_protocol import TemporalProtocol
++    return TemporalProtocol(**{**TRAIN, **over})
++
++
++def make_world(p, seed, device='cuda:0'):
++    import torch
++    from oran_scheduler.rl.portfolio.temporal_collection import TemporalWorld
++    from oran_scheduler.utils.event_rng import event_seed
++    return TemporalWorld(p, layout_seed=seed, cohort_seed=seed, prices=torch.full((21, 43), .1, dtype=torch.float64),
++                         version=0, device=device, channel_seed=event_seed(seed, 'rwt-fading') % (2**31 - 1))
++
++
++def load_actor(arch, device='cuda:0'):
++    import torch
++    from oran_scheduler.rl.portfolio.rwt.runtime import make_actor
++    from oran_scheduler.rl.portfolio.checkpoint_v2 import unpack
++    p = torch.load(CHECKPOINTS[arch], map_location='cpu', weights_only=True)
++    p = unpack(p) if 'learner' not in p else p
++    a = make_actor(arch, device)
++    a.load_state_dict(p['learner']['modules']['actor'], strict=True)
++    return a.eval()
++
++
++class Tracer:
++    """Wraps run_pf_greedy_sds in a teacher module; records every score call and SDS result."""
++
++    def __init__(self, module):
++        self.module, self.orig = module, module.run_pf_greedy_sds
++        self.calls, self.sds = [], []
++
++    def __enter__(self):
++        import torch
++        orig = self.orig
++
++        def bits(t):
++            t = t.detach().reshape(-1).cpu().contiguous()
++            return tuple(t.view(torch.int32).tolist()) if t.dtype == torch.float32 else tuple(t.view(torch.int64).tolist())
++
++        def run(initial, n, avg, score, cfg, candidate_valid_mask=None):
++            def traced(selected, band):
++                s = score(selected, band)
++                sl = selected.tolist() if hasattr(selected, 'tolist') else list(selected)
++                self.calls.append((int(band), tuple(int(x) for x in sl), bits(s.total_rate_bps),
++                                   bits(s.selected_candidate_rate_bps)))
++                return s
++            traced.__self__ = getattr(score, '__self__', None)   # keep the predictor reachable (flags, staging)
++            res = orig(initial, n, avg, traced, cfg, candidate_valid_mask=candidate_valid_mask)
++            self.sds.append((res.allocation.candidate_by_user_slot.detach().cpu().clone(), bits(res.rbg_rate_bps),
++                             bits(res.rbg_pf_sum), int(res.num_phy_evaluations)))
++            return res
++        self.module.run_pf_greedy_sds = run
++        return self
++
++    def __exit__(self, *a):
++        self.module.run_pf_greedy_sds = self.orig
++
++
++def labels_record(labels):
++    """Teacher output dict {cell: tensor | {'subset','allocation_actions'}} -> comparable CPU structure."""
++    out = {}
++    for c, v in sorted(labels.items()):
++        if isinstance(v, dict):
++            out[c] = {k: (None if x is None else (x.detach().cpu().clone(), str(x.dtype), str(x.device))) for k, x in v.items()}
++        else:
++            out[c] = (v.detach().cpu().clone(), str(v.dtype), str(v.device))
++    return out
++
++
++def same_labels(a, b):
++    import torch
++    if a.keys() != b.keys():
++        return False
++    for c in a:
++        x, y = a[c], b[c]
++        if isinstance(x, dict):
++            if x.keys() != y.keys():
++                return False
++            for k in x:
++                if (x[k] is None) != (y[k] is None):
++                    return False
++                if x[k] is not None and not (torch.equal(x[k][0], y[k][0]) and x[k][1:] == y[k][1:]):
++                    return False
++        elif not (torch.equal(x[0], y[0]) and x[1:] == y[1:]):
++            return False
++    return True
+--- a/teacher_opt/make_provenance.py
++++ b/teacher_opt/make_provenance.py
+@@ -0,0 +1,69 @@
++#!/usr/bin/env python3
++"""Integrity audit, SHA256 inventory, complete patch and clean-apply verification for the R/W/T teacher optimization."""
++import json, shutil, subprocess, sys, tempfile
++from pathlib import Path
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++import harness as H
++
++PROV = H.WORK / 'teacher_opt/provenance'
++
++
++def tree(root):
++    return {str(p.relative_to(root)): H.sha256_file(p) for p in sorted(root.rglob('*'))
++            if p.is_file() and '__pycache__' not in p.parts and '.pytest_cache' not in p.parts}
++
++
++def sums(f):
++    return {l.split(None, 1)[1].strip().removeprefix('./'): l.split()[0] for l in f.read_text().splitlines() if l.strip()}
++
++
++audit = {}
++before = sums(PROV / 'frozen_source_before.sha256'); after = tree(H.FROZEN)
++after = {k: v for k, v in after.items() if not k.startswith('.git/')}
++audit['frozen_source_unchanged'] = before == after
++audit['frozen_changed_or_new'] = sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
++ck = {}
++for line in (PROV / 'checkpoints_before.sha256').read_text().splitlines():
++    dg, path = line.split(None, 1); ck[path.strip()] = (dg, H.sha256_file(path.strip()))
++audit['checkpoints'] = {p: dict(before=b, after=a, unchanged=a == b) for p, (b, a) in ck.items()}
++for d in ('ORAN_R_Inference_Optimization', 'ORAN_W_Inference_Optimization', 'ORAN_S_Inference_Optimization',
++          'ORAN_T_Inference_Optimization', 'ORAN_X_Inference_Optimization'):
++    audit[f'{d}_unchanged'] = sums(PROV / f'{d}_before.sha256') == tree(H.HOME / d)
++files = []
++for p in sorted(H.WORK.rglob('*')):
++    if not p.is_file() or {'__pycache__', '.pytest_cache', 'results', 'provenance'} & set(p.parts):
++        continue
++    rel = p.relative_to(H.WORK)
++    if len(rel.parts) == 1 and rel.name.startswith('RWT_'):
++        continue
++    if rel.parts[0] == 'teacher_opt' and p.suffix not in ('.py', '.sh'):
++        continue
++    files.append(str(rel))
++changed = [f for f in files if (H.FROZEN / f).exists() and H.sha256_file(H.FROZEN / f) != H.sha256_file(H.WORK / f)]
++new = [f for f in files if not (H.FROZEN / f).exists()]
++lines = ['# R/W/T PF teacher optimization: source and checkpoint integrity', f'# frozen: {H.FROZEN}', f'# working: {H.WORK}',
++         '# checkpoints (sha256 before == after):']
++lines += [f'#   {v["after"]}  {k}  unchanged={v["unchanged"]}' for k, v in audit['checkpoints'].items()]
++lines.append('# status original_sha256 optimized_sha256 path')
++for f in files:
++    o = H.sha256_file(H.FROZEN / f) if (H.FROZEN / f).exists() else '-' * 64
++    w = H.sha256_file(H.WORK / f)
++    lines.append(f"{'NEW' if o.startswith('-') else ('MODIFIED' if o != w else 'same'):8s} {o} {w} {f}")
++lines.append(f'# summary: {len(files)} files; modified={changed}; new={new}')
++(H.WORK / 'RWT_TEACHER_SOURCE_SHA256.txt').write_text('\n'.join(lines) + '\n')
++chunks = []
++for f in changed + new:
++    o = H.FROZEN / f
++    chunks.append(subprocess.run(['diff', '-u', '--label', f'a/{f}', '--label', f'b/{f}', str(o) if o.exists() else '/dev/null',
++                                  str(H.WORK / f)], capture_output=True, text=True).stdout)
++(H.WORK / 'RWT_TEACHER_PATCH.diff').write_text(''.join(chunks))
++with tempfile.TemporaryDirectory(dir='/tmp') as t:
++    sc = Path(t) / 'f'; shutil.copytree(H.FROZEN, sc, ignore=shutil.ignore_patterns('__pycache__', '.git'))
++    r = subprocess.run(['patch', '-p1', '--batch', '--forward', '-i', str(H.WORK / 'RWT_TEACHER_PATCH.diff')], cwd=sc,
++                       capture_output=True, text=True)
++    mism = [f for f in files if not (sc / f).exists() or H.sha256_file(sc / f) != H.sha256_file(H.WORK / f)]
++    audit.update(patch_apply_returncode=r.returncode, patch_reproduces_working_files=r.returncode == 0 and not mism,
++                 patch_mismatches=mism, patch_modified=changed, patch_new=new)
++(PROV / 'immutability_audit.json').write_text(json.dumps(audit, indent=1))
++print(json.dumps({k: v for k, v in audit.items() if k not in ('checkpoints',)}, indent=1))
++print('checkpoints unchanged:', all(v['unchanged'] for v in audit['checkpoints'].values()))
+--- a/teacher_opt/parity.py
++++ b/teacher_opt/parity.py
+@@ -0,0 +1,99 @@
++#!/usr/bin/env python3
++"""Exact parity: reference teacher_actions vs teacher_actions_fast on identical, physically evolving world states.
++
++Per (arch, config, seed) episode: at every TTI both teachers run on the SAME world state (the teacher is a pure
++function of the public state; the PF history update in policy_inputs is idempotent within a TTI). Compared bitwise:
++labels (values, dtype, device), stats (evaluation counts), every MU score call in order (band, candidate tuple, total
++rate bits, per-UE rate bits) and every SDS result (allocation, per-RBG rate bits, PF-sum bits, evaluation count). The
++world is then stepped teacher-forced with the REFERENCE labels and the architecture's real actor (as collect does).
++Also records max abs numeric difference (0 when bitwise) and fallback usage.
++"""
++import argparse, json, os, sys, time
++from pathlib import Path
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++import harness as H
++
++ap = argparse.ArgumentParser()
++ap.add_argument('--arch', default='R'); ap.add_argument('--cells', type=int, default=3); ap.add_argument('--ttis', type=int, default=16)
++ap.add_argument('--seed', type=int, default=73100001); ap.add_argument('--users', type=int, default=40)
++ap.add_argument('--over', default='{}', help='JSON protocol overrides'); ap.add_argument('--tag', default='')
++ap.add_argument('--out', default=None); ap.add_argument('--mode', default='both', choices=['eager', 'graph', 'both'])
++a = ap.parse_args()
++os.environ.setdefault('CUBLAS_WORKSPACE_CONFIG', ':4096:8')
++import torch
++torch.use_deterministic_algorithms(True)
++from oran_scheduler.rl.portfolio.rwt import teacher as TM, teacher_fast as TF
++over = json.loads(a.over)
++p = H.protocol(active_cells=a.cells, users=a.users, **over)
++world = H.make_world(p, a.seed)
++actor = H.load_actor(a.arch)
++fallbacks = {'n': 0}
++orig_ref = TF._ref.teacher_actions
++rows = []
++for t in range(min(a.ttis, p.total)):
++    with torch.no_grad(), H.Tracer(TM) as tr_ref:
++        torch.cuda.synchronize(); t0 = time.perf_counter()
++        lab_r, st_r = TM.teacher_actions(world, a.arch, mu=True)
++        torch.cuda.synchronize(); t_ref = time.perf_counter() - t0
++    res = {}
++    TF.DEBUG_SLOTS = [] if a.mode in ('both', 'eager') else None
++    for mode, fn in (('eager', TF.teacher_actions_fast), ('graph', TF.teacher_actions_graph)):
++        if a.mode not in ('both', mode):
++            continue
++        fb0 = fallbacks['n']
++        def counting(*x, **k):
++            fallbacks['n'] += 1
++            return orig_ref(*x, **k)
++        TF._ref.teacher_actions = counting
++        try:
++            with torch.no_grad(), H.Tracer(TF) as tr_fast:
++                torch.cuda.synchronize(); t0 = time.perf_counter()
++                lab_f, st_f = fn(world, a.arch, mu=True)
++                torch.cuda.synchronize(); t_fast = time.perf_counter() - t0
++        finally:
++            TF._ref.teacher_actions = orig_ref
++        R, F = H.labels_record(lab_r), H.labels_record(lab_f)
++        calls_equal = tr_ref.calls == tr_fast.calls
++        sds_equal = len(tr_ref.sds) == len(tr_fast.sds) and all(
++            torch.equal(x[0], y[0]) and x[1:] == y[1:] for x, y in zip(tr_ref.sds, tr_fast.sds))
++        maxdiff = 0.
++        if not calls_equal and len(tr_ref.calls) == len(tr_fast.calls):
++            import struct
++            f = lambda b: [struct.unpack('f', struct.pack('i', v))[0] for v in b]
++            for x, y in zip(tr_ref.calls, tr_fast.calls):
++                if x[:2] == y[:2]:
++                    maxdiff = max([maxdiff] + [abs(u - v) for u, v in zip(f(x[2]) + f(x[3]), f(y[2]) + f(y[3]))])
++        if mode == 'eager' and TF.DEBUG_SLOTS is not None:
++            slots = TF.DEBUG_SLOTS; TF.DEBUG_SLOTS = None
++            ties = near = contested = 0
++            for rates_, pfs_, req_, best_ in slots:
++                passing = [pfs_[i] for i in range(len(rates_)) if not rates_[i] <= req_]
++                if len(passing) >= 2:
++                    contested += 1
++                    srt = sorted(passing, reverse=True)
++                    ties += srt[0] == srt[1]
++                    near += 0 < srt[0] - srt[1] <= 1e-6 * max(abs(srt[0]), 1e-30)
++            tie_stats = dict(slots=len(slots), contested_slots=contested, exact_top_ties=ties, near_top_ties_rel1e6=near,
++                             slots_no_passing_candidate=sum(1 for r_, p_, q_, b_ in slots if b_ is None))
++        res[mode] = dict(labels_equal=H.same_labels(R, F), stats_equal=st_r == st_f, score_calls_equal=calls_equal,
++                         sds_results_equal=sds_equal, max_abs_score_diff=maxdiff, seconds=t_fast,
++                         fallback=fallbacks['n'] > fb0,
++                         exact=H.same_labels(R, F) and st_r == st_f and calls_equal and sds_equal)
++    row = dict(tie_stats=locals().get('tie_stats'), tti=t, evaluations=st_r['reported_group_evaluations'], score_calls=len(tr_ref.calls), ref_s=t_ref, modes=res,
++               nonzero_assignments=sum(int(((v['allocation_actions'] if isinstance(v, dict) else v) > 0).sum()) for v in lab_r.values()),
++               retries=sum(len(world.net.states[c].retry_reservations) for c in range(p.active_cells)),
++               available_rbgs=sum(int((world.net.states[c].tensors.rbg[:, 2] > .5).sum()) for c in range(p.active_cells)))
++    rows.append(row)
++    print(f"t={t:2d} evals={row['evaluations']:5d} ref={t_ref:6.2f}s " + ' '.join(
++        f"{m}:exact={v['exact']} {v['seconds']:.2f}s({t_ref/max(v['seconds'],1e-9):.1f}x)" for m, v in res.items()) +
++        f" retries={row['retries']} assign={row['nonzero_assignments']}", flush=True)
++    with torch.no_grad():
++        world.policy_step(a.arch, actor, greedy=False, forced_actions=lab_r)
++out = dict(mode=a.mode, arch=a.arch, cells=a.cells, users=a.users, seed=a.seed, protocol_over=over, rows=rows, fallbacks=fallbacks['n'],
++           all_exact={m: all(r['modes'][m]['exact'] for r in rows) for m in rows[0]['modes']},
++           total_score_calls=sum(r['score_calls'] for r in rows), total_evaluations=sum(r['evaluations'] for r in rows),
++           ref_seconds=sum(r['ref_s'] for r in rows),
++           mode_seconds={m: sum(r['modes'][m]['seconds'] for r in rows) for m in rows[0]['modes']})
++name = a.out or f"parity_{a.mode}_{a.arch}_c{a.cells}_u{a.users}_s{a.seed}{a.tag}.json"
++(H.OUT / name).write_text(json.dumps(out, indent=1))
++print(json.dumps({k: v for k, v in out.items() if k != 'rows'}))
+--- a/teacher_opt/profile_reference.py
++++ b/teacher_opt/profile_reference.py
+@@ -0,0 +1,61 @@
++#!/usr/bin/env python3
++"""Profile the ORIGINAL MU PF teacher on a bounded teacher-forced world (Task B).
++
++For each TTI: (1) time teacher_actions(world, arch, mu=True) with CUDA sync brackets; (2) on selected TTIs collect a
++cProfile of that call and a torch.profiler count of CUDA syncs/kernel launches/memcpy; (3) step the world
++teacher-forced with the architecture's real actor (exactly as rwt/collection.collect). Sionna stepping is outside every
++teacher timer. Writes results/profile_reference_<arch>_<tag>.json and a cProfile text table.
++"""
++import argparse, cProfile, io, json, os, pstats, sys, time
++from collections import Counter
++from pathlib import Path
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++import harness as H
++
++ap = argparse.ArgumentParser()
++ap.add_argument('--arch', default='R'); ap.add_argument('--cells', type=int, default=3); ap.add_argument('--ttis', type=int, default=4)
++ap.add_argument('--seed', type=int, default=73100001); ap.add_argument('--tag', default='small')
++ap.add_argument('--impl', default='reference', choices=['reference', 'optimized'])
++a = ap.parse_args()
++os.environ.setdefault('CUBLAS_WORKSPACE_CONFIG', ':4096:8')
++import torch
++torch.use_deterministic_algorithms(True)
++from torch.profiler import profile, ProfilerActivity
++import oran_scheduler
++from oran_scheduler.rl.portfolio.rwt import teacher as TM
++assert Path(oran_scheduler.__file__).resolve().parents[1] == (H.WORK / 'src').resolve()
++fn = TM.teacher_actions
++if a.impl == 'optimized':
++    from oran_scheduler.rl.portfolio.rwt import teacher_fast as TF
++    fn = TF.teacher_actions_fast
++p = H.protocol(active_cells=a.cells)
++world = H.make_world(p, a.seed)
++actor = H.load_actor(a.arch)
++rows, prof_text, counts = [], '', None
++for t in range(min(a.ttis, p.total)):
++    torch.cuda.synchronize(); t0 = time.perf_counter()
++    if t == 1:
++        pr = cProfile.Profile(); pr.enable()
++    with torch.no_grad():
++        labels, stats = fn(world, a.arch, mu=True)
++    torch.cuda.synchronize(); dt = time.perf_counter() - t0
++    if t == 1:
++        pr.disable(); s = io.StringIO(); pstats.Stats(pr, stream=s).sort_stats('tottime').print_stats(35); prof_text = s.getvalue()
++    if t == 2:
++        with torch.no_grad(), profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as tp:
++            fn(world, a.arch, mu=True); torch.cuda.synchronize()
++        names = Counter(e.name for e in tp.events())
++        counts = dict(kernel_launches=names['cudaLaunchKernel'], stream_syncs=names['cudaStreamSynchronize'],
++                      memcpy=names['cudaMemcpyAsync'], aten_item=names['aten::item'], aten_nonzero=names['aten::nonzero'],
++                      aten_ops=sum(v for k, v in names.items() if k.startswith('aten::')), evaluations=stats['reported_group_evaluations'])
++    rows.append(dict(tti=t, teacher_seconds=dt, evaluations=stats['reported_group_evaluations'],
++                     retries=sum(len(world.net.states[c].retry_reservations) for c in range(p.active_cells))))
++    print(f"t={t} teacher {dt:.2f}s evaluations={stats['reported_group_evaluations']} ({1e3*dt/max(1,stats['reported_group_evaluations']):.2f} ms/eval)", flush=True)
++    with torch.no_grad():
++        world.policy_step(a.arch, actor, greedy=False, forced_actions=labels)
++out = dict(arch=a.arch, impl=a.impl, cells=a.cells, seed=a.seed, rows=rows, torch_profiler_tti2=counts,
++           total_teacher_seconds=sum(r['teacher_seconds'] for r in rows), total_evaluations=sum(r['evaluations'] for r in rows))
++(H.OUT / f'profile_{a.impl}_{a.arch}_{a.tag}.json').write_text(json.dumps(out, indent=1))
++(H.OUT / f'cprofile_{a.impl}_{a.arch}_{a.tag}.txt').write_text(prof_text)
++print(json.dumps({k: v for k, v in out.items() if k != 'rows'}))
++print(prof_text[:6000])
+--- a/teacher_opt/run_benchmarks.sh
++++ b/teacher_opt/run_benchmarks.sh
+@@ -0,0 +1,22 @@
++#!/bin/bash
++# Exclusive-GPU benchmarks. Memory watchdog: kill any run whose RSS exceeds 30 GB (job limit is 80 GB).
++cd ~/ORAN_RWT_Teacher_Optimization
++export PYTHONDONTWRITEBYTECODE=1 CUBLAS_WORKSPACE_CONFIG=:4096:8 PYTHONHASHSEED=0 OMP_NUM_THREADS=2 PYTHONPATH=src
++PY=~/miniconda3/envs/oran_scheduler/bin/python
++LOG=teacher_opt/results/benchmark_runs.log
++run() {  # $1 tag, rest args
++  tag=$1; shift
++  echo "=== $tag $(date +%T) $*" >> $LOG
++  $PY teacher_opt/benchmark.py "$@" > teacher_opt/results/benchmark_$tag.log 2>&1 &
++  pid=$!; peak=0
++  while kill -0 $pid 2>/dev/null; do
++    rss=$(ps -o rss= -p $pid 2>/dev/null || echo 0); rss=${rss:-0}; [ "$rss" -gt "$peak" ] && peak=$rss
++    if [ "$rss" -gt 31457280 ]; then echo "WATCHDOG KILL rss=${rss}kB" >> $LOG; kill $pid; fi
++    sleep 2
++  done
++  wait $pid; echo "exit=$? peak_rss_GB=$(awk "BEGIN{print $peak/1048576}")" >> $LOG
++  grep -E '^t=' teacher_opt/results/benchmark_$tag.log >> $LOG
++}
++for a in R W T; do run ${a}_c15 --arch $a --cells 15 --ttis 16 --reps-ref 2 --reps-fast 3 --profile-tti -1; done
++for a in R W T; do run ${a}_c3_profile --arch $a --cells 3 --ttis 1 --reps-ref 1 --reps-fast 2 --profile-tti 0; done
++echo "ALL DONE $(date +%T)" >> $LOG
+--- a/teacher_opt/run_corpus.sh
++++ b/teacher_opt/run_corpus.sh
+@@ -0,0 +1,16 @@
++#!/bin/bash
++# Bounded parity corpus (reference vs eager-exact vs graph) over R/W/T, seeds, loads, CSI and pool sizes.
++cd ~/ORAN_RWT_Teacher_Optimization
++export PYTHONDONTWRITEBYTECODE=1 CUBLAS_WORKSPACE_CONFIG=:4096:8 PYTHONHASHSEED=0 OMP_NUM_THREADS=2 PYTHONPATH=src
++PY=~/miniconda3/envs/oran_scheduler/bin/python
++run() { echo "== $*"; $PY teacher_opt/parity.py "$@" 2>&1 | grep -v Warn | tail -1; }
++run --arch R --cells 3 --ttis 10 --seed 73100011 --tag _train
++run --arch W --cells 3 --ttis 10 --seed 73100012 --tag _train
++run --arch T --cells 3 --ttis 10 --seed 73100013 --tag _train
++run --arch R --cells 2 --ttis 8 --seed 73100021 --over '{"arrival_probability": 0.9, "packet_bytes": 512}' --tag _heavy
++run --arch T --cells 2 --ttis 8 --seed 73100022 --over '{"arrival_probability": 0.1, "deadline": 12}' --tag _light
++run --arch W --cells 2 --ttis 8 --seed 73100023 --over '{"missing": 0.25, "nmse_db": -8.0, "speed_kmh": 120.0}' --tag _noisycsi
++run --arch R --cells 2 --ttis 10 --seed 73100031 --users 8 --tag _smallpool
++run --arch T --cells 2 --ttis 10 --seed 73100032 --users 16 --over '{"report_age": 0, "report_period": 1, "missing": 0.0}' --tag _freshcsi
++run --arch W --cells 2 --ttis 10 --seed 73100033 --over '{"ack_delay": 1, "deadline": 3, "arrival_probability": 0.95, "packet_bytes": 1500}' --tag _harqheavy
++echo CORPUS_DONE
+--- a/teacher_opt/run_existing_suites.sh
++++ b/teacher_opt/run_existing_suites.sh
+@@ -0,0 +1,15 @@
++#!/bin/bash
++# Existing teacher / SDS / RWT / R / W / T suites on the frozen tree and on the working tree (no bytecode, no cache).
++PY=~/miniconda3/envs/oran_scheduler/bin/python; OUT=~/ORAN_RWT_Teacher_Optimization/teacher_opt/results/existing_suites; mkdir -p $OUT
++SUITES="tests/rwt/test_contracts.py tests/rwt/test_cuda.py tests/schedulers/test_pf_greedy_sds.py tests/schedulers/test_classical_runtime_backend.py \
++tests/rl/test_ppo_greedy_search.py tests/rl/test_ppo_pf_expert.py tests/rl/test_phase6_r*.py tests/portfolio/test_physical_bridge.py \
++tests/portfolio/test_replay_learning.py tests/portfolio/test_inference.py tests/portfolio/test_initial_portfolio.py \
++tests/portfolio/test_integrated_v2.py tests/portfolio/test_learning_core.py tests/portfolio/test_physical_trajectory.py \
++tests/portfolio/test_w_adaptive_vmpo.py tests/portfolio/test_w_physical_vmpo.py tests/portfolio/test_x_t_world.py"
++for tree in frozen working; do
++  if [ $tree = frozen ]; then ROOT=~/ORAN_RWT_15Cell_LongRun_20261119; else ROOT=~/ORAN_RWT_Teacher_Optimization; fi
++  cd $ROOT; FILES=$(ls $SUITES 2>/dev/null | sort -u | tr '\n' ' ')
++  PYTHONDONTWRITEBYTECODE=1 CUBLAS_WORKSPACE_CONFIG=:4096:8 OMP_NUM_THREADS=1 PYTHONPATH=src:scripts:$(find tests -type d -not -path '*__pycache__*' | tr '\n' ':') \
++  timeout 3000 $PY -m pytest -p no:cacheprovider -q -rfE -W ignore --basetemp=$OUT/tmp_$tree $FILES > $OUT/pytest_$tree.txt 2>&1
++  echo "$tree exit=$? :: $(tail -1 $OUT/pytest_$tree.txt)"
++done
+--- a/teacher_opt/train_compat.py
++++ b/teacher_opt/train_compat.py
+@@ -0,0 +1,105 @@
++#!/usr/bin/env python3
++"""Bounded end-to-end training compatibility: reference vs fast teacher through the PRODUCTION collection + imitation.
++
++For each architecture: identical checkpointed learner state (actor, critic, optimizers) and identical global RNG state;
++run rwt.collection.collect(arch, actor, protocol, origin='teacher_demonstration_data', teacher='MU-PF') once with the
++reference teacher_actions and once with the fast teacher (collection.teacher_actions swapped in memory), then
++learner.imitate(data, factor=1.0) (config imitation_steps). Compared bitwise: every trajectory record's native trace
++(actions, legal masks, old log-probabilities, genuine flags), forced-retry sets, public frames, the full metrics dict
++(allocations, decisions, grants, feedback, ledger), RNG state after collection, imitation loss / gradient norm rows,
++every actor parameter and every optimizer-state tensor after the update. 2 active cells of the 21-cell world, 16 TTIs
++(bounded; the 15-cell training geometry is used in the benchmark).
++"""
++import argparse, copy, json, os, sys, time
++from pathlib import Path
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++import harness as H
++
++ap = argparse.ArgumentParser()
++ap.add_argument('--archs', default='R,W,T'); ap.add_argument('--cells', type=int, default=2)
++ap.add_argument('--seed', type=int, default=73200001); ap.add_argument('--mode', default='graph', choices=['eager', 'graph'])
++a = ap.parse_args()
++os.environ.setdefault('CUBLAS_WORKSPACE_CONFIG', ':4096:8')
++import torch
++torch.use_deterministic_algorithms(True)
++from oran_scheduler.rl.portfolio.rwt import collection as COL, teacher_fast as TF
++from oran_scheduler.rl.portfolio.rwt.learner import RWTLearner
++from oran_scheduler.rl.portfolio.rwt.runtime import make_actor
++from oran_scheduler.rl.portfolio.checkpoint_v2 import unpack
++from oran_scheduler.simulator.phase4_temporal_protocol import TemporalProtocol
++from oran_scheduler.utils.physical_rng import capture_rng, restore_rng
++
++
++def tensors_equal(x, y):
++    if isinstance(x, torch.Tensor):
++        return isinstance(y, torch.Tensor) and x.dtype == y.dtype and x.shape == y.shape and bool(torch.equal(x.cpu(), y.cpu()))
++    if isinstance(x, dict):
++        return isinstance(y, dict) and x.keys() == y.keys() and all(tensors_equal(x[k], y[k]) for k in x)
++    if isinstance(x, (list, tuple)):
++        return isinstance(y, (list, tuple)) and len(x) == len(y) and all(tensors_equal(u, v) for u, v in zip(x, y))
++    if hasattr(x, '__dataclass_fields__'):
++        return type(x) is type(y) and all(tensors_equal(getattr(x, f), getattr(y, f)) for f in x.__dataclass_fields__)
++    return x == y
++
++
++def run(arch, payload, teacher_fn, rng):
++    cfg = payload['contract']['config']
++    p = TemporalProtocol(**{**cfg['temporal'], 'active_cells': a.cells})
++    actor = make_actor(arch, 'cuda:0')
++    learner = RWTLearner(arch, actor, cfg)
++    # deep copy: Optimizer.load_state_dict keeps Adam's CPU 'step' tensors ALIASED to the loaded dict and opt.step()
++    # increments them in place, which would silently advance the shared in-memory payload between runs.
++    learner.load_state_dict(copy.deepcopy(payload['learner']))
++    restore_rng(rng)
++    orig = COL.teacher_actions
++    COL.teacher_actions = teacher_fn
++    try:
++        torch.cuda.synchronize(); t0 = time.perf_counter()
++        data = COL.collect(arch, learner.actor, p, seed=a.seed, layout_seed=a.seed + 1, prices=payload['prices'],
++                           device='cuda:0', origin='teacher_demonstration_data', teacher=cfg['teacher'])
++        torch.cuda.synchronize(); t_collect = time.perf_counter() - t0
++    finally:
++        COL.teacher_actions = orig
++    rng_after = capture_rng()
++    rows = learner.imitate(data, factor=1.0)
++    state = dict(actor={k: v.detach().cpu().clone() for k, v in learner.actor.state_dict().items()},
++                 opt=copy.deepcopy(learner.optimizers['imitation'].state_dict()))
++    return data, rng_after, rows, state, t_collect
++
++
++report = dict(mode=a.mode, cells=a.cells, seed=a.seed, archs={})
++fast_fn = TF.teacher_actions_graph if a.mode == 'graph' else TF.teacher_actions_fast
++for arch in a.archs.split(','):
++    payload = torch.load(H.CHECKPOINTS[arch], map_location='cpu', weights_only=True)
++    payload = unpack(payload) if 'learner' not in payload else payload
++    rng0 = capture_rng()
++    d_r, rng_r, rows_r, st_r, t_r = run(arch, payload, COL.teacher_actions, rng0)
++    d_f, rng_f, rows_f, st_f, t_f = run(arch, payload, fast_fn, rng0)
++    _, _, rows_c, st_c, _ = run(arch, payload, COL.teacher_actions, rng0)   # control: reference vs reference
++    control = dict(imitation_rows_identical=rows_r == rows_c, actor_parameters_identical=tensors_equal(st_r['actor'], st_c['actor']),
++                   optimizer_state_identical=tensors_equal(st_r['opt'], st_c['opt']))
++    m_r = {k: v for k, v in d_r.metrics.items()}
++    m_f = {k: v for k, v in d_f.metrics.items()}
++    recs_equal = len(d_r.trajectory.records) == len(d_f.trajectory.records) and all(
++        tensors_equal(x.feedback, y.feedback) and x.tti_index == y.tti_index and x.actors.keys() == y.actors.keys() and all(
++            tensors_equal(x.actors[c].native_trace, y.actors[c].native_trace) and tensors_equal(x.actors[c].old_components, y.actors[c].old_components)
++            and tensors_equal(x.actors[c].genuine, y.actors[c].genuine) and x.actors[c].forced_retry_ues == y.actors[c].forced_retry_ues
++            and tensors_equal(x.actors[c].observation, y.actors[c].observation)
++            for c in x.actors) for x, y in zip(d_r.trajectory.records, d_f.trajectory.records))
++    entry = dict(
++        teacher_evaluations=m_r['reported_group_evaluations'],
++        collection_seconds_reference=t_r, collection_seconds_fast=t_f,
++        metrics_identical=m_r == m_f, allocation_sha256_equal=m_r['allocation_sha256'] == m_f['allocation_sha256'],
++        trajectory_records_identical=recs_equal, frames_identical=tensors_equal(list(d_r.frames), list(d_f.frames)),
++        rng_after_collection_identical=tensors_equal(rng_r, rng_f),
++        imitation_rows_identical=rows_r == rows_f, imitation_rows=rows_r,
++        actor_parameters_identical=tensors_equal(st_r['actor'], st_f['actor']),
++        optimizer_state_identical=tensors_equal(st_r['opt'], st_f['opt']),
++        reference_vs_reference_control=control,
++        timely_fraction=m_r['timely_fraction'], scheduled_transport_blocks=m_r['scheduled_transport_blocks'])
++    entry['all_identical'] = all(entry[k] for k in ('metrics_identical', 'trajectory_records_identical', 'frames_identical',
++                                                     'rng_after_collection_identical', 'imitation_rows_identical',
++                                                     'actor_parameters_identical', 'optimizer_state_identical'))
++    report['archs'][arch] = entry
++    print(arch, json.dumps({k: v for k, v in entry.items() if k != 'imitation_rows'}), flush=True)
++(H.OUT / f'train_compat_{a.mode}.json').write_text(json.dumps(report, indent=1, default=str))
+--- a/tests/portfolio/test_w_train_fast.py
++++ b/tests/portfolio/test_w_train_fast.py
+@@ -0,0 +1,103 @@
++"""Regression: opt-in exact W training accelerations (w_train_fast.py) vs the reference W actor / V-MPO code.
++
++Run: PYTHONPATH=src:tests/rl:tests/portfolio:tests/simulator:scripts python -m pytest -q tests/portfolio/test_w_train_fast.py
++"""
++from __future__ import annotations
++import copy
++
++import pytest
++import torch
++
++from test_physical_bridge import fake_freezer  # noqa: F401  (fixture)
++from test_w_physical_vmpo import recorded_w_cohort
++from oran_scheduler.rl.portfolio import w_train_fast as WF, w_actor as WA, w_adaptive_vmpo as WAV
++from oran_scheduler.rl.portfolio.w_adaptive_vmpo import WAdaptiveVMPOPrices, w_adaptive_vmpo_step
++from oran_scheduler.rl.portfolio.w_physical_vmpo import make_w_physical_actor_batch
++
++torch.use_deterministic_algorithms(True)
++REF_LOGITS = WA.WWholeGroupActor.logits
++REF_REPLAY = WAV._whole_world_replay_and_reference_kl
++
++
++@pytest.fixture(autouse=True)
++def _restore():
++    yield
++    WF.install('reference', 'reference')
++
++
++def test_fast_logits_forward_and_grads_bitwise():
++    from oran_scheduler.rl.phase6_r_actor import from_phase4
++    from test_physical_bridge import fullpool
++    torch.manual_seed(0); a = WA.WWholeGroupActor()
++    for av in (1, 2, 3):
++        obs = from_phase4(fullpool(available=av), (0, 2, 5))
++        r = REF_LOGITS(a, obs); r.square().sum().backward(); g1 = [p.grad.clone() if p.grad is not None else None for p in a.parameters()]; a.zero_grad()
++        f = WF.logits_exact_fast(a, obs); f.square().sum().backward(); g2 = [p.grad.clone() if p.grad is not None else None for p in a.parameters()]; a.zero_grad()
++        assert torch.equal(r, f)
++        assert all((x is None and y is None) or torch.equal(x, y) for x, y in zip(g1, g2))
++
++
++def _setup(seed=456):
++    torch.manual_seed(seed)
++    actor = WA.WWholeGroupActor()
++    trajectory = recorded_w_cohort(actor)
++    reference = copy.deepcopy(actor).eval().requires_grad_(False)
++    batch = make_w_physical_actor_batch(trajectory, torch.zeros(21, 43), allow_zero_baseline_diagnostic=True)
++    prices = WAdaptiveVMPOPrices()
++    opts = (torch.optim.Adam(actor.parameters(), lr=1e-4), torch.optim.Adam([prices.raw_eta], lr=2e-3),
++            torch.optim.Adam([prices.raw_alpha], lr=2e-3))
++    return actor, reference, batch, prices, opts
++
++
++def _epochs(impl, epsilon=None, epochs=3, seed=456):
++    WF.install(*impl)
++    actor, reference, batch, prices, (aopt, eopt, kopt) = _setup(seed)
++    if epsilon is not None:
++        prices.epsilon_kl = epsilon
++    out = []
++    for _ in range(epochs):
++        out.append(WAV.w_adaptive_vmpo_step(actor=actor, reference=reference, actor_optimizer=aopt, prices=prices,
++                                            eta_optimizer=eopt, alpha_optimizer=kopt, batch=batch))
++        if not out[-1].accepted:
++            break
++    return out, actor.state_dict(), aopt.state_dict()['state'], prices.state_dict(), eopt.state_dict()['state']
++
++
++def _same_state(x, y):
++    if isinstance(x, torch.Tensor):
++        return torch.equal(x, y)
++    if isinstance(x, dict):
++        return x.keys() == y.keys() and all(_same_state(x[k], y[k]) for k in x)
++    return x == y
++
++
++@pytest.mark.parametrize('epsilon', [None, 1e-9])          # ordinary accepted updates / controlled rejection + rollback
++def test_adaptive_vmpo_epochs_bitwise(fake_freezer, epsilon):
++    ref = _epochs(('reference', 'reference'), epsilon)
++    fast = _epochs(('exact_fast', 'cached'), epsilon)
++    assert [r.accepted for r in ref[0]] == [r.accepted for r in fast[0]]
++    if epsilon is not None:
++        assert ref[0][0].accepted is False and ref[0][0].actor_changed_tensors == 0
++    else:
++        assert all(r.accepted for r in ref[0])
++    assert ref[0] == fast[0]                                  # every reported number (KLs, eta/alpha, elites, losses)
++    for x, y in zip(ref[1:], fast[1:]):
++        assert _same_state(x, y)                              # actor weights, Adam moments, duals, eta optimizer
++
++
++def test_cache_rebuilds_when_reference_changes(fake_freezer):
++    WF.install('reference', 'cached')
++    actor, reference, batch, prices, opts = _setup()
++    WAV._whole_world_replay_and_reference_kl(actor, reference, batch)
++    builds = WF.STATS['cache_builds']
++    with torch.no_grad():
++        next(reference.parameters()).add_(0.)                 # in-place op bumps the version counter
++    WAV._whole_world_replay_and_reference_kl(actor, reference, batch)
++    assert WF.STATS['cache_builds'] == builds + 1
++
++
++def test_selector_default_and_invalid():
++    assert WF.install('reference', 'reference') == ('reference', 'reference')
++    assert WA.WWholeGroupActor.logits is REF_LOGITS and WAV._whole_world_replay_and_reference_kl is REF_REPLAY
++    with pytest.raises(ValueError):
++        WF.install('approximate', 'reference')
+--- a/tests/rl/test_rwt_teacher_fast.py
++++ b/tests/rl/test_rwt_teacher_fast.py
+@@ -0,0 +1,194 @@
++"""Regression: the fast MU PF-Greedy teacher (rwt/teacher_fast.py) == the reference teacher (rwt/teacher.py).
++
++Reference files are byte-identical to the frozen tree ~/ORAN_RWT_15Cell_LongRun_20261119 (enforced).
++Run: PYTHONPATH=src python -m pytest -p no:cacheprovider -q tests/rl/test_rwt_teacher_fast.py
++"""
++from __future__ import annotations
++import os, subprocess, sys
++from pathlib import Path
++
++import pytest
++import torch
++
++WORK = Path(__file__).resolve().parents[2]
++sys.path.insert(0, str(WORK / 'teacher_opt'))
++import harness as H  # noqa: E402
++from oran_scheduler.rl.portfolio.rwt import teacher as TM, teacher_fast as TF  # noqa: E402
++from oran_scheduler.schedulers import pf_greedy_sds as SDS  # noqa: E402
++from oran_scheduler.schedulers.allocation import CellAllocation  # noqa: E402
++
++CUDA = torch.cuda.is_available()
++torch.use_deterministic_algorithms(True)
++ALLOWED_NEW = {'src/oran_scheduler/rl/portfolio/rwt/teacher_fast.py', 'tests/rl/test_rwt_teacher_fast.py',
++               # W training optimization (ORAN_W_Training_Optimization) additions:
++               'src/oran_scheduler/rl/portfolio/w_train_fast.py', 'tests/portfolio/test_w_train_fast.py'}
++ALLOWED_CHANGED = {'src/oran_scheduler/rl/portfolio/rwt/collection.py', 'src/oran_scheduler/rl/portfolio/rwt/learner.py'}
++
++
++def _tree(root):
++    return {str(p.relative_to(root)): H.sha256_file(p) for sub in ('src', 'tests', 'scripts', 'configs')
++            for p in (root / sub).rglob('*') if p.is_file() and '__pycache__' not in p.parts}
++
++
++def test_only_teacher_files_changed():
++    fz, wk = _tree(H.FROZEN), _tree(WORK)
++    assert not (set(fz) - set(wk))
++    assert {k for k in fz if fz[k] != wk[k]} <= ALLOWED_CHANGED
++    assert set(wk) - set(fz) == ALLOWED_NEW
++
++
++def test_collection_default_is_reference_and_opt_in_selects_fast(monkeypatch):
++    import importlib
++    from oran_scheduler.rl.portfolio.rwt import collection as COL
++    assert COL.select_teacher_impl(None) is TM.teacher_actions
++    assert COL.select_teacher_impl('reference') is TM.teacher_actions
++    assert COL.select_teacher_impl('fast') is TF.teacher_actions_fast
++    assert COL.select_teacher_impl('graph') is TF.teacher_actions_graph
++    with pytest.raises(ValueError):
++        COL.select_teacher_impl('approximate')
++
++
++def _sds_equal(seed, n=10, slots=8, device='cpu'):
++    """Synthetic SDS: a deterministic nonlinear group score with ties; reference vs fast SDS."""
++    g = torch.Generator().manual_seed(seed)
++    base = torch.rand(n, 18, generator=g).to(device) * 1e6
++    base[base < 2e5] = 0.
++    if seed % 3 == 0:
++        base[:, :] = base[0:1, :]                                    # exact ties between candidates
++    inter = torch.rand(n, n, generator=g).to(device)
++
++    def score_ref(selected, band):
++        sel = selected.tolist() if hasattr(selected, 'tolist') else list(selected)
++        sel_t = torch.tensor(sel, device=device)
++        rates = base[sel_t, band] / (1 + inter[sel_t][:, sel_t].sum(-1))
++        return SDS.PFGreedyRBGScore(rates.sum(), rates)
++    init = torch.full((slots, 18), -1, dtype=torch.long, device=device)
++    for b in range(18):
++        if seed % 2 or b % 3:
++            init[0, b] = int(torch.randint(n, (1,), generator=g))
++    avg = (torch.rand(n, generator=g) * 1e5 + (0 if seed % 4 else 1e-9)).to(device)
++    valid = torch.rand(n, generator=g) > .2
++    valid[init[0][init[0] >= 0].unique().cpu()] = True
++    r = SDS.run_pf_greedy_sds(CellAllocation(init), n, avg, score_ref, SDS.PFGreedySDSConfig(), candidate_valid_mask=valid.to(device))
++    f = TF.run_pf_greedy_sds(CellAllocation(init), n, avg, score_ref, SDS.PFGreedySDSConfig(), candidate_valid_mask=valid.to(device))
++    return (torch.equal(r.allocation.candidate_by_user_slot, f.allocation.candidate_by_user_slot)
++            and torch.equal(r.rbg_rate_bps, f.rbg_rate_bps) and torch.equal(r.rbg_pf_sum, f.rbg_pf_sum)
++            and r.num_phy_evaluations == f.num_phy_evaluations)
++
++
++@pytest.mark.parametrize('device', ['cpu'] + (['cuda'] if CUDA else []))
++def test_sds_selection_rules_identical_synthetic(device):
++    """Selection logic (rate gate, first strictly greater PF sum, ties, exhausted candidates) on 60 synthetic cases."""
++    assert all(_sds_equal(s, device=device) for s in range(60))
++
++
++@pytest.fixture(scope='module')
++def world_and_actors():
++    if not CUDA:
++        pytest.skip('Sionna world on CUDA')
++    return H
++
++
++def _episode(arch, cells, ttis, seed, users=40, **over):
++    from oran_scheduler.rl.portfolio.rwt import teacher as TMm
++    p = H.protocol(active_cells=cells, users=users, **over)
++    world = H.make_world(p, seed); actor = H.load_actor(arch)
++    out = []
++    for t in range(ttis):
++        with torch.no_grad(), H.Tracer(TMm) as tr:
++            lr, sr = TMm.teacher_actions(world, arch, mu=True)
++        for fn in (TF.teacher_actions_fast, TF.teacher_actions_graph):
++            with torch.no_grad(), H.Tracer(TF) as tf:
++                lf, sf = fn(world, arch, mu=True)
++            out.append(H.same_labels(H.labels_record(lr), H.labels_record(lf)) and sr == sf and tr.calls == tf.calls
++                       and all(torch.equal(x[0], y[0]) and x[1:] == y[1:] for x, y in zip(tr.sds, tf.sds))
++                       and len(tr.sds) == len(tf.sds))
++        with torch.no_grad():
++            world.policy_step(arch, actor, greedy=False, forced_actions=lr)
++    return out
++
++
++@pytest.mark.parametrize('arch', ['R', 'W', 'T'])
++def test_physical_teacher_bitwise(world_and_actors, arch):
++    res = _episode(arch, 2, 4, 73300001 + ord(arch))
++    assert res and all(res)
++
++
++def test_physical_teacher_small_pool_and_harq(world_and_actors):
++    assert all(_episode('R', 2, 5, 73300101, users=8, ack_delay=1, deadline=3, arrival_probability=.95, packet_bytes=1500))
++
++
++def test_fallback_on_invalid_report_matches_reference(world_and_actors):
++    """A nonfinite published report must make the fast teacher defer to (and raise exactly like) the reference."""
++    from dataclasses import replace
++    p = H.protocol(active_cells=2)
++    world = H.make_world(p, 73300201)
++    actor = H.load_actor('R')
++    for _ in range(3):                                   # advance until the MU path is exercised
++        with torch.no_grad():
++            lab, st = TM.teacher_actions(world, 'R', mu=True)
++            world.policy_step('R', actor, greedy=False, forced_actions=lab)
++    rep = world.radio.report
++    bad = rep.csi_snapshot.clone(); bad.view(-1)[0] = float('nan')
++    world.radio.report = replace(rep, csi_snapshot=bad)
++    res = []
++    for fn in (TM.teacher_actions, TF.teacher_actions_fast, TF.teacher_actions_graph):
++        try:
++            with torch.no_grad():
++                out = fn(world, 'R', mu=True)
++            res.append(('ok', H.labels_record(out[0]), out[1]))
++        except Exception as e:
++            res.append((type(e), str(e)))
++    world.radio.report = rep
++    if res[0][0] == 'ok':
++        assert all(r[0] == 'ok' and H.same_labels(res[0][1], r[1]) and res[0][2] == r[2] for r in res[1:])
++    else:
++        assert res[1] == res[0] and res[2] == res[0]
++
++
++_FROZEN = r'''
++import sys, torch
++sys.path.insert(0, sys.argv[1]); import harness as H, oran_scheduler
++from pathlib import Path
++assert Path(oran_scheduler.__file__).resolve().parents[1] == (H.FROZEN / 'src').resolve()
++from oran_scheduler.rl.portfolio.rwt import teacher as TM
++torch.use_deterministic_algorithms(True)
++p = H.protocol(active_cells=2); w = H.make_world(p, 73300301); actor = H.load_actor('T')
++out = []
++for t in range(3):
++    with torch.no_grad():
++        lab, st = TM.teacher_actions(w, 'T', mu=True)
++    out.append((H.labels_record(lab), st))
++    with torch.no_grad():
++        w.policy_step('T', actor, greedy=False, forced_actions=lab)
++torch.save(out, sys.argv[2])
++'''
++
++
++def test_separate_process_frozen_tree(world_and_actors, tmp_path):
++    env = dict(os.environ, PYTHONPATH=str(H.FROZEN / 'src'), PYTHONDONTWRITEBYTECODE='1', CUBLAS_WORKSPACE_CONFIG=':4096:8')
++    subprocess.run([sys.executable, '-c', _FROZEN, str(WORK / 'teacher_opt'), str(tmp_path / 'f.pt')], check=True, env=env,
++                   cwd=str(tmp_path))
++    frozen = torch.load(tmp_path / 'f.pt', weights_only=False)
++    p = H.protocol(active_cells=2); w = H.make_world(p, 73300301); actor = H.load_actor('T')
++    for t in range(3):
++        for fn in (TF.teacher_actions_fast, TF.teacher_actions_graph):
++            with torch.no_grad():
++                lab, st = fn(w, 'T', mu=True)
++            assert H.same_labels(frozen[t][0], H.labels_record(lab)) and frozen[t][1] == st
++        with torch.no_grad():
++            w.policy_step('T', actor, greedy=False, forced_actions=lab)
++
++
++def test_frozen_source_and_checkpoints_unchanged():
++    # Manifests are workspace data (hashes taken at task start), not part of the patch: read them from the canonical
++    # optimization workspace so the test also runs from a patched scratch copy of the frozen tree.
++    prov = H.WORK / 'teacher_opt/provenance'
++    if not (prov / 'frozen_source_before.sha256').exists():
++        pytest.skip(f'integrity manifests not found under {prov}')
++    rows = [l.split(None, 1) for l in (prov / 'frozen_source_before.sha256').read_text().splitlines() if l.strip()]
++    for dg, rel in rows[::9]:
++        assert H.sha256_file(H.FROZEN / rel.strip().removeprefix('./')) == dg, rel
++    for line in (prov / 'checkpoints_before.sha256').read_text().splitlines():
++        dg, path = line.split(None, 1)
++        assert H.sha256_file(path.strip()) == dg
+--- a/w_opt/aggregate_w.py
++++ b/w_opt/aggregate_w.py
+@@ -0,0 +1,46 @@
++#!/usr/bin/env python3
++"""Aggregate W run -> W_TRAINING_BENCHMARK_RESULTS.csv + W_TRAINING_PARITY_RESULTS.json (top level).
++usage: aggregate_w.py RUN_DIR"""
++import csv, json, sys
++from pathlib import Path
++ROOT = Path(__file__).resolve().parents[1]
++RUN = Path(sys.argv[1])
++rows = []
++for f in sorted(RUN.glob('w_*.json')):
++    d = json.load(open(f)); fx = d['fixture']
++    acc = [r.get('accepted') for r in d['rows'].get('actor', [])] if isinstance(d['rows'], dict) else None
++    rows.append(dict(arm=d['tag'], stage=d['stage'], actor_impl=d['impl']['actor'], vmpo_impl=d['impl']['vmpo'], reject_case=d['reject_case'],
++                     scope='MEASURED full stage on captured fixture (pure learner seconds; data already available)',
++                     fixture=f"W cohort-12 checkpoint, warm phase, 15 cells x 40 UEs x 18 PRBs, 16 TTIs, 240 snapshots",
++                     pure_learner_s=d['pure_learner_seconds'], replay_and_reference_kl_s=d['stages'].get('replay_and_reference_kl'),
++                     vmpo_step_s=d['stages'].get('w_adaptive_vmpo_step'), critic_fit_s=d['stages'].get('critic fit_w_values'),
++                     peak_gpu_MiB=d['peak_gpu_MiB'], accepted_epochs=None if acc is None else sum(bool(x) for x in acc),
++                     attempted_epochs=None if acc is None else len(acc), teacher_collect_s=fx['teacher_collect_seconds'],
++                     actor_collect_s=fx['actor_collect_seconds'], gpu=fx['gpu']))
++for tag in ('reference', 'fast'):
++    tj = RUN / f'cohort_{tag}_W' / 'timing.json'
++    if tj.exists():
++        d = json.load(open(tj)); r = d['rows'][0]; s = r['stages']; g = lambda k: s.get(k, {}).get('seconds')
++        rows.append(dict(arm=f'cohort_{tag}', stage='production warm cohort 0 (Pilot.cohort)', actor_impl='exact_fast' if tag == 'fast' else 'reference',
++                         vmpo_impl='cached' if tag == 'fast' else 'reference', reject_case=False,
++                         scope='MEASURED full production cohort (includes collection; learner stages broken out)',
++                         fixture='fresh W cohort 0 from the fullscale config (seed 27111903 family), 4 teacher episodes',
++                         pure_learner_s=(g('imitate') or 0) + (g('actor_update') or 0) + (g('teacher_values(warmstart)') or 0),
++                         replay_and_reference_kl_s=None, vmpo_step_s=None, critic_fit_s=None, peak_gpu_MiB=r['peak_gpu_bytes'] / 2**20,
++                         accepted_epochs=None, attempted_epochs=None, teacher_collect_s=g('collect[teacher]'), actor_collect_s=g('collect[actor]'),
++                         gpu=d['gpu'], cohort_wall_s=r['wall_seconds'], imitate_s=g('imitate'), actor_update_s=g('actor_update'),
++                         warmstart_s=g('teacher_values(warmstart)'), teacher_labels_s=g('teacher_actions[teacher]')))
++keys = []
++for r in rows:
++    for k in r:
++        if k not in keys:
++            keys.append(k)
++with open(ROOT / 'W_TRAINING_BENCHMARK_RESULTS.csv', 'w', newline='') as fh:
++    w = csv.DictWriter(fh, fieldnames=keys); w.writeheader(); w.writerows(rows)
++par = dict(run=str(RUN), comparisons={f.stem: json.load(open(f)) for f in sorted(RUN.glob('compare_*.json'))})
++cc = RUN / 'cohort_compare.json'
++if cc.exists():
++    par['cohort_compare'] = json.load(open(cc))
++(ROOT / 'W_TRAINING_PARITY_RESULTS.json').write_text(json.dumps(par, indent=1, default=str))
++for r in rows:
++    print(r['arm'], round(r['pure_learner_s'], 1), r.get('cohort_wall_s'))
+--- a/w_opt/capture_w.py
++++ b/w_opt/capture_w.py
+@@ -0,0 +1,58 @@
++#!/usr/bin/env python3
++"""Capture ONE real W teacher episode and ONE real fresh-policy W actor trajectory (production rwt.collection.collect,
++15 cells x 40 UEs x 18 PRBs, ORAN_RWT_TEACHER_IMPL=graph) from the W long-run checkpoint, for reuse across all timing
++arms. LABELLED REPLAY FIXTURE: the checkpoint's strict resume contract records the frozen source fingerprint
++(b64c7826...), the workspace is the teacher-optimized tree (2c0f46ea...), so the learner state + RNG are loaded
++directly into an RWTLearner built from the checkpoint's own config (no strict resume claimed). The actor trajectory is
++generated by the CHECKPOINT actor (before this cohort's imitation), i.e. a real fresh-policy trajectory.
++Timing columns: Sionna/PHY+teacher collection seconds, recorded separately from learner seconds.
++"""
++import argparse, copy, copyreg, json, os, time, types
++from pathlib import Path
++copyreg.pickle(types.MappingProxyType, lambda m: (dict, (dict(m),)))
++ROOT = Path(__file__).resolve().parents[1]
++ap = argparse.ArgumentParser(); ap.add_argument('--out', required=True)
++a = ap.parse_args()
++OUT = Path(a.out); OUT.mkdir(parents=True, exist_ok=True)
++os.environ.setdefault('CUBLAS_WORKSPACE_CONFIG', ':4096:8')
++import torch
++torch.set_num_threads(1); torch.use_deterministic_algorithms(True)
++torch.backends.cudnn.benchmark = False; torch.backends.cudnn.deterministic = True
++torch.backends.cuda.matmul.allow_tf32 = False; torch.backends.cudnn.allow_tf32 = False
++from oran_scheduler.rl.portfolio.rwt import collection as COL, runtime as RT
++from oran_scheduler.rl.portfolio.rwt.learner import RWTLearner
++from oran_scheduler.rl.portfolio.rwt.curriculum import Curriculum
++from oran_scheduler.rl.portfolio.checkpoint_v2 import unpack
++from oran_scheduler.utils.physical_rng import restore_rng, capture_rng
++
++CK = Path.home() / 'oran-rwt-long-15cells-20261119T211737Z/w/segment-1/cohort_012.pt'
++p = unpack(torch.load(CK, map_location='cpu', weights_only=True))
++cfg = p['contract']['config']
++protocol = RT.validate(cfg)
++learner = RWTLearner('W', RT.make_actor('W', 'cuda:0'), cfg)
++learner.load_state_dict(copy.deepcopy(p['learner'])); restore_rng(p['rng'])
++cur = Curriculum(cfg['cohorts'], enabled=cfg['d1'], **cfg['curriculum']); cur.load_state_dict(p['curriculum'])
++i = cur.next_cohort; phase = cur.phase()
++prices = p['prices']
++meta = dict(checkpoint=str(CK), contract_source_sha256=p['contract']['source_sha256'], cohort=i, phase=phase,
++            protocol=dict(active_cells=protocol.active_cells, users=protocol.users, prbs=protocol.prbs, total=protocol.total),
++            teacher_impl=os.environ.get('ORAN_RWT_TEACHER_IMPL'), gpu=torch.cuda.get_device_name(0),
++            label='LABELLED REPLAY FIXTURE (source/runtime contract differs; no strict resume claimed)')
++learner.prepare_collection()
++state0 = dict(learner=copy.deepcopy(learner.state_dict()), rng=capture_rng())
++torch.save(state0, OUT / 'learner_state_before.pt')
++t_teacher = time.perf_counter()
++teacher = COL.collect('W', learner.actor, protocol, seed=RT.seed_for(cfg, 'teacher', i, 0), layout_seed=cfg['seed'], prices=prices,
++                      device='cuda:0', origin='teacher_demonstration_data', teacher=cfg['teacher'])
++torch.cuda.synchronize(); meta['teacher_collect_seconds'] = time.perf_counter() - t_teacher
++torch.save(teacher, OUT / 'teacher_data.pt')
++learner.prepare_collection()
++t_actor = time.perf_counter()
++actor = COL.collect('W', learner.actor, protocol, seed=RT.seed_for(cfg, 'actor', i), layout_seed=cfg['seed'], prices=prices, device='cuda:0')
++torch.cuda.synchronize(); meta['actor_collect_seconds'] = time.perf_counter() - t_actor
++torch.save(actor, OUT / 'actor_data.pt'); torch.save(prices, OUT / 'prices.pt')
++meta.update(teacher_records=len(teacher.trajectory.records), actor_records=len(actor.trajectory.records),
++            teacher_snapshots=sum(len(r.actors) for r in teacher.trajectory.records),
++            actor_snapshots=sum(len(r.actors) for r in actor.trajectory.records), actor_frames=len(actor.frames))
++(OUT / 'capture_meta.json').write_text(json.dumps(meta, indent=1, default=str))
++print(json.dumps(meta, default=str))
+--- a/w_opt/cohort_compare.py
++++ b/w_opt/cohort_compare.py
+@@ -0,0 +1,74 @@
++#!/usr/bin/env python3
++"""Closed-loop comparison of the baseline vs optimized R warm cohort (same Pilot entry point, seed, GPU).
++
++Expected: teacher episodes and actor collection are independent of the critic (teacher-forced data; the actor is
++updated only by imitation, which is unchanged) and the CIR cache is value/RNG-neutral -> collection metrics,
++timely fraction, imitation rows and the RNG saved in the checkpoint must be IDENTICAL. The critic weights (shared
++mode, near-exact) and the actor after PPO (advantages from the bitwise freeze, but PPO runs after the near-exact
++warm-start critic) are reported with max/relative differences.
++"""
++import copyreg, json, sys, types
++from pathlib import Path
++copyreg.pickle(types.MappingProxyType, lambda m: (dict, (dict(m),)))
++ROOT = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT / 'src'))
++import torch
++from oran_scheduler.rl.portfolio.checkpoint_v2 import unpack
++
++R = ROOT / 'w_opt/runs/run_20261124T2215'
++
++
++def ck(tag):
++    return unpack(torch.load(R / f'cohort_{tag}_W/cohort_001.pt', map_location='cpu', weights_only=True))
++
++
++def flat(x, p=''):
++    if isinstance(x, torch.Tensor):
++        yield p, x
++    elif isinstance(x, dict):
++        for k in sorted(x, key=str):
++            yield from flat(x[k], f'{p}/{k}')
++    elif isinstance(x, (list, tuple)):
++        for i, v in enumerate(x):
++            yield from flat(v, f'{p}[{i}]')
++    else:
++        yield p, x
++
++
++def compare(a, b):
++    fa, fb = dict(flat(a)), dict(flat(b))
++    diff, maxabs, num, den = [], 0., 0., 0.
++    for k in fa:
++        x, y = fa[k], fb.get(k)
++        if isinstance(x, torch.Tensor):
++            if not (isinstance(y, torch.Tensor) and x.shape == y.shape and torch.equal(x, y)):
++                diff.append(k)
++                if isinstance(y, torch.Tensor) and x.shape == y.shape and x.is_floating_point():
++                    d = (x.double() - y.double())
++                    maxabs = max(maxabs, float(d.abs().max())); num += float(d.square().sum()); den += float(y.double().square().sum())
++        elif x != y:
++            diff.append(k)
++    return dict(identical=not diff and fa.keys() == fb.keys(), differing=len(diff), first=diff[:5], max_abs=maxabs,
++                l2_relative=(num ** .5) / max(den ** .5, 1e-300))
++
++
++b, o = ck('reference'), ck('fast')
++tb, to = json.load(open(R / 'cohort_reference_W/timing.json')), json.load(open(R / 'cohort_fast_W/timing.json'))
++jb = {p.name: json.load(open(p)) for p in (R / 'cohort_reference_W').glob('*.json') if p.name.startswith(('teacher_', 'cohort_'))}
++jo = {p.name: json.load(open(p)) for p in (R / 'cohort_fast_W').glob('*.json') if p.name.startswith(('teacher_', 'cohort_'))}
++out = dict(
++    rng_in_checkpoint=compare(b['rng'], o['rng']),
++    teacher_episode_metrics_identical={k: jb[k]['metrics'] == jo[k]['metrics'] for k in sorted(jb) if k.startswith('teacher_')},
++    imitation_rows_identical={k: jb[k]['imitation'] == jo[k]['imitation'] for k in sorted(jb) if k.startswith('teacher_')},
++    actor_collection_metrics_identical=jb['cohort_000.json']['metrics'] == jo['cohort_000.json']['metrics'],
++    timely_fraction=[tb['rows'][0]['timely_fraction'], to['rows'][0]['timely_fraction']],
++    all_modules={k: compare(b['learner']['modules'][k], o['learner']['modules'][k]) for k in b['learner']['modules']},
++    all_optimizers={k: compare(b['learner']['optimizers'][k], o['learner']['optimizers'][k]) for k in b['learner']['optimizers']},
++    critic_weights=compare(b['learner']['modules']['critic'], o['learner']['modules']['critic']),
++    critic_optimizer=compare(b['learner']['optimizers']['critic'], o['learner']['optimizers']['critic']),
++    actor_weights_after_ppo=compare(b['learner']['modules']['actor'], o['learner']['modules']['actor']),
++    actor_state_sha256=[tb['rows'][0]['actor_state_sha256'], to['rows'][0]['actor_state_sha256']],
++    actor_update_rows_equal=jb['cohort_000.json']['update'] == jo['cohort_000.json']['update'],
++    wall_minutes=[tb['rows'][0]['wall_seconds'] / 60, to['rows'][0]['wall_seconds'] / 60])
++(R / 'cohort_compare.json').write_text(json.dumps(out, indent=1, default=str))
++print(json.dumps(out, indent=1, default=str)[:3000])
+--- a/w_opt/cohort_w.py
++++ b/w_opt/cohort_w.py
+@@ -0,0 +1,162 @@
++#!/usr/bin/env python3
++"""Real baseline: one production R/T warm-phase cohort (Pilot.cohort, the routine scripts/run_rwt_pilot.py drives),
++15 cells x 40 UEs x 18 PRBs, MU-PF teacher via ORAN_RWT_TEACHER_IMPL (graph), with in-memory stage timers
++(no source edits) and capture of the expensive critic workloads for offline replay.
++
++Captured (e2e_opt/results/capture_<arch>/):
++  freeze_<k>.pt  : inputs of every freeze_prefix_batch call (trajectory, frames, duals, trace_lambda, critic state, RNG)
++  fit_<k>.pt     : inputs of every fit_prefix_values call (batch, epochs, critic + critic-optimizer state, RNG)
++  ppo_<k>.pt     : inputs of the prefix PPO update (actor/reference/optimizer state, entropy coefficient), for the
++                   'subsequent actor update' comparison
++"""
++import argparse, copy, json, os, sys, time
++from collections import defaultdict
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++ap = argparse.ArgumentParser()
++ap.add_argument('--arch', default='R'); ap.add_argument('--cohorts', type=int, default=1)
++ap.add_argument('--tag', default='baseline'); ap.add_argument('--capture', type=int, default=1)
++ap.add_argument('--actor-only', action='store_true', help='one actor collection + actor_update (no teacher episodes)')
++a = ap.parse_args()
++os.environ.setdefault('CUBLAS_WORKSPACE_CONFIG', ':4096:8')
++import copyreg, types
++copyreg.pickle(types.MappingProxyType, lambda m: (dict, (dict(m),)))   # trajectories hold mappingproxy; captured as a plain (read-only use) dict
++import torch
++torch.set_num_threads(1); torch.use_deterministic_algorithms(True)
++torch.backends.cudnn.benchmark = False; torch.backends.cudnn.deterministic = True
++torch.backends.cuda.matmul.allow_tf32 = False; torch.backends.cudnn.allow_tf32 = False
++from oran_scheduler.rl.portfolio.rwt import runtime as RT, learner as L, collection as COL
++from oran_scheduler.rl.portfolio import prefix_training as PT
++from oran_scheduler.rl.portfolio.temporal_collection import TemporalWorld
++from oran_scheduler.utils.physical_rng import capture_rng
++
++cfg_path = ROOT / f'configs/rwt/fullscale/{a.arch.lower()}_15cells_40ue_18prb_512cohorts.json'
++config = json.loads(cfg_path.read_text())
++OUT = ROOT / 'w_opt/runs/run_20261124T2215' / f'cohort_{a.tag}_{a.arch}'; OUT.mkdir(parents=True, exist_ok=False)
++CAP = Path(os.environ.get('E2E_CAPTURE_DIR', '/tmp/e2e_capture')) / f'capture_{a.arch}'; CAP.mkdir(parents=True, exist_ok=True)
++# captures go to node-local scratch: the home quota is nearly full
++T = defaultdict(float); N = defaultdict(int); stack = []
++
++
++def sync():
++    torch.cuda.synchronize()
++
++
++def timed(name, fn):
++    def w(*args, **kw):
++        sync(); t0 = time.perf_counter(); stack.append(name)
++        try:
++            return fn(*args, **kw)
++        finally:
++            sync(); stack.pop(); T[name] += time.perf_counter() - t0; N[name] += 1
++    w.__wrapped__ = fn
++    return w
++
++
++counter = defaultdict(int)
++
++
++def capture(kind, payload):
++    if not a.capture:
++        return
++    k = counter[kind]; counter[kind] += 1
++    t0 = time.perf_counter()
++    try:
++        torch.save(payload, CAP / f'{kind}_{k}.pt')
++    except Exception as e:                       # never let diagnostics capture break the production cohort
++        print(f'CAPTURE FAILED {kind}_{k}: {type(e).__name__}: {e}', flush=True)
++    T['capture_io_excluded'] += time.perf_counter() - t0
++
++
++ctx = dict(phase='?')
++_freeze, _fit, _ppo = L.freeze_prefix_batch, L.fit_prefix_values, L.prefix_ppo_epochs
++
++
++def freeze(trajectory, frames, critic, duals, *, trace_lambda=.95):
++    capture('freeze', dict(phase=ctx['phase'], trajectory=trajectory, frames=frames, duals=duals, trace_lambda=trace_lambda,
++                           critic=copy.deepcopy(critic.state_dict()), rng=capture_rng()))
++    sync(); t0 = time.perf_counter()
++    out = _freeze(trajectory, frames, critic, duals, trace_lambda=trace_lambda)
++    sync(); T[f"freeze_prefix_batch[{ctx['phase']}]"] += time.perf_counter() - t0; N[f"freeze_prefix_batch[{ctx['phase']}]"] += 1
++    return out
++
++
++def fit(critic, optimizer, batch, *, epochs=1, loss_scale=1024.):
++    capture('fit', dict(phase=ctx['phase'], batch=batch, epochs=epochs, loss_scale=loss_scale,
++                        critic=copy.deepcopy(critic.state_dict()), optimizer=copy.deepcopy(optimizer.state_dict()),
++                        rng=capture_rng()))
++    sync(); t0 = time.perf_counter()
++    out = _fit(critic, optimizer, batch, epochs=epochs, loss_scale=loss_scale)
++    sync(); T[f"fit_prefix_values[{ctx['phase']}]"] += time.perf_counter() - t0; N[f"fit_prefix_values[{ctx['phase']}]"] += 1
++    return out
++
++
++def ppo(actor, reference, optimizer, batch, **kw):
++    capture('ppo', dict(actor=copy.deepcopy(actor.state_dict()), reference=copy.deepcopy(reference.state_dict()),
++                        optimizer=copy.deepcopy(optimizer.state_dict()), kw=kw, rng=capture_rng()))
++    sync(); t0 = time.perf_counter()
++    out = _ppo(actor, reference, optimizer, batch, **kw)
++    sync(); T['prefix_ppo_epochs'] += time.perf_counter() - t0; N['prefix_ppo_epochs'] += 1
++    return out
++
++
++L.freeze_prefix_batch, L.fit_prefix_values, L.prefix_ppo_epochs = freeze, fit, ppo
++_collect = RT.collect
++
++
++def collect(*args, **kw):
++    ctx['phase'] = 'teacher' if kw.get('origin') == 'teacher_demonstration_data' else 'actor'
++    return timed(f"collect[{ctx['phase']}]", _collect)(*args, **kw)
++
++
++RT.collect = collect
++_teacher = COL.teacher_actions
++
++
++def teacher(*args, **kw):
++    return timed(f"teacher_actions[{ctx['phase']}{',shortlist_only' if kw.get('shortlist_only') else ''}]", _teacher)(*args, **kw)
++
++
++teacher.__wrapped__ = _teacher
++COL.teacher_actions = teacher
++TemporalWorld.policy_step = timed('world.policy_step(PHY+packets+actor)', TemporalWorld.policy_step)
++L.RWTLearner.imitate = timed('imitate', L.RWTLearner.imitate)
++L.RWTLearner.teacher_values = timed('teacher_values(warmstart)', L.RWTLearner.teacher_values)
++L.RWTLearner.actor_update = timed('actor_update', L.RWTLearner.actor_update)
++import oran_scheduler.rl.portfolio.rwt.diagnostics as D
++D.preference_probe = timed('preference_probe', D.preference_probe)
++
++print('teacher impl:', COL.teacher_actions.__wrapped__.__module__, COL.teacher_actions.__wrapped__.__name__, flush=True)
++t0 = time.perf_counter()
++pilot = RT.Pilot(config, ROOT, 'cuda:0')
++T['pilot_init'] = time.perf_counter() - t0
++rows = []
++for c in range(a.cohorts):
++    phase = pilot.curriculum.phase()
++    torch.cuda.reset_peak_memory_stats(); sync(); t0 = time.perf_counter(); p0 = time.process_time()
++    if a.actor_only:
++        learn = pilot.learner; learn.prepare_collection()
++        data = RT.collect(learn.architecture, learn.actor, pilot.protocol, seed=RT.seed_for(config, 'actor', c),
++                          layout_seed=config['seed'], prices=pilot.prices, device=pilot.device)
++        upd = learn.actor_update(data, pilot.prices)
++        row = dict(cohort=c, metrics=data.metrics, actor_state_sha256=None)
++        pilot.curriculum.next_cohort += 1
++    else:
++        row = pilot.cohort(OUT)
++    sync(); wall = time.perf_counter() - t0; cpu = time.process_time() - p0
++    t1 = time.perf_counter()
++    if not a.actor_only:
++        pilot.save(OUT / f'cohort_{pilot.curriculum.next_cohort:03d}.pt')
++    save_s = time.perf_counter() - t1
++    rows.append(dict(cohort=row['cohort'], phase=phase, wall_seconds=wall - T['capture_io_excluded'], cpu_seconds=cpu,
++                     checkpoint_save_seconds=save_s, peak_gpu_bytes=torch.cuda.max_memory_allocated(),
++                     timely_fraction=row['metrics']['timely_fraction'], main_ttis=pilot.learner.world_ttis,
++                     teacher_ttis=pilot.teacher_ttis, actor_state_sha256=row['actor_state_sha256'],
++                     stages={k: dict(seconds=T[k], calls=N[k]) for k in sorted(T)}))
++    print(json.dumps(rows[-1]), flush=True)
++    T.clear(); N.clear()
++import resource
++(OUT / 'timing.json').write_text(json.dumps(dict(arch=a.arch, config=str(cfg_path), teacher_impl=os.environ.get('ORAN_RWT_TEACHER_IMPL'),
++    warmstart_ran=bool(config['teacher_value_warmstart']), gpu=torch.cuda.get_device_name(0),
++    peak_rss_kb=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss, rows=rows), indent=1))
+--- a/w_opt/compare_w.py
++++ b/w_opt/compare_w.py
+@@ -0,0 +1,60 @@
++#!/usr/bin/env python3
++"""Compare two W learner replays (w_<tag>.json + endpoint_<tag>.pt): bitwise per quantity, first divergence.
++usage: compare_w.py RUN_DIR FIXTURE_DIR REF_TAG OTHER_TAG [--out FILE]"""
++import argparse, json, math
++from pathlib import Path
++import torch
++
++ap = argparse.ArgumentParser(); ap.add_argument('run'); ap.add_argument('fx'); ap.add_argument('ref'); ap.add_argument('other'); ap.add_argument('--out')
++a = ap.parse_args()
++A = json.load(open(Path(a.run) / f'w_{a.ref}.json')); B = json.load(open(Path(a.run) / f'w_{a.other}.json'))
++EA = torch.load(Path(a.fx) / f'endpoint_{a.ref}.pt', map_location='cpu', weights_only=False)
++EB = torch.load(Path(a.fx) / f'endpoint_{a.other}.pt', map_location='cpu', weights_only=False)
++
++
++def flat(x, p=''):
++    if isinstance(x, torch.Tensor):
++        yield p, x
++    elif isinstance(x, dict):
++        for k in sorted(x, key=str):
++            yield from flat(x[k], f'{p}/{k}')
++    elif isinstance(x, (list, tuple)):
++        for i, v in enumerate(x):
++            yield from flat(v, f'{p}[{i}]')
++
++
++def tcmp(x, y):
++    fx, fy = dict(flat(x)), dict(flat(y)); diff = []; mx = 0.; num = den = 0.
++    for k, u in fx.items():
++        v = fy.get(k)
++        if v is None or u.shape != v.shape or not torch.equal(u, v):
++            diff.append(k)
++            if v is not None and u.shape == v.shape and u.is_floating_point():
++                d = u.double() - v.double(); mx = max(mx, float(d.abs().max())); num += float(d.square().sum()); den += float(v.double().square().sum())
++    return dict(bitwise=not diff and fx.keys() == fy.keys(), differing=len(diff), first=diff[:3], max_abs=mx,
++                l2_relative=math.sqrt(num) / max(math.sqrt(den), 1e-300))
++
++
++out = dict(ref=a.ref, other=a.other, stage=A['stage'], impl=[A['impl'], B['impl']], reject_case=[A['reject_case'], B['reject_case']])
++out['report_rows_equal'] = A['rows'] == B['rows']
++if isinstance(A['rows'], dict):
++    out['actor_rows'] = [dict(accepted=[x.get('accepted'), y.get('accepted')], equal=x == y,
++                              kl_before=[x.get('reference_kl_before'), y.get('reference_kl_before')],
++                              kl_after=[x.get('reference_kl_after'), y.get('reference_kl_after')],
++                              eta_after=[x.get('eta_after'), y.get('eta_after')], alpha_after=[x.get('alpha_after'), y.get('alpha_after')],
++                              elite=[x.get('elite_world_ttis'), y.get('elite_world_ttis')])
++                         for x, y in zip(A['rows'].get('actor', []), B['rows'].get('actor', []))]
++    out['critic_rows_equal'] = A['rows'].get('critic') == B['rows'].get('critic')
++ga, gb = EA['grads'], EB['grads']
++first = next((i for i, (x, y) in enumerate(zip(ga, gb)) if not all((u is None and v is None) or (u is not None and v is not None and torch.equal(u, v)) for u, v in zip(x, y))), None)
++out['grads_before_clip'] = dict(count=[len(ga), len(gb)], all_bitwise=first is None and len(ga) == len(gb), first_unequal_clip_call=first)
++for k in ('actor', 'critic', 'optimizers', 'prices', 'rng'):
++    out[k] = tcmp(EA[k], EB[k])
++out['bitwise_everything'] = (out['report_rows_equal'] and out['grads_before_clip']['all_bitwise']
++                             and all(out[k]['bitwise'] for k in ('actor', 'critic', 'optimizers', 'prices', 'rng')))
++out['timing'] = {t: dict(seconds=X['pure_learner_seconds'], stages=X['stages'], calls=X['calls'], peak_gpu_MiB=X['peak_gpu_MiB'])
++                 for t, X in ((a.ref, A), (a.other, B))}
++txt = json.dumps(out, indent=1, default=str)
++if a.out:
++    Path(a.out).write_text(txt)
++print(json.dumps({k: v for k, v in out.items() if k != 'timing'}, default=str)[:1800])
+--- a/w_opt/make_provenance.py
++++ b/w_opt/make_provenance.py
+@@ -0,0 +1,60 @@
++#!/usr/bin/env python3
++"""Integrity audit + SHA256 inventory + complete patch (vs the frozen tree) + clean-apply verification."""
++import hashlib, json, shutil, subprocess, sys, tempfile
++from pathlib import Path
++HOME = Path.home(); WORK = HOME / 'ORAN_W_Training_Optimization'; FROZEN = HOME / 'ORAN_RWT_15Cell_LongRun_20261119'
++PROV = WORK / 'w_opt/provenance'
++SCRATCH = Path('/tmp/claude-1638699/-uufs-chpc-utah-edu-common-home-u1472438/7448af96-0a1a-4ced-8cba-cc78f69c9948/scratchpad')
++
++
++def sha(p):
++    return hashlib.sha256(Path(p).read_bytes()).hexdigest()
++
++
++sys.path.insert(0, str(WORK / 'src'))
++from oran_scheduler.rl.portfolio.campaign_contract import source_fingerprint
++
++audit = {}
++before = {l.split(None, 1)[1].strip().removeprefix('./'): l.split()[0] for l in (PROV / 'frozen_before.sha256').read_text().splitlines() if l.strip()}
++after = {str(p.relative_to(FROZEN)): sha(p) for p in FROZEN.rglob('*') if p.is_file() and '.git' not in p.parts and '__pycache__' not in p.parts}
++audit['frozen_source_unchanged'] = before == after
++audit['frozen_changed'] = sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))[:20]
++audit['checkpoints'] = {}
++for line in (PROV / 'checkpoint_before.sha256').read_text().splitlines():
++    d, p = line.split(None, 1); audit['checkpoints'][p.strip()] = dict(before=d, after=sha(p.strip()), unchanged=d == sha(p.strip()))
++audit['fingerprints'] = dict(frozen=source_fingerprint(FROZEN), teacher_parent=source_fingerprint(HOME / 'ORAN_RWT_Teacher_Optimization'),
++                             this_tree=source_fingerprint(WORK), RWT_SOURCE_SHA256_file=(WORK / 'RWT_SOURCE_SHA256').read_text().strip())
++files = []
++for p in sorted(WORK.rglob('*')):
++    if not p.is_file() or {'__pycache__', '.pytest_cache', 'results', 'provenance', 'runs'} & set(p.parts):
++        continue
++    rel = p.relative_to(WORK)
++    if len(rel.parts) == 1 and (rel.name.startswith(('RWT_TEACHER', 'RWT_TRAINING', 'RT_', 'W_TRAINING'))):
++        continue                                   # reports, not source
++    if rel.parts[0] in ('teacher_opt', 'w_opt') and p.suffix not in ('.py', '.sh'):
++        continue
++    files.append(str(rel))
++changed = [f for f in files if (FROZEN / f).exists() and sha(FROZEN / f) != sha(WORK / f)]
++new = [f for f in files if not (FROZEN / f).exists()]
++lines = ['# W training optimization: source and checkpoint integrity', f'# frozen: {FROZEN}', f'# working: {WORK}']
++lines += [f'# fingerprint {k}: {v}' for k, v in audit['fingerprints'].items()]
++lines += [f'# checkpoint {v["after"]} {k} unchanged={v["unchanged"]}' for k, v in audit['checkpoints'].items()]
++lines.append('# status original_sha256 optimized_sha256 path')
++for f in files:
++    o = sha(FROZEN / f) if (FROZEN / f).exists() else '-' * 64
++    lines.append(f"{'NEW' if o.startswith('-') else ('MODIFIED' if o != sha(WORK / f) else 'same'):8s} {o} {sha(WORK / f)} {f}")
++lines.append(f'# modified={changed}'); lines.append(f'# new={new}')
++(WORK / 'W_TRAINING_SOURCE_SHA256.txt').write_text('\n'.join(lines) + '\n')
++chunks = [subprocess.run(['diff', '-u', '--label', f'a/{f}', '--label', f'b/{f}', str(FROZEN / f) if (FROZEN / f).exists() else '/dev/null',
++                          str(WORK / f)], capture_output=True, text=True).stdout for f in changed + new]
++(WORK / 'W_TRAINING_PATCH.diff').write_text(''.join(chunks))
++sc = SCRATCH / 'w_patched_frozen'
++shutil.rmtree(sc, ignore_errors=True)
++shutil.copytree(FROZEN, sc, ignore=shutil.ignore_patterns('__pycache__', '.git'))
++r = subprocess.run(['patch', '-p1', '--batch', '--forward', '-i', str(WORK / 'W_TRAINING_PATCH.diff')], cwd=sc, capture_output=True, text=True)
++mism = [f for f in files if not (sc / f).exists() or sha(sc / f) != sha(WORK / f)]
++audit.update(patch_apply_returncode=r.returncode, patch_reproduces_working_files=r.returncode == 0 and not mism, patch_mismatches=mism,
++             patch_modified=changed, patch_new=new, scratch_copy=str(sc), scratch_fingerprint=source_fingerprint(sc))
++(PROV / 'immutability_audit.json').write_text(json.dumps(audit, indent=1))
++print(json.dumps({k: v for k, v in audit.items() if k != 'checkpoints'}, indent=1))
++print('checkpoints unchanged:', all(v['unchanged'] for v in audit['checkpoints'].values()))
+--- a/w_opt/run_guarded.sh
++++ b/w_opt/run_guarded.sh
+@@ -0,0 +1,18 @@
++#!/bin/bash
++# run_guarded.sh <log> <cmd...> : production-like env, RSS watchdog (30 GB; job limit 80 GB), peak RSS logged.
++LOG=$1; shift
++cd ~/ORAN_W_Training_Optimization
++S=~/ORAN_W_Training_Optimization
++export PYTHONDONTWRITEBYTECODE=1 PYTHONHASHSEED=0 CUBLAS_WORKSPACE_CONFIG=:4096:8 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
++export ORAN_RWT_TEACHER_IMPL=${ORAN_RWT_TEACHER_IMPL:-graph}
++
++export PYTHONPATH="$S/src:$S/tests/rl:$S/tests/portfolio:$S/tests/simulator:$S/scripts"
++echo "=== $(date +%T) $*" >> $LOG
++"$@" >> $LOG 2>&1 &
++pid=$!; peak=0
++while kill -0 $pid 2>/dev/null; do
++  rss=$(ps -o rss= -p $pid 2>/dev/null); rss=${rss:-0}; [ "$rss" -gt "$peak" ] && peak=$rss
++  if [ "$rss" -gt 31457280 ]; then echo "WATCHDOG KILL rss=${rss}kB" >> $LOG; kill $pid; fi
++  sleep 2
++done
++wait $pid; echo "EXIT=$? peak_rss_GB=$(awk "BEGIN{print $peak/1048576}") $(date +%T)" >> $LOG
+--- a/w_opt/w_learner_replay.py
++++ b/w_opt/w_learner_replay.py
+@@ -0,0 +1,113 @@
++#!/usr/bin/env python3
++"""W learner replay on the captured fixture: stage A (imitate on the real teacher episode) or stage B (native
++actor_update on the real fresh-policy actor trajectory: V-MPO epochs, exact KL checks, eta/alpha duals, rollback,
++critic fit). One arm per process; identical learner state + RNG for every arm; CUDA-synchronised timers.
++
++--reject: CONTROLLED REJECTION case -- the V-MPO KL budget (prices.epsilon_kl) is reduced IN MEMORY to --reject-eps so
++the post-step exact KL exceeds it; the source must roll back actor weights + optimizer moments and update alpha.
++"""
++import argparse, copy, copyreg, hashlib, json, os, time, types
++from collections import defaultdict
++from pathlib import Path
++copyreg.pickle(types.MappingProxyType, lambda m: (dict, (dict(m),)))
++ROOT = Path(__file__).resolve().parents[1]
++ap = argparse.ArgumentParser()
++ap.add_argument('--stage', choices=['imitate', 'actor_update'], required=True)
++ap.add_argument('--actor-impl', default='reference'); ap.add_argument('--vmpo-impl', default='reference')
++ap.add_argument('--fixture', required=True); ap.add_argument('--out', required=True); ap.add_argument('--tag', required=True)
++ap.add_argument('--reject', action='store_true'); ap.add_argument('--reject-eps', type=float, default=1e-7)
++a = ap.parse_args()
++OUT = Path(a.out); OUT.mkdir(parents=True, exist_ok=True)
++if (OUT / f'w_{a.tag}.json').exists():
++    raise FileExistsError(f'refusing to overwrite {OUT / f"w_{a.tag}.json"}')
++os.environ.setdefault('CUBLAS_WORKSPACE_CONFIG', ':4096:8')
++import torch
++torch.set_num_threads(1); torch.use_deterministic_algorithms(True)
++torch.backends.cudnn.benchmark = False; torch.backends.cudnn.deterministic = True
++torch.backends.cuda.matmul.allow_tf32 = False; torch.backends.cudnn.allow_tf32 = False
++from oran_scheduler.rl.portfolio import w_train_fast as WF, w_adaptive_vmpo as WAV
++from oran_scheduler.rl.portfolio.rwt import learner as LM, runtime as RT
++from oran_scheduler.rl.portfolio.checkpoint_v2 import unpack
++from oran_scheduler.utils.physical_rng import restore_rng, capture_rng
++
++FX = Path(a.fixture)
++impl = WF.install(a.actor_impl, a.vmpo_impl)
++CK = Path.home() / 'oran-rwt-long-15cells-20261119T211737Z/w/segment-1/cohort_012.pt'
++cfg = unpack(torch.load(CK, map_location='cpu', weights_only=True))['contract']['config']
++meta = json.loads((FX / 'capture_meta.json').read_text())
++st = torch.load(FX / 'learner_state_before.pt', map_location='cpu', weights_only=False)
++learner = LM.RWTLearner('W', RT.make_actor('W', 'cuda:0'), cfg)
++learner.load_state_dict(copy.deepcopy(st['learner'])); restore_rng(st['rng'])
++learner.prepare_collection()
++T = defaultdict(float); N = defaultdict(int); grads = []
++
++
++def sync():
++    torch.cuda.synchronize()
++
++
++def timed(owner, name, label):
++    fn = getattr(owner, name)
++
++    def w(*x, **k):
++        sync(); t = time.perf_counter()
++        try:
++            return fn(*x, **k)
++        finally:
++            sync(); T[label] += time.perf_counter() - t; N[label] += 1
++    setattr(owner, name, w)
++
++
++timed(WAV, '_whole_world_replay_and_reference_kl', 'replay_and_reference_kl')
++timed(LM, 'w_adaptive_vmpo_step', 'w_adaptive_vmpo_step')
++timed(LM.RWTLearner, 'fit_w_values', 'critic fit_w_values')
++orig_clip = torch.nn.utils.clip_grad_norm_
++
++
++def clip(params, *x, **k):
++    params = list(params); grads.append([q.grad.detach().clone() if q.grad is not None else None for q in params])
++    return orig_clip(params, *x, **k)
++
++
++torch.nn.utils.clip_grad_norm_ = clip
++data = torch.load(FX / ('teacher_data.pt' if a.stage == 'imitate' else 'actor_data.pt'), map_location='cpu', weights_only=False)
++prices = torch.load(FX / 'prices.pt', map_location='cpu', weights_only=False)
++if a.reject:
++    learner.prices.epsilon_kl = a.reject_eps
++torch.cuda.reset_peak_memory_stats(); sync(); t0 = time.perf_counter(); c0 = time.process_time()
++if a.stage == 'imitate':
++    rows = learner.imitate(data, factor=meta['phase']['imitation_factor'])
++else:
++    rows = learner.actor_update(data, prices)
++sync(); wall = time.perf_counter() - t0; cpu = time.process_time() - c0
++torch.nn.utils.clip_grad_norm_ = orig_clip
++
++
++def dig(x):
++    h = hashlib.sha256()
++    def walk(v, k=''):
++        if isinstance(v, torch.Tensor):
++            h.update(k.encode()); h.update(v.detach().cpu().contiguous().numpy().tobytes())
++        elif isinstance(v, dict):
++            for kk in sorted(v, key=str): walk(v[kk], f'{k}/{kk}')
++        elif isinstance(v, (list, tuple)):
++            for i, vv in enumerate(v): walk(vv, f'{k}[{i}]')
++        else:
++            h.update(f'{k}={v!r}'.encode())
++    walk(x); return h.hexdigest()
++
++
++endpoint = dict(actor=learner.actor.state_dict(), critic=learner.critic.state_dict(),
++                optimizers={k: o.state_dict() for k, o in learner.optimizers.items()},
++                prices=learner.prices.state_dict() if hasattr(learner.prices, 'state_dict') else None, rng=capture_rng(), grads=grads)
++torch.save(endpoint, FX / f'endpoint_{a.tag}.pt')
++res = dict(stage=a.stage, tag=a.tag, impl=dict(actor=impl[0], vmpo=impl[1]), reject_case=a.reject, fixture=meta,
++           pure_learner_seconds=wall, cpu_seconds=cpu, stages=dict(T), calls=dict(N), peak_gpu_MiB=torch.cuda.max_memory_allocated() / 2**20,
++           rows=rows, stats=dict(WF.STATS),
++           digests=dict(actor=dig(learner.actor.state_dict()), critic=dig(learner.critic.state_dict()),
++                        optimizers={k: dig(o.state_dict()) for k, o in learner.optimizers.items()},
++                        prices=dig(endpoint['prices']), rng=dig(endpoint['rng']), grads=dig(grads)))
++(OUT / f'w_{a.tag}.json').write_text(json.dumps(res, indent=1, default=str))
++acc = [r.get('accepted') for r in rows.get('actor', [])] if isinstance(rows, dict) else None
++print(json.dumps(dict(tag=a.tag, stage=a.stage, impl=impl, seconds=wall, stages={k: round(v, 2) for k, v in T.items()},
++                      accepted=acc, peak_MiB=res['peak_gpu_MiB'])), flush=True)

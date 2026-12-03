@@ -1,0 +1,184 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="3" skipped="1" tests="168" time="105.939" timestamp="2026-11-20T17:03:14.307185-07:00" hostname="vm"><testcase classname="tests.portfolio.test_inference" name="test_inference_only_abi_and_no_fake_replay_likelihood[S]" time="0.022" /><testcase classname="tests.portfolio.test_inference" name="test_inference_only_abi_and_no_fake_replay_likelihood[W]" time="0.156" /><testcase classname="tests.portfolio.test_inference" name="test_inference_only_abi_and_no_fake_replay_likelihood[P]" time="0.019" /><testcase classname="tests.portfolio.test_inference" name="test_reject_wrong_inference_api[X]" time="0.001" /><testcase classname="tests.portfolio.test_inference" name="test_reject_wrong_inference_api[T]" time="0.001" /><testcase classname="tests.portfolio.test_inference" name="test_reject_wrong_inference_api[R]" time="0.001" /><testcase classname="tests.portfolio.test_initial_portfolio" name="test_s_exact_likelihood_replay_and_legal_output" time="0.038" /><testcase classname="tests.portfolio.test_initial_portfolio" name="test_w_whole_group_catalogue_normalization" time="0.376" /><testcase classname="tests.portfolio.test_initial_portfolio" name="test_t_exact_conditional_bernoulli_law" time="0.013" /><testcase classname="tests.portfolio.test_initial_portfolio" name="test_x_proposal_bound_and_determinism" time="0.018" /><testcase classname="tests.portfolio.test_initial_portfolio" name="test_p_rejects_future_information" time="0.002" /><testcase classname="tests.portfolio.test_initial_portfolio" name="test_mpo_weights_and_eta_objective" time="0.002" /><testcase classname="tests.portfolio.test_initial_portfolio" name="test_t_end_to_end_subset_allocator_composition" time="0.021" /><testcase classname="tests.portfolio.test_initial_portfolio" name="test_w_s_bridge_adapter_refuses_fake_likelihood" time="0.017" /><testcase classname="tests.portfolio.test_initial_portfolio" name="test_t_full_subset_neutral_distribution" time="0.015" /><testcase classname="tests.portfolio.test_initial_portfolio" name="test_s_and_w_logprobability_gradients" time="0.475" /><testcase classname="tests.portfolio.test_initial_portfolio" name="test_t_selector_gradient_flows_from_logsubset_probability" time="0.010" /><testcase classname="tests.portfolio.test_integrated_v2" name="test_new_value_outputs_are_equivariant_in_all_40_ues" time="0.152" /><testcase classname="tests.portfolio.test_integrated_v2" name="test_q_distinguishes_complete_allocations_with_same_marginals" time="0.369" /><testcase classname="tests.portfolio.test_integrated_v2" name="test_t_uses_one_fullpool_encoder_pass" time="0.018" /><testcase classname="tests.portfolio.test_integrated_v2" name="test_w_prior_is_uniform_over_cardinalities_and_keeps_empty" time="0.165" /><testcase classname="tests.portfolio.test_integrated_v2" name="test_x_prefix_cannot_see_current_or_later_goal" time="0.022" /><testcase classname="tests.portfolio.test_integrated_v2" name="test_exact_subset_entropy_against_exhaustive_distribution" time="0.006" /><testcase classname="tests.portfolio.test_integrated_v2" name="test_mpo_rejects_invalid_budgets[0.0-0.02]" time="0.001" /><testcase classname="tests.portfolio.test_integrated_v2" name="test_mpo_rejects_invalid_budgets[0.1-0.0]" time="0.001" /><testcase classname="tests.portfolio.test_integrated_v2" name="test_mpo_rejects_invalid_budgets[0.1--0.02]" time="0.001" /><testcase classname="tests.portfolio.test_integrated_v2" name="test_mpo_rejects_invalid_budgets[nan-0.02]" time="0.001" /><testcase classname="tests.portfolio.test_integrated_v2" name="test_safe_replay_checkpoint_roundtrip" time="0.061" /><testcase classname="tests.portfolio.test_integrated_v2" name="test_p_uses_clipped_baseline_relative_weights_and_kl" time="0.002" /><testcase classname="tests.portfolio.test_integrated_v2" name="test_t_stochastic_selector_has_nonzero_score_gradient_above_ten_ues" time="0.030" /><testcase classname="tests.portfolio.test_learning_core" name="test_C4_network_and_immutable_lambda" time="0.001" /><testcase classname="tests.portfolio.test_learning_core" name="test_C6_only_four_closed_cohorts_and_preserve_frozen" time="0.001" /><testcase classname="tests.portfolio.test_learning_core" name="test_S4_twin_target_terminal_and_no_gradient" time="0.001" /><testcase classname="tests.portfolio.test_learning_core" name="test_S_q_loss_and_polyak" time="0.002" /><testcase classname="tests.portfolio.test_learning_core" name="test_S_MPO_ref_KL_and_stopped_Q" time="0.001" /><testcase classname="tests.portfolio.test_learning_core" name="test_exact_masked_KL_and_gradient" time="0.001" /><testcase classname="tests.portfolio.test_learning_core" name="test_W_V_MPO_elite_gradient_and_bounds" time="0.002" /><testcase classname="tests.portfolio.test_learning_core" name="test_X_component_masks_and_ppo_sign" time="0.002" /><testcase classname="tests.portfolio.test_learning_core" name="test_T_selector_and_allocator_share_denominator" time="0.001" /><testcase classname="tests.portfolio.test_learning_core" name="test_T_exact_subset_ratio_and_entropy_gradient" time="0.004" /><testcase classname="tests.portfolio.test_learning_core" name="test_P_expert_independent_label_gradient_and_value" time="0.001" /><testcase classname="tests.portfolio.test_learning_core" name="test_no_singleton_s_mpo_or_w_vmpo" time="0.001" /><testcase classname="tests.portfolio.test_learning_core" name="test_W_no_signal_skips_update" time="0.001" /><testcase classname="tests.portfolio.test_learning_core" name="test_actor_replayed_trace_gradient_updates_S_W_P" time="0.700" /><testcase classname="tests.portfolio.test_learning_core" name="test_actor_replayed_trace_gradient_updates_X_T" time="0.113" /><testcase classname="tests.portfolio.test_p_finalists_contract" name="test_p6_search_top_eight_and_preserve_baseline_without_deduplication" time="0.001" /><testcase classname="tests.portfolio.test_p_finalists_contract" name="test_p6_retains_baseline_if_already_top_eight_and_ties_are_stable" time="0.001" /><testcase classname="tests.portfolio.test_p_finalists_contract" name="test_p6_rejects_bad_shapes_or_nan" time="0.001" /><testcase classname="tests.portfolio.test_p_finalists_contract" name="test_p6_label_keeps_eight_even_when_all_32_allocations_duplicate" time="0.002" /><testcase classname="tests.portfolio.test_p_finalists_contract" name="test_identical_canonical_plans_share_physical_scenario_scores_without_dropping_labels" time="0.002" /><testcase classname="tests.portfolio.test_p_temporal_repro" name="test_p_branch_order_on_reconstructed_public_world" time="35.636" /><testcase classname="tests.portfolio.test_p_temporal_repro" name="test_common_21_active_cell_packet_closure_on_available_device" time="39.248" /><testcase classname="tests.portfolio.test_physical_bridge" name="test_allocation_physically_accepted_and_native_logprob_kept[S-SConditionalActor]" time="0.025" /><testcase classname="tests.portfolio.test_physical_bridge" name="test_allocation_physically_accepted_and_native_logprob_kept[W-WWholeGroupActor]" time="0.161" /><testcase classname="tests.portfolio.test_physical_bridge" name="test_allocation_physically_accepted_and_native_logprob_kept[P-PCausalStudent]" time="0.021" /><testcase classname="tests.portfolio.test_physical_bridge" name="test_retry_rank_and_reserved_membership_preserved" time="0.020" /><testcase classname="tests.portfolio.test_physical_bridge" name="test_missing_radio_provenance_fails_closed" time="0.019" /><testcase classname="tests.portfolio.test_physical_bridge" name="test_native_likelihood_mismatch_fails_closed" time="0.018" /><testcase classname="tests.portfolio.test_physical_bridge" name="test_t_prototype_binds_exact_shortlist" time="0.015" /><testcase classname="tests.portfolio.test_physical_bridge" name="test_t_rejects_wrong_shortlist_and_unsupported_architecture" time="0.014" /><testcase classname="tests.portfolio.test_physical_returns" name="test_complete_cohort_delayed_ack_and_all_cell_constraint" time="0.002" /><testcase classname="tests.portfolio.test_physical_returns" name="test_finished_only_frozen_duals_and_value_shapes" time="0.002" /><testcase classname="tests.portfolio.test_physical_returns" name="test_physical_boundary_gae_and_terminal_bootstrap" time="0.003" /><testcase classname="tests.portfolio.test_physical_returns" name="test_reward_reconciliation_detects_ledger_error" time="0.002" /><testcase classname="tests.portfolio.test_physical_rng_repair" name="test_installed_generators_and_exact_next_draws" time="0.021" /><testcase classname="tests.portfolio.test_physical_rng_repair" name="test_nested_physical_scopes_restore_cached_handles_after_exception" time="0.016" /><testcase classname="tests.portfolio.test_physical_rng_repair" name="test_event_keyed_actions_survive_unrelated_physical_queries" time="0.005" /><testcase classname="tests.portfolio.test_physical_rng_repair" name="test_real_receiver_shards_replay_after_cache_eviction_in_reverse_order" time="2.604" /><testcase classname="tests.portfolio.test_physical_trajectory" name="test_all_five_capture_pre_phy_and_differentiable_native_replay[S]" time="0.057" /><testcase classname="tests.portfolio.test_physical_trajectory" name="test_all_five_capture_pre_phy_and_differentiable_native_replay[W]" time="0.541" /><testcase classname="tests.portfolio.test_physical_trajectory" name="test_all_five_capture_pre_phy_and_differentiable_native_replay[X]" time="0.056" /><testcase classname="tests.portfolio.test_physical_trajectory" name="test_all_five_capture_pre_phy_and_differentiable_native_replay[P]" time="0.055" /><testcase classname="tests.portfolio.test_physical_trajectory" name="test_all_five_capture_pre_phy_and_differentiable_native_replay[T]" time="0.040" /><testcase classname="tests.portfolio.test_physical_trajectory" name="test_pre_phy_tensor_snapshot_survives_mutation" time="0.022" /><testcase classname="tests.portfolio.test_physical_trajectory" name="test_no_early_terminal_or_partial_barrier_and_no_postterminal_append" time="0.002" /><testcase classname="tests.portfolio.test_physical_trajectory" name="test_wrong_prefix_and_cross_architecture_fail_closed" time="0.156" /><testcase classname="tests.portfolio.test_physical_trajectory" name="test_causal_provenance_and_native_probability_are_strict" time="0.021" /><testcase classname="tests.portfolio.test_physical_trajectory" name="test_x_requires_nonempty_pf_candidate_shortlist_in_world_runner" time="0.001" /><testcase classname="tests.portfolio.test_physical_trajectory" name="test_T_forced_harq_retry_is_replayed_without_selector_probability" time="0.029" /><testcase classname="tests.portfolio.test_replay_learning" name="test_all_five_exact_replay_preserves_native_probability_and_physical_identity" time="0.735" /><testcase classname="tests.portfolio.test_replay_learning" name="test_replay_wrong_architecture_fails_closed" time="0.020" /><testcase classname="tests.portfolio.test_s_actionless_mpo" name="test_stop_only_batch_preserves_actor_moments_and_positive_control_trains" time="3.275" /><testcase classname="tests.portfolio.test_sx_investigation" name="test_s_pf_demonstration_matches_ack_history_and_nine_rbg_cap" time="0.004" /><testcase classname="tests.portfolio.test_sx_investigation" name="test_x_legacy_head_roundtrips_and_new_stop_sees_context" time="0.052" /><testcase classname="tests.portfolio.test_sx_investigation" name="test_x_pending_goal_and_physical_boundary_match_actor_order" time="0.027" /><testcase classname="tests.portfolio.test_sx_investigation" name="test_x_replay_rejects_changes_to_unchosen_support" time="0.044" /><testcase classname="tests.portfolio.test_temporal_engineering_gpu" name="test_absolute_time_matches_dense_sionna_cir_and_isolated_rng" time="0.224"><failure message="RuntimeError: Found no NVIDIA driver on your system. Please check that you have an NVIDIA GPU and installed a driver from http://www.nvidia.com/Download/index.aspx">def test_absolute_time_matches_dense_sionna_cir_and_isolated_rng():
+        p=TemporalProtocol(active_cells=1,users=2,prbs=273)
+&gt;       r=TemporalRadio(p,9023,'cuda:0')
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/portfolio/test_temporal_engineering_gpu.py:11: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+src/oran_scheduler/simulator/phase4_temporal_radio.py:54: in __init__
+    self.top = generate_topology(TopologyConfig(num_ut_per_sector=p.users, seed=seed,
+src/oran_scheduler/simulator/topology.py:102: in generate_topology
+    topology = gen_hexgrid_topology(
+/usr/local/lib/python3.13/site-packages/sionna/sys/topology.py:1212: in gen_hexgrid_topology
+    params = set_3gpp_scenario_parameters(
+/usr/local/lib/python3.13/site-packages/sionna/phy/channel/utils.py:850: in set_3gpp_scenario_parameters
+    min_bs_ut_dist = _get_param(min_bs_ut_dist, "min_bs_ut_dist")
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/local/lib/python3.13/site-packages/sionna/phy/channel/utils.py:845: in _get_param
+    return torch.tensor(
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    def _lazy_init():
+        global _initialized, _queued_calls
+        if is_initialized() or hasattr(_tls, "is_initializing"):
+            return
+        with _initialization_lock:
+            # We be double-checked locking, boys!  This is OK because
+            # the above test was GIL protected anyway.  The inner test
+            # is for when a thread blocked on some other thread which was
+            # doing the initialization; when they get the lock, they will
+            # find there is nothing left to do.
+            if is_initialized():
+                return
+            # It is important to prevent other threads from entering _lazy_init
+            # immediately, while we are still guaranteed to have the GIL, because some
+            # of the C calls we make below will release the GIL
+            if _is_in_bad_fork():
+                raise RuntimeError(
+                    "Cannot re-initialize CUDA in forked subprocess. To use CUDA with "
+                    "multiprocessing, you must use the 'spawn' start method"
+                )
+            if not hasattr(torch._C, "_cuda_getDeviceCount"):
+                raise AssertionError("Torch not compiled with CUDA enabled")
+            if _cudart is None:
+                raise AssertionError(
+                    "libcudart functions unavailable. It looks like you have a broken build?"
+                )
+            # This function throws if there's a driver initialization error, no GPUs
+            # are found or any other error occurs
+&gt;           torch._C._cuda_init()
+E           RuntimeError: Found no NVIDIA driver on your system. Please check that you have an NVIDIA GPU and installed a driver from http://www.nvidia.com/Download/index.aspx
+
+/usr/local/lib/python3.13/site-packages/torch/cuda/__init__.py:529: RuntimeError</failure></testcase><testcase classname="tests.portfolio.test_temporal_engineering_gpu" name="test_pf_all_missing_full_band_real_grants_and_original_ledger" time="0.006"><failure message="RuntimeError: Found no NVIDIA driver on your system. Please check that you have an NVIDIA GPU and installed a driver from http://www.nvidia.com/Download/index.aspx">def test_pf_all_missing_full_band_real_grants_and_original_ledger():
+        p=TemporalProtocol(active_cells=2,users=12,prbs=273,injection=1,deadline=3,ack_delay=1,
+                           missing=1.,arrival_probability=0.)
+        prices=torch.full((21,43),.1,dtype=torch.float64)
+        class Observer:
+            links=0
+            def decoded(self,c,tx,outcome,links,retries):
+                assert all(link.mcs_index==2 and link.num_layers==1 for link in links.values())
+                self.links+=len(links)
+            def transition(self,*args):pass
+        observer=Observer()
+&gt;       row,_=collect_temporal('PF',None,p,layout_seed=440,cohort_seed=444,
+                         prices=prices,trace=observer,record=False)
+
+tests/portfolio/test_temporal_engineering_gpu.py:44: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/usr/local/lib/python3.13/site-packages/torch/utils/_contextlib.py:124: in decorate_context
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+src/oran_scheduler/rl/portfolio/temporal_collection.py:149: in collect_temporal
+    world = TemporalWorld(protocol,layout_seed=layout_seed,cohort_seed=cohort_seed,prices=prices,
+src/oran_scheduler/rl/portfolio/temporal_collection.py:32: in __init__
+    self.radio = TemporalRadio(p, layout_seed, device, channel_seed=channel_seed)
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+src/oran_scheduler/simulator/phase4_temporal_radio.py:54: in __init__
+    self.top = generate_topology(TopologyConfig(num_ut_per_sector=p.users, seed=seed,
+src/oran_scheduler/simulator/topology.py:102: in generate_topology
+    topology = gen_hexgrid_topology(
+/usr/local/lib/python3.13/site-packages/sionna/sys/topology.py:1212: in gen_hexgrid_topology
+    params = set_3gpp_scenario_parameters(
+/usr/local/lib/python3.13/site-packages/sionna/phy/channel/utils.py:850: in set_3gpp_scenario_parameters
+    min_bs_ut_dist = _get_param(min_bs_ut_dist, "min_bs_ut_dist")
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/local/lib/python3.13/site-packages/sionna/phy/channel/utils.py:845: in _get_param
+    return torch.tensor(
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    def _lazy_init():
+        global _initialized, _queued_calls
+        if is_initialized() or hasattr(_tls, "is_initializing"):
+            return
+        with _initialization_lock:
+            # We be double-checked locking, boys!  This is OK because
+            # the above test was GIL protected anyway.  The inner test
+            # is for when a thread blocked on some other thread which was
+            # doing the initialization; when they get the lock, they will
+            # find there is nothing left to do.
+            if is_initialized():
+                return
+            # It is important to prevent other threads from entering _lazy_init
+            # immediately, while we are still guaranteed to have the GIL, because some
+            # of the C calls we make below will release the GIL
+            if _is_in_bad_fork():
+                raise RuntimeError(
+                    "Cannot re-initialize CUDA in forked subprocess. To use CUDA with "
+                    "multiprocessing, you must use the 'spawn' start method"
+                )
+            if not hasattr(torch._C, "_cuda_getDeviceCount"):
+                raise AssertionError("Torch not compiled with CUDA enabled")
+            if _cudart is None:
+                raise AssertionError(
+                    "libcudart functions unavailable. It looks like you have a broken build?"
+                )
+            # This function throws if there's a driver initialization error, no GPUs
+            # are found or any other error occurs
+&gt;           torch._C._cuda_init()
+E           RuntimeError: Found no NVIDIA driver on your system. Please check that you have an NVIDIA GPU and installed a driver from http://www.nvidia.com/Download/index.aspx
+
+/usr/local/lib/python3.13/site-packages/torch/cuda/__init__.py:529: RuntimeError</failure></testcase><testcase classname="tests.portfolio.test_temporal_engineering_gpu" name="test_21_active_cells_small_world_same_driver" time="0.006"><failure message="RuntimeError: Found no NVIDIA driver on your system. Please check that you have an NVIDIA GPU and installed a driver from http://www.nvidia.com/Download/index.aspx">def test_21_active_cells_small_world_same_driver():
+        p=TemporalProtocol(active_cells=21,users=1,injection=1,deadline=1,ack_delay=1)
+        cells=set()
+        class Observer:
+            def decoded(self,c,tx,outcome,links,retries):
+                if links:cells.add(c)
+            def transition(self,*args):pass
+&gt;       row,_=collect_temporal('PF',None,p,layout_seed=552,cohort_seed=661,prices=torch.zeros(21,43),
+                               record=False,trace=Observer())
+
+tests/portfolio/test_temporal_engineering_gpu.py:57: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/usr/local/lib/python3.13/site-packages/torch/utils/_contextlib.py:124: in decorate_context
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+src/oran_scheduler/rl/portfolio/temporal_collection.py:149: in collect_temporal
+    world = TemporalWorld(protocol,layout_seed=layout_seed,cohort_seed=cohort_seed,prices=prices,
+src/oran_scheduler/rl/portfolio/temporal_collection.py:32: in __init__
+    self.radio = TemporalRadio(p, layout_seed, device, channel_seed=channel_seed)
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+src/oran_scheduler/simulator/phase4_temporal_radio.py:54: in __init__
+    self.top = generate_topology(TopologyConfig(num_ut_per_sector=p.users, seed=seed,
+src/oran_scheduler/simulator/topology.py:102: in generate_topology
+    topology = gen_hexgrid_topology(
+/usr/local/lib/python3.13/site-packages/sionna/sys/topology.py:1212: in gen_hexgrid_topology
+    params = set_3gpp_scenario_parameters(
+/usr/local/lib/python3.13/site-packages/sionna/phy/channel/utils.py:850: in set_3gpp_scenario_parameters
+    min_bs_ut_dist = _get_param(min_bs_ut_dist, "min_bs_ut_dist")
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/local/lib/python3.13/site-packages/sionna/phy/channel/utils.py:845: in _get_param
+    return torch.tensor(
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    def _lazy_init():
+        global _initialized, _queued_calls
+        if is_initialized() or hasattr(_tls, "is_initializing"):
+            return
+        with _initialization_lock:
+            # We be double-checked locking, boys!  This is OK because
+            # the above test was GIL protected anyway.  The inner test
+            # is for when a thread blocked on some other thread which was
+            # doing the initialization; when they get the lock, they will
+            # find there is nothing left to do.
+            if is_initialized():
+                return
+            # It is important to prevent other threads from entering _lazy_init
+            # immediately, while we are still guaranteed to have the GIL, because some
+            # of the C calls we make below will release the GIL
+            if _is_in_bad_fork():
+                raise RuntimeError(
+                    "Cannot re-initialize CUDA in forked subprocess. To use CUDA with "
+                    "multiprocessing, you must use the 'spawn' start method"
+                )
+            if not hasattr(torch._C, "_cuda_getDeviceCount"):
+                raise AssertionError("Torch not compiled with CUDA enabled")
+            if _cudart is None:
+                raise AssertionError(
+                    "libcudart functions unavailable. It looks like you have a broken build?"
+                )
+            # This function throws if there's a driver initialization error, no GPUs
+            # are found or any other error occurs
+&gt;           torch._C._cuda_init()
+E           RuntimeError: Found no NVIDIA driver on your system. Please check that you have an NVIDIA GPU and installed a driver from http://www.nvidia.com/Download/index.aspx
+
+/usr/local/lib/python3.13/site-packages/torch/cuda/__init__.py:529: RuntimeError</failure></testcase><testcase classname="tests.portfolio.test_temporal_hotfix_contract_cpu" name="test_temporal_report_geometry_survives_rank_override[18-1]" time="0.004" /><testcase classname="tests.portfolio.test_temporal_hotfix_contract_cpu" name="test_temporal_report_geometry_survives_rank_override[273-16]" time="0.003" /><testcase classname="tests.portfolio.test_temporal_hotfix_contract_cpu" name="test_silent_cell_flow_catalogue_matches_admitted_ue_identities" time="0.003" /><testcase classname="tests.portfolio.test_w_adaptive_vmpo" name="test_temperature_dual_uses_only_frozen_world_return_contrast" time="0.003" /><testcase classname="tests.portfolio.test_w_adaptive_vmpo" name="test_positive_kl_multiplier_moves_up_only_above_budget" time="0.003" /><testcase classname="tests.portfolio.test_w_adaptive_vmpo" name="test_adaptive_real_feedback_actor_and_duals_cpu" time="3.305" /><testcase classname="tests.portfolio.test_w_adaptive_vmpo" name="test_bad_behavior_reference_fails_without_modifying_duals_or_actor" time="0.861" /><testcase classname="tests.portfolio.test_w_adaptive_vmpo" name="test_atomic_cpu_rng_snapshot_is_weights_only_loadable" time="0.008" /><testcase classname="tests.portfolio.test_w_cuda_rank_hotfix" name="test_w_group_rank_legality_and_end_to_end_inference[cpu]" time="0.312" /><testcase classname="tests.portfolio.test_w_cuda_rank_hotfix" name="test_w_group_rank_legality_and_end_to_end_inference[cuda:0]" time="0.001"><skipped type="pytest.skip" message="CUDA allocated GPU not available in this test environment">/tmp/xtest/tests/portfolio/test_w_cuda_rank_hotfix.py:12: CUDA allocated GPU not available in this test environment</skipped></testcase><testcase classname="tests.portfolio.test_w_greedy_diagnostics" name="test_greedy_empty_distinguished_from_no_legal_group" time="0.009" /><testcase classname="tests.portfolio.test_w_greedy_diagnostics" name="test_nonempty_modes_distinguished_and_legality_respected" time="0.010" /><testcase classname="tests.portfolio.test_w_greedy_diagnostics" name="test_recorder_is_read_only_and_restores_logits_method" time="0.476" /><testcase classname="tests.portfolio.test_w_greedy_diagnostics" name="test_nonfinite_logits_fail_closed" time="0.008" /><testcase classname="tests.portfolio.test_w_physical_vmpo" name="test_real_time_W_batch_requires_explicit_cold_start" time="0.540" /><testcase classname="tests.portfolio.test_w_physical_vmpo" name="test_w_real_delayed_return_vmpo_replay_and_optimizer" time="3.280" /><testcase classname="tests.portfolio.test_w_physical_vmpo" name="test_w_rejects_different_reference_and_changed_duals" time="0.808" /><testcase classname="tests.portfolio.test_w_service_duals" name="test_physical_duals_frozen_four_independent_completed_evaluations" time="0.002" /><testcase classname="tests.portfolio.test_w_service_duals" name="test_price_checkpoint_restores_version_and_ids" time="0.001" /><testcase classname="tests.portfolio.test_w_service_duals" name="test_finite_clipped_price_updates" time="0.001" /><testcase classname="tests.portfolio.test_w_service_duals" name="test_simulator_public_price_initialization_one_shot_and_validation" time="0.001" /><testcase classname="tests.portfolio.test_w_v11_matched_eval" name="test_same_seed_paired_aggregation_not_cross_seed" time="0.001" /><testcase classname="tests.portfolio.test_w_v11_matched_eval" name="test_reject_incompatible_checkpoint_or_prices" time="0.001" /><testcase classname="tests.portfolio.test_w_v11_matched_eval" name="test_resume_check_finds_optimizer_and_rng_drift" time="0.001" /><testcase classname="tests.portfolio.test_w_value_critic" name="test_causal_fullpool_predecision_features_are_independent_and_complete" time="0.030" /><testcase classname="tests.portfolio.test_w_value_critic" name="test_w_network_value_outputs_all_cells_and_all_44_components" time="0.055" /><testcase classname="tests.portfolio.test_w_value_critic" name="test_w_value_supervision_from_delayed_ack_and_cost_gae" time="0.642" /><testcase classname="tests.portfolio.test_w_value_critic" name="test_W_value_capture_is_opt_in_for_real_world_runner" time="0.001" /><testcase classname="tests.portfolio.test_x_evidence_gate" name="test_config_option_is_x_only_and_needs_attainable_alpha" time="0.022" /><testcase classname="tests.portfolio.test_x_evidence_gate" name="test_sign_flip_test_is_calibrated_under_symmetric_noise_and_detects_agreement" time="0.110" /><testcase classname="tests.portfolio.test_x_evidence_gate" name="test_pooled_ppo_with_one_cohort_is_native_prefix_ppo_exactly" time="0.224" /><testcase classname="tests.portfolio.test_x_evidence_gate" name="test_surrogate_gradient_is_the_native_first_epoch_gradient" time="0.089" /><testcase classname="tests.portfolio.test_x_evidence_gate" name="test_gate_withholds_noise_and_leaves_actor_and_optimizer_untouched" time="0.163" /><testcase classname="tests.portfolio.test_x_evidence_gate" name="test_gate_opens_on_agreement_and_moves_in_the_measured_direction[1.0-True]" time="0.634" /><testcase classname="tests.portfolio.test_x_evidence_gate" name="test_gate_opens_on_agreement_and_moves_in_the_measured_direction[1.0-False]" time="0.751" /><testcase classname="tests.portfolio.test_x_evidence_gate" name="test_gate_opens_on_agreement_and_moves_in_the_measured_direction[-1.0-True]" time="0.670" /><testcase classname="tests.portfolio.test_x_evidence_gate" name="test_gate_opens_on_agreement_and_moves_in_the_measured_direction[-1.0-False]" time="0.944" /><testcase classname="tests.portfolio.test_x_evidence_gate" name="test_checkpoint_only_at_block_boundaries" time="0.072" /><testcase classname="tests.portfolio.test_x_integrated_value_gate" name="test_live_x_cold_prior_and_physical_units" time="0.485" /><testcase classname="tests.portfolio.test_x_integrated_value_gate" name="test_scientific_gate_fails_closed[None]" time="0.004" /><testcase classname="tests.portfolio.test_x_integrated_value_gate" name="test_scientific_gate_fails_closed[zero]" time="0.004" /><testcase classname="tests.portfolio.test_x_integrated_value_gate" name="test_scientific_gate_fails_closed[incomplete]" time="0.004" /><testcase classname="tests.portfolio.test_x_integrated_value_gate" name="test_scientific_gate_fails_closed[seed]" time="0.003" /><testcase classname="tests.portfolio.test_x_integrated_value_gate" name="test_scientific_gate_fails_closed[denominator]" time="0.004" /><testcase classname="tests.portfolio.test_x_integrated_value_gate" name="test_scientific_gate_fails_closed[stale]" time="0.003" /><testcase classname="tests.portfolio.test_x_integrated_value_gate" name="test_scientific_gate_fails_closed[counts]" time="0.003" /><testcase classname="tests.portfolio.test_x_physical_ppo" name="test_actor_native_components_are_differentiable_and_exact" time="0.034" /><testcase classname="tests.portfolio.test_x_physical_ppo" name="test_physical_batch_rejects_wrong_architecture" time="0.001" /><testcase classname="tests.portfolio.test_x_physical_ppo" name="test_x_physical_actor_step_uses_delayed_feedback_and_rejects_wrong_reference" time="0.249" /><testcase classname="tests.portfolio.test_x_prefix_value" name="test_x_prefix_features_cannot_see_future_native_actions" time="0.021" /><testcase classname="tests.portfolio.test_x_prefix_value" name="test_x_prefix_value_all_21_cells_frozen_before_phy" time="0.265" /><testcase classname="tests.portfolio.test_x_prefix_value" name="test_x_stage_advantage_frozen_prefix_and_physical_clock" time="0.324" /><testcase classname="tests.portfolio.test_x_prefix_value" name="test_x_physical_world_runner_capture_is_separately_opted_in" time="0.001" /><testcase classname="tests.portfolio.test_x_public_packet_count_regression" name="test_x_public_multi_packet_count_and_mismatch" time="0.003" /><testcase classname="tests.portfolio.test_x_scientific_acceptance" name="test_complete_improving_matrix_passes" time="0.001" /><testcase classname="tests.portfolio.test_x_scientific_acceptance" name="test_historical_cuda_zero_service_is_a_scientific_fail_despite_slurm_exit_zero" time="0.001" /><testcase classname="tests.portfolio.test_x_scientific_acceptance" name="test_any_fault_fails_closed[missing-incomplete]" time="0.001" /><testcase classname="tests.portfolio.test_x_scientific_acceptance" name="test_any_fault_fails_closed[offered-incomplete]" time="0.001" /><testcase classname="tests.portfolio.test_x_scientific_acceptance" name="test_any_fault_fails_closed[binding-incomplete]" time="0.001" /><testcase classname="tests.portfolio.test_x_scientific_acceptance" name="test_any_fault_fails_closed[ledger-incomplete]" time="0.001" /><testcase classname="tests.portfolio.test_x_scientific_acceptance" name="test_any_fault_fails_closed[ttis-incomplete]" time="0.001" /><testcase classname="tests.portfolio.test_x_scientific_acceptance" name="test_any_fault_fails_closed[zero_one_seed-scientific]" time="0.001" /><testcase classname="tests.portfolio.test_x_scientific_acceptance" name="test_any_fault_fails_closed[no_learning_confirmation-scientific]" time="0.001" /><testcase classname="tests.portfolio.test_x_scientific_acceptance" name="test_any_fault_fails_closed[sampled_loss-scientific]" time="0.001" /><testcase classname="tests.portfolio.test_x_scientific_acceptance" name="test_any_fault_fails_closed[worse_than_reference-scientific]" time="0.001" /><testcase classname="tests.portfolio.test_x_scientific_acceptance" name="test_any_fault_fails_closed[no_resume-scientific]" time="0.001" /><testcase classname="tests.portfolio.test_x_scientific_acceptance" name="test_any_fault_fails_closed[cuda_without_runtime-incomplete]" time="0.001" /><testcase classname="tests.portfolio.test_x_scientific_acceptance" name="test_cli_writes_acceptance_and_exit_codes" time="0.008" /><testcase classname="tests.portfolio.test_x_t_world" name="test_x_exact_goal_bundle_residual_replay_and_gradient" time="0.054" /><testcase classname="tests.portfolio.test_x_t_world" name="test_x_legal_replay_and_stopped_tail" time="0.021" /><testcase classname="tests.portfolio.test_x_t_world" name="test_x_rejects_unpublished_and_fake_bytes" time="0.004" /><testcase classname="tests.portfolio.test_x_t_world" name="test_x_world_bridge_keeps_native_components_and_public_identity" time="0.023" /><testcase classname="tests.portfolio.test_x_t_world" name="test_t_requires_retries_in_shortlist_even_when_ineligible" time="0.018" /><testcase classname="tests.portfolio.test_x_t_world" name="test_world_bridge_requires_explicit_x_aux_and_rejects_t_pf_gate" time="0.006" /><testcase classname="tests.portfolio.test_x_t_world" name="test_x_public_edf_byte_builder_matches_visible_packet_prefix" time="0.002" /><testcase classname="tests.portfolio.test_x_t_world" name="test_world_step_all_other_actors_use_public_bridge[S-SConditionalActor]" time="0.023" /><testcase classname="tests.portfolio.test_x_t_world" name="test_world_step_all_other_actors_use_public_bridge[W-WWholeGroupActor]" time="0.202" /><testcase classname="tests.portfolio.test_x_t_world" name="test_world_step_all_other_actors_use_public_bridge[P-PCausalStudent]" time="0.024" /><testcase classname="tests.portfolio.test_x_t_world" name="test_x_causal_aux_builder_requires_public_packet_snapshot" time="0.002" /></testsuite></testsuites>

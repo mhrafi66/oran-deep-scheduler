@@ -121,8 +121,10 @@ def main():
             if arch=='P':
                 learner.p_labels.clear()
                 learner.label_version=duals.version
-        save_checkpoint(checkpoint,source_hash=fingerprint,config=config,learner=learner,duals=duals,
-            next_cohort=index+1,reports=reports,dual_reports=dual_reports,next_dual_at=next_dual_at)
+        # X evidence-gated learners checkpoint only between gate blocks; a partial block is recollected on resume.
+        if learner.commit_boundary():
+            save_checkpoint(checkpoint,source_hash=fingerprint,config=config,learner=learner,duals=duals,
+                next_cohort=index+1,reports=reports,dual_reports=dual_reports,next_dual_at=next_dual_at)
         atomic_json(run/'results.json',dict(schema='phase4-integrated-v2',config=config,
             source_sha256=fingerprint,training_device=device,runtime=runtime_contract(),reports=reports,dual_reports=dual_reports,
             next_cohort=index+1,full_scale_authorized=False,

@@ -32,6 +32,10 @@ class ObjectiveIncrement:
     offered_bytes: int
     timely_bytes: int
     failed_bytes: int
+    # Per-UE decomposition of the same event batch (bytes). Training-only post-barrier feedback for per-UE credit
+    # assignment; never an actor input. sum(timely_by_ue) == timely_bytes, sum(failed_by_ue) == failed_bytes.
+    timely_by_ue: tuple[int, ...] = ()
+    failed_by_ue: tuple[int, ...] = ()
 
     def as_vector(self) -> tuple[float, ...]:
         return (self.reward, *self.costs)
@@ -116,6 +120,7 @@ class Phase4ObjectiveLedger:
         timely_ue = [0] * self.num_ues
         offered_cls = [0] * 3
         failed_cls = [0] * 3
+        failed_ue = [0] * self.num_ues
         for event in events:
             if not isinstance(event, PacketEvent) or event.tti != tti_index:
                 raise ValueError('Invalid event or event TTI')
@@ -158,6 +163,7 @@ class Phase4ObjectiveLedger:
                         raise ValueError('Duplicate original-packet failure')
                     staged_outcome[ident] = 'failed'
                     failed_cls[k] += offer.size_bytes
+                    failed_ue[ue] += offer.size_bytes
                 elif event.kind == 'overflow':
                     if offer.admitted or offer.arrival_tti != tti_index:
                         raise ValueError('Overflow must be a nonadmitted arrival')
@@ -185,6 +191,8 @@ class Phase4ObjectiveLedger:
             offered_bytes=sum(offered_ue),
             timely_bytes=sum(timely_ue),
             failed_bytes=sum(failed_cls),
+            timely_by_ue=tuple(timely_ue),
+            failed_by_ue=tuple(failed_ue),
         )
 
     def close(self, *, rows: Sequence[PacketLedgerRow]) -> ClosedCohort:
