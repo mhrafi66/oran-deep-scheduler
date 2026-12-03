@@ -13,6 +13,33 @@ but has since grown into a broader research platform for studying **where and wh
 
 ---
 
+## Current work: Phase IV packet-aware MU-MIMO schedulers
+
+The newest code extends the simulator and learners beyond throughput and fairness. Its target is **packet completion
+before a deadline**, under causal (delayed, imperfect) CSI and HARQ feedback.
+
+- **Temporal packet world** (`src/oran_scheduler/simulator/phase4_*`)
+  - closed 16-TTI cohorts: injection, deadline and acknowledgement phases
+  - per-packet deadlines in three QoS classes
+  - EDF packet ordering, HARQ retransmission reservations
+  - CSI reports carrying their age, missing flags and estimation error
+- **Learned schedulers** (`src/oran_scheduler/rl/portfolio/`): several MU-MIMO actor designs trained against the same
+  physical execution path (RZF precoding, MCS selection, transport blocks, HARQ):
+  - **R**: relational parallel allocator, prefix PPO
+  - **T**: learned UE shortlist feeding R
+  - **W**: whole-group per-RBG scoring, V-MPO
+  - **X**: packet-goal plus resource-bundle actor, with optional per-decision credit and an evidence-gated update
+  - **S**: conditional two-round actor, sampled MPO
+- **Training loop** (`rl/portfolio/rwt/`, `integrated_training.py`): PF-teacher warm start, then autonomous training,
+  with checkpoint and resume reproducibility checks.
+- **Full-scale runs**: `campaigns/campaign21/` holds the launch scripts.
+- **Latency**: `benchmarks/` measures each actor's one-cell decision time against a 400 µs per-slot budget
+  (30 kHz SCS).
+
+Experiment-specific notes and engineering reports from this phase are kept at the repository root and under `docs/`.
+
+---
+
 ## What I Built
 
 This repository is not only an implementation of a neural-network policy.
