@@ -1,0 +1,23 @@
+{
+  "schema": "phase4-integrated-v2-verification",
+  "date": "2026-11-10",
+  "source_sha256": "ff2e9ac7ea10dc3db40016d46a1ff8f2380c64c0beedb5032e695a9f58ed1872",
+  "original_snapshot_commit": "793e8d56185b27510b1002ebb737cf7848c5d541",
+  "original_snapshot_files_verified": 540,
+  "core_test_result": "PASS",
+  "core_test_count": 29,
+  "core_test_log": "verification/stdlib-tests.log",
+  "python_ast_files_passed": 437,
+  "new_shell_files_passed": 13,
+  "torch_available": false,
+  "sionna_available": false,
+  "python": "3.12.14",
+  "numpy": "2.3.5",
+  "neural_tests": "NOT_EXECUTED",
+  "cuda_acceptance": "NOT_EXECUTED",
+  "resume_equivalence": "NOT_EXECUTED",
+  "new_w_recovery": "NOT_ESTABLISHED",
+  "full_scale_authorized": false,
+  "detailed_master_handoff": "NOT_PRESENT_IN_SUPPLIED_ATTACHMENTS_OR_SEARCH",
+  "qualification": "Production core and numerical kernels tested; no neural runtime or physical performance claim"
+}

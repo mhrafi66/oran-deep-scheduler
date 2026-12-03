@@ -160,12 +160,13 @@ class _RelationalBlock(nn.Module):
         self.edge_bias = nn.Linear(8,4, bias=False)
 
     def forward(self, x: torch.Tensor, valid: torch.Tensor, obs: RObservation):
-        t = K+M+1
+        n = obs.ue.shape[0]
+        t = n+M+1
         h = self.ln1(x)
         qkv = self.qkv(h).reshape(t,3,4,16)
         q,k,v = qkv.unbind(dim=1)
         scores = torch.einsum('thd,shd->hts', q,k) * (16**-.5)
-        typ = torch.tensor([0]*K + [1]*M + [2],device=x.device)
+        typ = torch.tensor([0]*n + [1]*M + [2],device=x.device)
         bias = self.typed_bias[typ[:,None],typ[None,:]].permute(2,0,1).clone()
         # Validity-gated mean of per-band reported subspace correlations.
         pvalid = obs.pair[...,2] > .5
@@ -173,9 +174,9 @@ class _RelationalBlock(nn.Module):
         denom = pvalid.sum(dim=0).clamp_min(1)[...,None]
         pb = self.pair_bias(numer/denom).permute(2,0,1)
         eb = self.edge_bias(obs.edge).permute(2,0,1)
-        bias[:,:K,:K] += pb
-        bias[:,:K,K:K+M] += eb
-        bias[:,K:K+M,:K] += eb.transpose(-2,-1)
+        bias[:,:n,:n] += pb
+        bias[:,:n,n:n+M] += eb
+        bias[:,n:n+M,:n] += eb.transpose(-2,-1)
         scores = scores + bias
         scores = scores.masked_fill(~valid[None,None,:],torch.finfo(scores.dtype).min)
         weights = torch.softmax(scores,dim=-1)
@@ -196,13 +197,16 @@ class REncoderE64(nn.Module):
         self.blocks = nn.ModuleList([_RelationalBlock(),_RelationalBlock()])
 
     def forward(self, obs: RObservation):
+        n = obs.ue.shape[0]
+        if n not in (10, 40):
+            raise ValueError("E64 requires shortlist or full pool")
         # No padded packet/history may influence a user representation.
         ps = self.packet(obs.packet)
         pv = obs.packet_valid[...,None]
         pmean = (ps*pv).sum(1)/pv.sum(1).clamp_min(1)
         pmax = ps.masked_fill(~pv,torch.finfo(ps.dtype).min).amax(1)
         pmax = torch.where(obs.packet_valid.any(1)[:,None],pmax,torch.zeros_like(pmax))
-        hist = (obs.history * obs.history_valid[...,None]).reshape(K,48)
+        hist = (obs.history * obs.history_valid[...,None]).reshape(n,48)
         hh = self.history(hist)
         uu = self.ue(torch.cat([pmean,pmax,hh,obs.ue],dim=-1))
         tokens = torch.cat([uu,self.rbg(obs.rbg),self.globe(obs.global_features)[None]],dim=0)
@@ -210,7 +214,7 @@ class REncoderE64(nn.Module):
         tokens = tokens*valid[:,None]
         for block in self.blocks:
             tokens=block(tokens,valid,obs)
-        return tokens[:K], tokens[K:K+M], tokens[-1]
+        return tokens[:n], tokens[n:n+M], tokens[-1]
 
 
 class RDecoderD64(nn.Module):
@@ -226,7 +230,7 @@ class RDecoderD64(nn.Module):
         self.stop = nn.Parameter(torch.zeros(WIDTH))
         self.scorer = nn.Sequential(nn.Linear(WIDTH,32),nn.SiLU(),nn.Linear(32,1))
 
-    def forward(self, obs: RObservation, cache, used: torch.Tensor, stage: int):
+    def forward(self, obs: RObservation, cache, used: torch.Tensor, stage: int, *, dynamic_context=None):
         ue,rbg,glob=cache
         # used[m,u] is the exact already-committed prefix incidence.
         count = used.to(ue.dtype).sum(-1).clamp_min(1)
@@ -244,6 +248,8 @@ class RDecoderD64(nn.Module):
         stage_features=torch.full((1,1), (stage+1)/STAGES,device=ue.device,dtype=ue.dtype)
         common=(self.rbg(rbg)[:,None,:]+self.globe(glob)[None,None,:]
                 +self.pair_context(partner)[:,None,:]+self.stage(stage_features)[None,:,:])
+        if dynamic_context is not None:
+            common = common + dynamic_context.reshape(1,1,WIDTH)
         cand=common+self.ue(ue)[None,:,:]+self.edge(obs.edge).permute(1,0,2)+self.prefix(prefix)
         candidate_logits=self.scorer(F.silu(cand)).squeeze(-1)
         stop_logits=self.scorer(F.silu(common.squeeze(1)+self.stop[None,:])).squeeze(-1)
@@ -273,21 +279,22 @@ class RRelationalActor(nn.Module):
         open_band=(obs.rbg[:,2] > .5) & ~stopped & (used.sum(-1)<STAGES)
         slots=(used.to(obs.ranks.dtype) * obs.ranks.unsqueeze(0)).sum(dim=-1)
         legal_ues=(obs.ue_valid & obs.eligible)[None,:] & ~used
-        legal_ues &= obs.edge_valid.transpose(0, 1)
+        # Missing reports use the shared public open-loop transmission rule.
         legal_ues &= open_band[:,None]
         legal_ues &= ((slots[:,None]+obs.ranks[None,:])<=16)
         # STOP is always legal and becomes the only legal action after closure.
         return torch.cat([torch.ones(M,1,dtype=torch.bool,device=used.device),legal_ues],dim=-1)
 
     def rollout(self, obs: RObservation, *, actions: torch.Tensor | None = None,
-                greedy: bool = False, generator: torch.Generator | None = None) -> RTrace:
+                greedy: bool = False, generator: torch.Generator | None = None,
+                encoded_cache=None) -> RTrace:
         obs.validate()
         if actions is not None:
             if actions.shape!=(STAGES,M) or actions.dtype not in (torch.int32,torch.int64):
                 raise ValueError('Replayed actions must have integer shape [8,18]')
             if actions.device!=obs.ue.device:
                 raise ValueError('Replayed actions are on the wrong device')
-        cache=self.encoder(obs)  # ONCE per physical TTI
+        cache=self.encoder(obs) if encoded_cache is None else encoded_cache  # ONCE per physical TTI
         used=torch.zeros(M,K,dtype=torch.bool,device=obs.ue.device)
         stopped=torch.zeros(M,dtype=torch.bool,device=obs.ue.device)
         all_actions=[]; all_masks=[]; all_logp=[]; all_entropy=[]

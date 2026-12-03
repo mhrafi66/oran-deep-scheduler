@@ -1,0 +1,716 @@
+{
+ "note": "bitwise = torch.equal on every tensor; near-exact metrics are relative L2 / max-abs vs the reference run",
+ "critic": {
+  "R_freeze": {
+   "reference": {
+    "seconds": [
+     77.66635987884365
+    ],
+    "peak_gpu_MiB": 46.8427734375,
+    "stats": {
+     "rows": 0,
+     "cell_evaluations": 0,
+     "cell_reuses": 0,
+     "encoder_calls": 0,
+     "frames_staged": 0
+    },
+    "rows": 1034,
+    "initial_values_equal": true,
+    "targets_equal": true,
+    "advantages_equal": true,
+    "scale_equal": true,
+    "examples_equal": true,
+    "bitwise": true
+   },
+   "reference#control": {
+    "seconds": [
+     77.02344457502477
+    ],
+    "peak_gpu_MiB": 46.8427734375,
+    "stats": {
+     "rows": 0,
+     "cell_evaluations": 0,
+     "cell_reuses": 0,
+     "encoder_calls": 0,
+     "frames_staged": 0
+    },
+    "rows": 1034,
+    "initial_values_equal": true,
+    "targets_equal": true,
+    "advantages_equal": true,
+    "scale_equal": true,
+    "examples_equal": true,
+    "bitwise": true,
+    "subsequent_actor_update_equal": true
+   },
+   "exact": {
+    "seconds": [
+     4.785416655940935
+    ],
+    "peak_gpu_MiB": 226.236328125,
+    "stats": {
+     "rows": 1034,
+     "cell_evaluations": 1345,
+     "cell_reuses": 20369,
+     "encoder_calls": 336,
+     "frames_staged": 16
+    },
+    "rows": 1034,
+    "initial_values_equal": true,
+    "targets_equal": true,
+    "advantages_equal": true,
+    "scale_equal": true,
+    "examples_equal": true,
+    "bitwise": true,
+    "subsequent_actor_update_equal": true
+   },
+   "_reports": {}
+  },
+  "R_fit": {
+   "reference": {
+    "seconds": [
+     811.2938385710586
+    ],
+    "peak_gpu_MiB": 113.34814453125,
+    "stats": {
+     "rows": 0,
+     "cell_evaluations": 0,
+     "cell_reuses": 0,
+     "encoder_calls": 0,
+     "frames_staged": 0
+    },
+    "reports_equal": true,
+    "losses_equal": [
+     true,
+     true,
+     true,
+     true
+    ],
+    "grads_before_clip_equal": true,
+    "grads_before_clip_maxdiff": [
+     0.0,
+     0.0
+    ],
+    "adam_equal": true,
+    "adam_maxdiff": [
+     0.0,
+     0.0
+    ],
+    "weights_equal": true,
+    "weights_maxdiff": [
+     0.0,
+     0.0
+    ],
+    "epochs": 4,
+    "rows": 1034,
+    "bitwise": true
+   },
+   "reference#control": {
+    "seconds": [
+     813.7867922980804
+    ],
+    "peak_gpu_MiB": 117.24267578125,
+    "stats": {
+     "rows": 0,
+     "cell_evaluations": 0,
+     "cell_reuses": 0,
+     "encoder_calls": 0,
+     "frames_staged": 0
+    },
+    "reports_equal": true,
+    "losses_equal": [
+     true,
+     true,
+     true,
+     true
+    ],
+    "grads_before_clip_equal": true,
+    "grads_before_clip_maxdiff": [
+     0.0,
+     0.0
+    ],
+    "adam_equal": true,
+    "adam_maxdiff": [
+     0.0,
+     0.0
+    ],
+    "weights_equal": true,
+    "weights_maxdiff": [
+     0.0,
+     0.0
+    ],
+    "epochs": 4,
+    "rows": 1034,
+    "bitwise": true
+   },
+   "shared": {
+    "seconds": [
+     48.8381507769227
+    ],
+    "peak_gpu_MiB": 522.37451171875,
+    "stats": {
+     "rows": 4136,
+     "cell_evaluations": 5380,
+     "cell_reuses": 81476,
+     "encoder_calls": 1344,
+     "frames_staged": 16
+    },
+    "reports_equal": false,
+    "losses_equal": [
+     true,
+     false,
+     false,
+     false
+    ],
+    "grads_before_clip_equal": false,
+    "grads_before_clip_maxdiff": [
+     1.3828277587890625e-05,
+     1.6464577507230067
+    ],
+    "adam_equal": false,
+    "adam_maxdiff": [
+     2.9802322387695312e-08,
+     0.7208346850578856
+    ],
+    "weights_equal": false,
+    "weights_maxdiff": [
+     5.065774644208432e-07,
+     0.5837206494977515
+    ],
+    "epochs": 4,
+    "rows": 1034,
+    "bitwise": false,
+    "first_divergence": {
+     "epoch": 0,
+     "what": "gradient before clipping",
+     "maxdiff": [
+      1.1444091796875e-05,
+      0.03357123135772372
+     ]
+    }
+   },
+   "exact": {
+    "seconds": [
+     791.643809458008
+    ],
+    "peak_gpu_MiB": 278.79638671875,
+    "stats": {
+     "rows": 0,
+     "cell_evaluations": 0,
+     "cell_reuses": 0,
+     "encoder_calls": 0,
+     "frames_staged": 0
+    },
+    "reports_equal": true,
+    "losses_equal": [
+     true,
+     true,
+     true,
+     true
+    ],
+    "grads_before_clip_equal": true,
+    "grads_before_clip_maxdiff": [
+     0.0,
+     0.0
+    ],
+    "adam_equal": true,
+    "adam_maxdiff": [
+     0.0,
+     0.0
+    ],
+    "weights_equal": true,
+    "weights_maxdiff": [
+     0.0,
+     0.0
+    ],
+    "epochs": 4,
+    "rows": 1034,
+    "bitwise": true
+   },
+   "_reports": {
+    "reference": [
+     {
+      "loss": 20.950721694607637,
+      "gradient_norm": 56.43427658081055,
+      "changed_parameter_tensors": 125
+     },
+     {
+      "loss": 20.718460844112997,
+      "gradient_norm": 61.3429069519043,
+      "changed_parameter_tensors": 125
+     },
+     {
+      "loss": 20.46163378402707,
+      "gradient_norm": 66.5384521484375,
+      "changed_parameter_tensors": 125
+     },
+     {
+      "loss": 20.179514795483556,
+      "gradient_norm": 71.82927703857422,
+      "changed_parameter_tensors": 125
+     }
+    ],
+    "reference#control": [
+     {
+      "loss": 20.950721694607637,
+      "gradient_norm": 56.43427658081055,
+      "changed_parameter_tensors": 125
+     },
+     {
+      "loss": 20.718460844112997,
+      "gradient_norm": 61.3429069519043,
+      "changed_parameter_tensors": 125
+     },
+     {
+      "loss": 20.46163378402707,
+      "gradient_norm": 66.5384521484375,
+      "changed_parameter_tensors": 125
+     },
+     {
+      "loss": 20.179514795483556,
+      "gradient_norm": 71.82927703857422,
+      "changed_parameter_tensors": 125
+     }
+    ],
+    "shared": [
+     {
+      "loss": 20.950721694607637,
+      "gradient_norm": 56.43427658081055,
+      "changed_parameter_tensors": 125
+     },
+     {
+      "loss": 20.71846084767094,
+      "gradient_norm": 61.3429069519043,
+      "changed_parameter_tensors": 125
+     },
+     {
+      "loss": 20.46163380307553,
+      "gradient_norm": 66.5384521484375,
+      "changed_parameter_tensors": 125
+     },
+     {
+      "loss": 20.17951481615455,
+      "gradient_norm": 71.82927703857422,
+      "changed_parameter_tensors": 125
+     }
+    ],
+    "exact": [
+     {
+      "loss": 20.950721694607637,
+      "gradient_norm": 56.43427658081055,
+      "changed_parameter_tensors": 125
+     },
+     {
+      "loss": 20.718460844112997,
+      "gradient_norm": 61.3429069519043,
+      "changed_parameter_tensors": 125
+     },
+     {
+      "loss": 20.46163378402707,
+      "gradient_norm": 66.5384521484375,
+      "changed_parameter_tensors": 125
+     },
+     {
+      "loss": 20.179514795483556,
+      "gradient_norm": 71.82927703857422,
+      "changed_parameter_tensors": 125
+     }
+    ]
+   }
+  },
+  "T_freeze": {
+   "reference": {
+    "seconds": [
+     81.02194974687882
+    ],
+    "peak_gpu_MiB": 46.89404296875,
+    "stats": {
+     "rows": 0,
+     "cell_evaluations": 0,
+     "cell_reuses": 0,
+     "encoder_calls": 0,
+     "frames_staged": 0
+    },
+    "rows": 1095,
+    "initial_values_equal": true,
+    "targets_equal": true,
+    "advantages_equal": true,
+    "scale_equal": true,
+    "examples_equal": true,
+    "bitwise": true
+   },
+   "reference#control": {
+    "seconds": [
+     80.67975923395716
+    ],
+    "peak_gpu_MiB": 46.89404296875,
+    "stats": {
+     "rows": 0,
+     "cell_evaluations": 0,
+     "cell_reuses": 0,
+     "encoder_calls": 0,
+     "frames_staged": 0
+    },
+    "rows": 1095,
+    "initial_values_equal": true,
+    "targets_equal": true,
+    "advantages_equal": true,
+    "scale_equal": true,
+    "examples_equal": true,
+    "bitwise": true,
+    "subsequent_actor_update_equal": true
+   },
+   "exact": {
+    "seconds": [
+     5.296509464038536
+    ],
+    "peak_gpu_MiB": 230.0869140625,
+    "stats": {
+     "rows": 1095,
+     "cell_evaluations": 1596,
+     "cell_reuses": 21399,
+     "encoder_calls": 336,
+     "frames_staged": 16
+    },
+    "rows": 1095,
+    "initial_values_equal": true,
+    "targets_equal": true,
+    "advantages_equal": true,
+    "scale_equal": true,
+    "examples_equal": true,
+    "bitwise": true,
+    "subsequent_actor_update_equal": true
+   },
+   "_reports": {}
+  },
+  "T_fit": {
+   "reference": {
+    "seconds": [
+     859.5737629248761
+    ],
+    "peak_gpu_MiB": 111.41796875,
+    "stats": {
+     "rows": 0,
+     "cell_evaluations": 0,
+     "cell_reuses": 0,
+     "encoder_calls": 0,
+     "frames_staged": 0
+    },
+    "reports_equal": true,
+    "losses_equal": [
+     true,
+     true,
+     true,
+     true
+    ],
+    "grads_before_clip_equal": true,
+    "grads_before_clip_maxdiff": [
+     0.0,
+     0.0
+    ],
+    "adam_equal": true,
+    "adam_maxdiff": [
+     0.0,
+     0.0
+    ],
+    "weights_equal": true,
+    "weights_maxdiff": [
+     0.0,
+     0.0
+    ],
+    "epochs": 4,
+    "rows": 1095,
+    "grads_before_clip_l2_relative_per_epoch": [
+     0.0,
+     0.0,
+     0.0,
+     0.0
+    ],
+    "weights_l2_relative": 0.0,
+    "weights_worst_abs": [
+     [
+      0.0,
+      "ue_cost.2.weight",
+      0.0008021820685826242
+     ],
+     [
+      0.0,
+      "ue_cost.2.bias",
+      0.0007679231930524111
+     ],
+     [
+      0.0,
+      "ue_cost.0.weight",
+      0.5195475220680237
+     ]
+    ],
+    "epoch0_grad_worst_relative_tensors": [
+     [
+      0.0,
+      "representation.global_seed",
+      0.0,
+      0.0
+     ],
+     [
+      0.0,
+      "representation.encoder.packet.0.weight",
+      0.0,
+      0.0
+     ],
+     [
+      0.0,
+      "representation.encoder.packet.0.bias",
+      0.0,
+      0.0
+     ]
+    ],
+    "bitwise": true
+   },
+   "shared": {
+    "seconds": [
+     55.07766862702556
+    ],
+    "peak_gpu_MiB": 556.568359375,
+    "stats": {
+     "rows": 4380,
+     "cell_evaluations": 6384,
+     "cell_reuses": 85596,
+     "encoder_calls": 1344,
+     "frames_staged": 16
+    },
+    "reports_equal": false,
+    "losses_equal": [
+     true,
+     false,
+     false,
+     false
+    ],
+    "grads_before_clip_equal": false,
+    "grads_before_clip_maxdiff": [
+     2.7179718017578125e-05,
+     0.5374561117457876
+    ],
+    "adam_equal": false,
+    "adam_maxdiff": [
+     9.313225746154785e-08,
+     0.66510935023997
+    ],
+    "weights_equal": false,
+    "weights_maxdiff": [
+     8.30618773761671e-08,
+     0.09990969264320498
+    ],
+    "epochs": 4,
+    "rows": 1095,
+    "grads_before_clip_l2_relative_per_epoch": [
+     8.889109127618208e-07,
+     9.022471008857202e-07,
+     8.329681810007522e-07,
+     9.157059150805538e-07
+    ],
+    "weights_l2_relative": 5.949556076799017e-09,
+    "weights_worst_abs": [
+     [
+      8.30618773761671e-08,
+      "representation.pool_score.bias",
+      7.483076842618175e-07
+     ],
+     [
+      3.2674505101581985e-08,
+      "representation.encoder.blocks.0.qkv.bias",
+      0.0005019194795750082
+     ],
+     [
+      2.9802322387695312e-08,
+      "representation.encoder.ue.weight",
+      0.5041873455047607
+     ]
+    ],
+    "epoch0_grad_worst_relative_tensors": [
+     [
+      3.4570693969726562e-06,
+      "ue_cost.2.bias",
+      0.4162878394126892,
+      8.304516898331667e-06
+     ],
+     [
+      5.185604095458984e-06,
+      "classes.2.bias",
+      0.7734706997871399,
+      5.352030296484251e-06
+     ],
+     [
+      2.1457672119140625e-05,
+      "ue_cost.2.weight",
+      6.951616287231445,
+      1.6019970145616102e-06
+     ]
+    ],
+    "bitwise": false,
+    "first_divergence": {
+     "epoch": 0,
+     "what": "gradient before clipping",
+     "maxdiff": [
+      2.1457672119140625e-05,
+      8.304585863905306e-06
+     ]
+    }
+   },
+   "_reports": {
+    "reference": [
+     {
+      "loss": 22.123517235610052,
+      "gradient_norm": 48.863258361816406,
+      "changed_parameter_tensors": 6
+     },
+     {
+      "loss": 21.985863948782708,
+      "gradient_norm": 47.2933349609375,
+      "changed_parameter_tensors": 125
+     },
+     {
+      "loss": 21.829809090209892,
+      "gradient_norm": 49.62300491333008,
+      "changed_parameter_tensors": 125
+     },
+     {
+      "loss": 21.65290645478308,
+      "gradient_norm": 52.71328353881836,
+      "changed_parameter_tensors": 125
+     }
+    ],
+    "shared": [
+     {
+      "loss": 22.123517235610052,
+      "gradient_norm": 48.863258361816406,
+      "changed_parameter_tensors": 6
+     },
+     {
+      "loss": 21.985863943195,
+      "gradient_norm": 47.2933349609375,
+      "changed_parameter_tensors": 125
+     },
+     {
+      "loss": 21.829809077172285,
+      "gradient_norm": 49.62299728393555,
+      "changed_parameter_tensors": 125
+     },
+     {
+      "loss": 21.652906443376196,
+      "gradient_norm": 52.71327209472656,
+      "changed_parameter_tensors": 125
+     }
+    ]
+   }
+  }
+ },
+ "phy": {
+  "per_tti_digest_equal": [
+   true,
+   true,
+   true,
+   true,
+   true,
+   true
+  ],
+  "digest_covers": "csi_snapshot, effective_channels, public rates, report validity, decisions, transport records",
+  "rng_digest_cap12": "289c1a5b9df1b53053b87f725fa2123218ca724c32e3b11ada38ccf0cd418120",
+  "rng_digest_cap2400": "d265f8c78e35e7315edb7decdf10e819332e8b7d9e19195a9d7b3cf01a7941b6",
+  "rng_digest_note": "profiler digest hashed repr() of nested RNG state (weak); RNG neutrality is established by the direct CPU test (generation, regeneration, cache hit leave every RNG field equal) and by the closed-loop checkpoint RNG comparison below",
+  "regenerations_cap12": {
+   "count": 424,
+   "median": 500.5,
+   "min": 277,
+   "max": 711
+  },
+  "regenerations_cap2400": {
+   "count": 0,
+   "median": null,
+   "min": null,
+   "max": null
+  },
+  "cir_entry_bytes": 3098592,
+  "wall_6tti": [
+   89.74991416698322,
+   79.6955086812377
+  ]
+ },
+ "integrated": {
+  "rng_in_checkpoint": {
+   "identical": true,
+   "differing": 0,
+   "first": [],
+   "max_abs": 0.0,
+   "l2_relative": 0.0
+  },
+  "teacher_episode_metrics_identical": {
+   "teacher_000_00.json": true,
+   "teacher_000_01.json": true,
+   "teacher_000_02.json": true,
+   "teacher_000_03.json": true
+  },
+  "imitation_rows_identical": {
+   "teacher_000_00.json": true,
+   "teacher_000_01.json": true,
+   "teacher_000_02.json": true,
+   "teacher_000_03.json": true
+  },
+  "actor_collection_metrics_identical": true,
+  "timely_fraction": [
+   0.05613178767541183,
+   0.05613178767541183
+  ],
+  "critic_weights": {
+   "identical": false,
+   "differing": 104,
+   "first": [
+    "/classes.0.bias",
+    "/classes.0.weight",
+    "/classes.2.bias",
+    "/classes.2.weight",
+    "/representation.action_blocks.0.ff1.bias"
+   ],
+   "max_abs": 7.635485417267773e-07,
+   "l2_relative": 1.6352923983765574e-08
+  },
+  "critic_optimizer": {
+   "identical": false,
+   "differing": 250,
+   "first": [
+    "/state/0/exp_avg",
+    "/state/0/exp_avg_sq",
+    "/state/1/exp_avg",
+    "/state/1/exp_avg_sq",
+    "/state/10/exp_avg"
+   ],
+   "max_abs": 2.7008354663848877e-08,
+   "l2_relative": 2.2085402411912294e-07
+  },
+  "actor_weights_after_ppo": {
+   "identical": false,
+   "differing": 57,
+   "first": [
+    "/decoder.edge.bias",
+    "/decoder.edge.weight",
+    "/decoder.globe.bias",
+    "/decoder.globe.weight",
+    "/decoder.pair_context.bias"
+   ],
+   "max_abs": 1.3727025361731648e-05,
+   "l2_relative": 3.8010200211981946e-07
+  },
+  "actor_state_sha256": [
+   "f5f12b8974b197078ca88404651c63443366636e23b234fd2ea6dd48f9282faf",
+   "5e57eda33fc9bea48300c7a4c0897604c9933dca81a955ae43c585d6812a208b"
+  ],
+  "ppo_rows_equal": false,
+  "wall_minutes": [
+   46.791207953507545,
+   19.65337395048312
+  ]
+ },
+ "tests": {
+  "pytest_all_working.txt": "265 passed in 296.11s (0:04:56)",
+  "pytest_all_scratch_patched_frozen.txt": "265 passed in 300.99s (0:05:00)"
+ }
+}

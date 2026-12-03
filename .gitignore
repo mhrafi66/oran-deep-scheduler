@@ -89,3 +89,5 @@ Thumbs.db
 *.key
 credentials*
 secrets*
+# Raw run evidence (JSON dumps from smoke/resume runs) stays on CHPC scratch
+rwt_release/evidence/

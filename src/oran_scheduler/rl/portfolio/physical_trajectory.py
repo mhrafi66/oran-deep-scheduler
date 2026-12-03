@@ -27,7 +27,7 @@ from .replay import replay_native_trace
 
 NUM_CELLS = 21
 COMPONENTS = 44
-PREFIX_COUNTS = {'S': 16, 'W': 1, 'X': 16, 'P': 16, 'T': 9}
+PREFIX_COUNTS = {'R': 8, 'S': 16, 'W': 1, 'X': 16, 'P': 16, 'T': 9}
 
 
 def _tree_copy(value, device='cpu'):
@@ -49,6 +49,8 @@ def _tree_copy(value, device='cpu'):
 
 
 def _genuine(trace, architecture: str) -> torch.Tensor:
+    if architecture == 'R':
+        return trace.legal_masks[...,1:].any(dim=(1,2))
     if architecture == 'X':
         return trace.genuine_components
     if architecture == 'T':
@@ -77,6 +79,7 @@ class PortfolioRecordedDecision:
     old_components: torch.Tensor  # S/P[16], W[18], X[16], T[9]
     genuine: torch.Tensor
     dual_version: int
+    reserved_incidence: tuple = ()
 
     @classmethod
     def capture(cls, *, state: Phase4WorldState,
@@ -101,7 +104,13 @@ class PortfolioRecordedDecision:
         if physical.architecture != architecture:
             raise ValueError('Portfolio bridge architecture mismatch')
         trace = physical.native
-        if architecture == 'T':
+        if architecture == 'R':
+            from oran_scheduler.rl.phase6_r_actor import RTrace
+            if not isinstance(trace,RTrace):
+                raise TypeError('R requires native R trace')
+            components=trace.stage_logp
+            source=trace
+        elif architecture == 'T':
             if not isinstance(trace, THierarchicalTrace):
                 raise TypeError('Missing T native subset+allocator trace')
             if trace.selected_ids != tuple(u for u in obs.candidate_ids if u >= 0):
@@ -134,7 +143,7 @@ class PortfolioRecordedDecision:
             source.legal_masks.gather(-1,source.actions.long().unsqueeze(-1)).all()
         ):
             raise ValueError('Native recorded action violates legality')
-        if components.numel() != (18 if architecture == 'W' else 9 if architecture == 'T' else 16):
+        if components.numel() != (8 if architecture == 'R' else 18 if architecture == 'W' else 9 if architecture == 'T' else 16):
             raise ValueError('Incorrect number of native construction components')
         if trace.logp.ndim != 0 or not bool(torch.isfinite(trace.logp)) or not bool(
                 torch.isfinite(components).all()):
@@ -148,7 +157,9 @@ class PortfolioRecordedDecision:
             raise ValueError('Missing mandatory retry in actor shortlist')
         genuine = _genuine(trace, architecture).clone()
         if architecture == 'T':
-            n_optional = int((full.ue_valid & full.eligible).sum())
+            optional = (full.ue_valid & full.eligible).clone()
+            if retries: optional[list(retries)] = False
+            n_optional = int(optional.sum())
             k = trace.subset.k
             genuine[0] = 0 < k < n_optional
         recorded = cls(
@@ -157,6 +168,7 @@ class PortfolioRecordedDecision:
             x_aux=_tree_copy(step.x_aux),forced_retry_ues=retries,
             old_logp=_tree_copy(trace.logp),old_components=_tree_copy(components),
             genuine=_tree_copy(genuine),dual_version=state.dual_version,
+            reserved_incidence=tuple((r.ue_index,tuple(r.rbgs)) for r in state.retry_reservations),
         )
         if not bool(torch.isfinite(recorded.old_components).all()):
             raise ValueError('Recorded likelihood was corrupted')
@@ -189,6 +201,7 @@ class PortfolioPhysicalTTIRecord:
 class PortfolioPhysicalTrajectory:
     architecture: str
     records: tuple[PortfolioPhysicalTTIRecord, ...]
+    initialization_feedback: torch.Tensor | None = None
 
     @property
     def physical_feedback(self) -> torch.Tensor:
@@ -218,6 +231,7 @@ class PortfolioPhysicalTrajectoryCollector:
             raise ValueError('Choose exactly one of S/W/X/P/T per collector')
         self.architecture = architecture
         self._records: list[PortfolioPhysicalTTIRecord] = []
+        self._initialization = torch.zeros(NUM_CELLS, COMPONENTS, dtype=torch.float64)
 
     def append(self, transition, *,
                actors: Mapping[int, PortfolioRecordedDecision] | None = None) -> None:
@@ -241,6 +255,13 @@ class PortfolioPhysicalTrajectoryCollector:
         rows = []
         for cid in range(NUM_CELLS):
             c = transition.cells[cid]
+            if getattr(c, 'feedback_tti', None) not in (None, expected + 1):
+                raise ValueError('Feedback must belong to the transition-ending boundary')
+            initial = getattr(c, 'initialization_feedback', None)
+            if initial is not None:
+                if expected != 0 or len(initial) != COMPONENTS:
+                    raise ValueError('Initialization is a separate once-only event')
+                self._initialization[cid] = torch.tensor(initial, dtype=torch.float64)
             if c.tti_index != expected or len(c.costs) != COMPONENTS - 1:
                 raise ValueError('Incorrect cell TTI or 43-cost dimension')
             if c.terminated != transition.terminated:
@@ -259,4 +280,5 @@ class PortfolioPhysicalTrajectoryCollector:
             raise ValueError('Empty physical rollout')
         if require_terminal and not self._records[-1].terminated:
             raise ValueError('Cannot freeze unfinished cohort before ACK/deadline drain')
-        return PortfolioPhysicalTrajectory(self.architecture,tuple(self._records))
+        return PortfolioPhysicalTrajectory(self.architecture,tuple(self._records),
+                                           self._initialization.clone())

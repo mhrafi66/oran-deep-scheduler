@@ -1,0 +1,39 @@
+{
+  "schema": "rwt-pf-temporal-v1",
+  "architecture": "T",
+  "seed": 27111901,
+  "cohorts": 5,
+  "epochs": 4,
+  "gae_lambda": 0.95,
+  "temporal": {
+    "active_cells": 2,
+    "users": 12,
+    "prbs": 18,
+    "injection": 6,
+    "deadline": 8,
+    "ack_delay": 2,
+    "report_age": 2,
+    "report_period": 2,
+    "missing": 0.05,
+    "nmse_db": -20.0,
+    "speed_kmh": 30.0,
+    "packet_bytes": 128,
+    "arrival_probability": 0.35
+  },
+  "d1": true,
+  "d2": false,
+  "imitation_steps": 4,
+  "imitation_lr": 0.0001,
+  "imitation_weight": 1.0,
+  "teacher_value_warmstart": false,
+  "teacher": "MU-PF",
+  "curriculum": {
+    "strong_fraction": 0.8,
+    "warm_fraction": 0.1,
+    "taper_fraction": 0.2
+  },
+  "evaluation_seeds": [
+    28111907,
+    28112916
+  ]
+}

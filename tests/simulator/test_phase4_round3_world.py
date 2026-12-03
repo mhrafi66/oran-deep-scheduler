@@ -109,20 +109,23 @@ def test_delayed_ack_exact_reward_cost_components_and_closure():
     first = env.step(decision=decision(), prefix_count=8)
     assert first.reward == 0.
     assert len(first.costs) == 43
-    assert first.costs[0] == pytest.approx(.8 * 100 * 8 / 1e6)
-    assert first.costs[40] == pytest.approx(-.05 * 100 * 8 / 1e6)
+    assert first.initialization_feedback[1] == pytest.approx(.8 * 100 * 8 / 1e6)
+    assert first.costs == (0.,)*43
+    assert first.initialization_feedback[41] == pytest.approx(-.05 * 100 * 8 / 1e6)
     assert first.scheduled.scheduled_tb_count == 1
     assert first.next_state.tti_index == 1
     assert first.next_state.packets.flows[0].backlog_bytes == 100
     assert first.next_state.packets.flows[0].in_flight_unconfirmed_bytes == 100
     assert first.next_state.packets.harq[0].reserved_ranges[0].size_bytes == 100
     second = env.step(decision=decision(select=False))
-    assert second.tti_index == 1 and second.reward == 0.
+    assert second.tti_index == 1 and second.feedback_tti == 2
+    assert second.reward == pytest.approx(100 * 8 / 1e6)
+    assert second.costs[0] == pytest.approx(-100 * 8 / 1e6)
     assert env.state.tti_index == 2
     ack = env.step(decision=decision(select=False))
     assert ack.tti_index == 2
-    assert ack.reward == pytest.approx(100 * 8 / 1e6)
-    assert ack.costs[0] == pytest.approx(-100 * 8 / 1e6)
+    assert ack.reward == 0.
+    assert ack.costs[0] == 0.
     assert all(x == 0 for x in ack.costs[1:])
     final = finish(env)
     assert final.original_packet_count == 1
@@ -160,7 +163,7 @@ def test_overflow_and_excluded_ue_debt_not_erased():
     assert state.tensors.eligible[1] == 0
     assert state.tensors.ue[1, 7] > 0
     result = env.step(decision=decision(select=False))
-    assert result.costs[1] == pytest.approx(.8 * 100 * 8 / 1e6)
+    assert result.initialization_feedback[2] == pytest.approx(.8 * 100 * 8 / 1e6)
     final = finish(env)
     assert final.offered_bytes == 110
     assert final.failed_bytes == 110
@@ -317,10 +320,11 @@ def test_two_grants_and_two_acks_complete_only_once_with_exact_ranges():
     assert first.next_state.packets.flows[0].in_flight_unconfirmed_bytes == 0
     assert first.next_state.packets.flows[0].packets[0].confirmed_bytes == 60
     second = env.step(decision=decision())
-    assert second.reward == 0.  # 60/100 acknowledged, still no whole-packet credit
+    assert first.reward == 0.  # 60/100 acknowledged, still no whole-packet credit
+    assert second.reward == pytest.approx(100*8/1e6)
     assert second.scheduled.scheduled_original_payload_bytes == 40
     third = env.step(decision=decision(select=False))
-    assert third.reward == pytest.approx(100*8/1e6)
+    assert third.reward == 0.  # already credited at preceding transition ending at 2
     final = finish(env)
     assert final.timely_bytes == 100 and final.failed_bytes == 0
     ranges = [(e.start, e.end) for e in env.packet_world.events()

@@ -181,3 +181,22 @@ def test_forced_retransmission_mcs_overrides_current_predicted_sinr():
         cp.finalize_causal_whole_grant_links(
             plan=plan, outcome=actual, config=CFG,
             link_blocks_factory=fake_blocks, forced_mcs_by_candidate={9: 3})
+
+
+def test_missing_edge_raw_storage_cannot_change_any_beam_or_mcs():
+    alloc,candidate,report,h=setup_two_users()
+    a=make_plan(alloc,candidate,report,missing_edges={(0,0)})
+    report.csi_snapshot[:,0,0]*=1234j
+    report.effective_channels[:,0,0]*=-987
+    b=make_plan(alloc,candidate,report,missing_edges={(0,0)})
+    assert a.conservative_candidates==b.conservative_candidates==(0,)
+    for x,y in zip(a.bands,b.bands):
+        torch.testing.assert_close(x.precoder,y.precoder)
+        torch.testing.assert_close(x.predicted_sinr,y.predicted_sinr)
+    assert a.bands[0].predicted_sinr[...,0].eq(0).all()
+    outcome=cp.decode_frozen_plan(a,current_h_freq=h,physical_tti=1)
+    config=SimpleNamespace(num_slot_ofdm_symbols=14,mcs_table_index=2,mcs_category=0)
+    for original in (None,7):
+        links=cp.finalize_causal_whole_grant_links(plan=a,outcome=outcome,config=config,
+                    link_blocks_factory=fake_blocks,forced_mcs_by_candidate={} if original is None else {0:original})
+        assert links[0].mcs_index==(2 if original is None else original)

@@ -134,5 +134,5 @@ def test_t_rejects_wrong_shortlist_and_unsupported_architecture(fake_freezer):
         bridge_portfolio_action(architecture='T',trace=tr,**opts)
     with pytest.raises(TypeError,match='native complete'):
         bridge_portfolio_action(architecture='X',trace=tr,**opts)
-    with pytest.raises(ValueError,match='Only S/W/X/P'):
+    with pytest.raises(TypeError,match='native'):
         bridge_portfolio_action(architecture='R',trace=tr,**opts)

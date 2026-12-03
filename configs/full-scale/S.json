@@ -1,0 +1,30 @@
+{
+  "schema": "phase4-integrated-v2",
+  "architecture": "S",
+  "learner": "sampled_mpo",
+  "mode": "full-scale",
+  "seed": 20490017,
+  "active_cells": 21,
+  "packet_bytes": 64,
+  "epochs": 2,
+  "gae_lambda": 0.95,
+  "dual_interval_world_ttis": 16384,
+  "max_cohorts": 1000000,
+  "s_candidates": 32,
+  "s_batch": 32,
+  "temporal": {
+    "active_cells": 21,
+    "users": 40,
+    "prbs": 273,
+    "injection": 4096,
+    "deadline": 512,
+    "ack_delay": 16,
+    "report_age": 2,
+    "report_period": 2,
+    "missing": 0.05,
+    "nmse_db": -20.0,
+    "speed_kmh": 30.0,
+    "packet_bytes": 64,
+    "arrival_probability": 0.35
+  }
+}

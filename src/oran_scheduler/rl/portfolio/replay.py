@@ -21,7 +21,12 @@ def replay_native_trace(architecture:str,actor,observation,old_trace,*,
     inputs, old genuine trace and mandatory retry identities. Frozen behavior
     logp should come from old_trace.logp.detach(), never a new sampler.
     """
-    if architecture=='S':
+    if architecture=='R':
+        from oran_scheduler.rl.phase6_r_actor import RRelationalActor
+        if not isinstance(actor,RRelationalActor):
+            raise TypeError('R requires native R actor')
+        live=actor.rollout(observation,actions=old_trace.actions)
+    elif architecture=='S':
         if not isinstance(actor,SConditionalActor) or isinstance(actor,PCausalStudent):
             raise TypeError('S requires SConditionalActor')
         if x_aux is not None or required_retries:raise ValueError('S unexpected aux/retry input')
@@ -41,6 +46,10 @@ def replay_native_trace(architecture:str,actor,observation,old_trace,*,
              goal_actions=old_trace.goal_actions,
              bundle_actions=old_trace.bundle_actions,
              residual_actions=old_trace.actions)
+        if (live.proposals!=old_trace.proposals or not torch.equal(live.goal_masks,old_trace.goal_masks)
+                or not torch.equal(live.legal_masks,old_trace.legal_masks)
+                or not torch.equal(live.genuine_components,old_trace.genuine_components)):
+            raise ValueError('X replay changed proposal order or conditional action support')
     elif architecture=='T':
         if not isinstance(actor,TTwoLevelPrototype) or x_aux is not None:
             raise TypeError('T requires full-pool actor and no X inputs')

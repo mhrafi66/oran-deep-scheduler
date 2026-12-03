@@ -2,7 +2,7 @@ from dataclasses import dataclass
 
 import torch
 
-from sionna.phy import config as sionna_config
+from oran_scheduler.utils.physical_rng import seed_channel
 from sionna.phy.channel import GenerateOFDMChannel
 from sionna.phy.channel.tr38901 import PanelArray, UMa
 from sionna.phy.ofdm import ResourceGrid
@@ -60,8 +60,7 @@ def set_channel_seed(seed: int) -> None:
     Args:
         seed (int): Seed for channel generation.
     """
-    sionna_config.seed = seed
-    torch.manual_seed(seed)
+    seed_channel(seed)
 
 def create_sanity_arrays(
         config: ChannelConfig

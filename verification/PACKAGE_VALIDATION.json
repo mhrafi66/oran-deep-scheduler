@@ -1,0 +1,6 @@
+{
+  "patch_applies_to_original_snapshot": true,
+  "patched_source_sha256": "ff2e9ac7ea10dc3db40016d46a1ff8f2380c64c0beedb5032e695a9f58ed1872",
+  "independent_audit_verdict": "BLOCKED",
+  "full_scale_gate_rejects": true
+}

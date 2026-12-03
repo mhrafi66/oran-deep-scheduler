@@ -84,14 +84,14 @@ def test_missing_radio_rejected_not_imputed_as_valid():
         from_phase4(fullpool(),(10,))
 
 
-def test_missing_edge_blocks_tx_but_a_previous_valid_report_is_legal():
+def test_missing_edge_uses_rank_one_and_remains_legal():
     o=from_phase4(fullpool(missing=(2,)),(0,2,5))
     assert o.ranks[1].item()==1
     model=actor().eval()
     used=torch.zeros(18,10,dtype=torch.bool)
     stopped=torch.zeros(18,dtype=torch.bool)
     legal=model._legal(o,used,stopped)
-    assert not legal[0,2]  # No executable channel for this candidate/RBG.
+    assert legal[0,2] and not o.edge_valid[1,0]
     assert legal[0,1] and o.report_tti < o.tti_index
 
 

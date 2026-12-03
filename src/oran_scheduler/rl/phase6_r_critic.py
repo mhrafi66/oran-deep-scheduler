@@ -103,6 +103,7 @@ class _FullRelationalBlock(nn.Module):
         self.pair_bias=nn.Linear(4,4,bias=False)
         self.edge_bias=nn.Linear(8,4,bias=False)
         self.action_bias=nn.Linear(2,4,bias=False) if action_conditioned else None
+        self.action_pair_bias=nn.Linear(6,4,bias=False) if action_conditioned else None
 
     def forward(self, x, valid, example: RPrefixValueInput):
         p=example.full
@@ -116,6 +117,12 @@ class _FullRelationalBlock(nn.Module):
         bias[:,:USERS,:USERS]+=self.pair_bias(pair_mean).permute(2,0,1)
         edge_bias=self.edge_bias(p.edge).permute(2,0,1)
         if self.action_bias is not None:
+            joint = example.incidence[:,:,None] & example.incidence[:,None,:]
+            known = joint & pair_valid
+            mean = (p.pair*known[...,None]).sum(0)/known.sum(0).clamp_min(1)[...,None]
+            max_overlap = p.pair[...,0].masked_fill(~known,0.).amax(0)
+            action_pair = torch.cat((mean,(joint.sum(0)/18)[...,None],max_overlap[...,None]),-1)
+            bias[:,:USERS,:USERS] += self.action_pair_bias(action_pair).permute(2,0,1)
             rank=torch.where(p.ue[:,12]>=.5,1.,torch.clamp(torch.round(p.ue[:,10]*2),1.,2.))
             incidence=example.incidence.to(p.ue.dtype)
             augmented=torch.stack((incidence, incidence*rank[None,:]/2),-1)

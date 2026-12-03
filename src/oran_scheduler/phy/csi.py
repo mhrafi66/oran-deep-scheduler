@@ -120,6 +120,11 @@ class IdealSVDCSIData:
 
     csi_subcarrier_index: int
 
+    # Exact BWP geometry for reports derived from a temporal NR frame.
+    # None retains compatibility with legacy ideal-SVD callers.
+    # dataclasses.replace(..., recommended_rank=...) preserves this tag.
+    rbg_subcarrier_spans: tuple[tuple[int, int], ...] | None = None
+
 def compute_ideal_svd_csi(
     h_serving_rbg: torch.Tensor,
     rank1_rbg_score: torch.Tensor,

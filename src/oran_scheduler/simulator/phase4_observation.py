@@ -199,7 +199,7 @@ class Phase4TensorBuilder:
             if t > 0:
                 if self._prev_eligible[u] and grant.get(u, 0.) <= 0.:
                     self._eligible_streak[u] = min(128, self._eligible_streak[u] + 1)
-                else:
+                elif grant.get(u,0.) > 0.:
                     self._eligible_streak[u] = 0
             self._prev_eligible[u] = bool(can_schedule)
             avail = self._eligible_history[u]
@@ -250,7 +250,7 @@ class Phase4TensorBuilder:
                     _lb(prefix_bytes),
                     min(1., proc.attempts / 4.) if active else 0.,
                     min(1., max(0, t - (proc.feedback_ready_tti - self.feedback_delay_ttis)) / 16.) if active else 0.,
-                    float(prefix_bytes > 0),
+                    float(sum(x.eligible_unsent_bytes for x in packets[:j+1]) > 0),
                     float(pk_class == 0), float(pk_class == 1), float(pk_class == 2),
                     (j + 1) / 4,
                 ]
@@ -276,7 +276,7 @@ class Phase4TensorBuilder:
             edge_valid = radio.edge_valid.clone()
             pairs = radio.pair.clone()
             rbgs = radio.rbg.clone()
-        active = sum(bool(x) for x in valid)
+        active = len({f.ue_index for f in public.flows if f.backlog_bytes > 0})
         globally_eligible = sum(bool(x) for x in eligible)
         offered_bytes = sum(f.backlog_bytes for f in public.flows)
         glob = torch.tensor([

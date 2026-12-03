@@ -3,7 +3,7 @@ from pathlib import Path
 import matplotlib
 import torch
 from sionna.sys import HexGrid, gen_hexgrid_topology
-from sionna.phy import config as sionna_config
+from oran_scheduler.utils.physical_rng import seed_channel
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -97,8 +97,7 @@ def generate_topology(
     Returns:
         Generated topology data.
     """
-    sionna_config.seed = config.seed
-    torch.manual_seed(config.seed)
+    seed_channel(config.seed)
     
     topology = gen_hexgrid_topology(
         batch_size=config.batch_size,

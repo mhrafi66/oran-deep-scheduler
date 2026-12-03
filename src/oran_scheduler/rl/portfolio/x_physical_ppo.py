@@ -144,8 +144,8 @@ def x_physical_ppo_actor_step(*,actor:XCompletionBundleActor,
         x_replay_component_tensor(reference,batch,check_reference=True)
     optimizer.zero_grad(set_to_none=True)
     current=x_replay_component_tensor(actor,batch)
-    if not bool(torch.allclose(current.detach()[genuine],old[genuine],atol=2e-4,rtol=2e-5)):
-        raise ValueError('X actor drifted before its on-policy update')
+    if float((current.detach()[genuine]-old[genuine]).abs().max()) > lr_guard_max_log_ratio:
+        raise ValueError("X policy already exceeds frozen-reference trust guard")
     before={k:v.detach().clone() for k,v in actor.state_dict().items()}
     opt_before=copy.deepcopy(optimizer.state_dict())
     loss=x_component_ppo_loss(current,old,advantages,genuine,

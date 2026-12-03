@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from types import MappingProxyType
+from contextlib import nullcontext
 from typing import Any, Mapping, Sequence
 
 import torch
@@ -54,9 +55,12 @@ class JointWorldTransition:
 
 
 class Phase4JointWorld:
-    def __init__(self, cells: Mapping[int, LocalCell], *, align_grant_re: bool = False):
+    def __init__(self, cells: Mapping[int, LocalCell], *, align_grant_re: bool = False, link_rng=None):
         self.align_grant_re = align_grant_re
+        self.link_rng = link_rng
         self.post_decode_observer = None
+        self._prefix_decoder = None
+        self.public_grant_observer = None
         if not cells or set(cells) != set(range(len(cells))):
             raise ValueError('Provide one local scheduler for every contiguous physical cell index')
         for cid, spec in cells.items():
@@ -173,7 +177,7 @@ class Phase4JointWorld:
                             raise ValueError('A physical UE cannot be scheduled by multiple cells in one TTI')
         # The only read of true current H occurs *after* collecting every
         # local actor action and its report-based frozen beam.
-        received = decode_coupled_frozen_plans(
+        received = (self._prefix_decoder or decode_coupled_frozen_plans)(
             transmissions=transmissions, current_h_freq=current_h_freq,
             physical_tti=t,
         )
@@ -189,17 +193,27 @@ class Phase4JointWorld:
                 if retry.ue_index in decision.queue_ue_by_candidate:
                     candidate = decision.queue_ue_by_candidate.index(retry.ue_index)
                     forced[candidate] = retry.mcs_index
-            links[cid] = finalize_causal_whole_grant_links(
-                plan=tx, outcome=received[cid],
-                config=self.cells[cid].link_adaptation_config,
-                forced_mcs_by_candidate=forced,
-                **({'grant_data_re_per_prb': self.cells[cid].world.grants.region.data_re_per_prb}
-                   if self.align_grant_re else {}),
-            )
+            with self.link_rng(cid, t) if self.link_rng is not None else nullcontext():
+                links[cid] = finalize_causal_whole_grant_links(
+                    plan=tx, outcome=received[cid],
+                    config=self.cells[cid].link_adaptation_config,
+                    forced_mcs_by_candidate=forced,
+                    **({'grant_data_re_per_prb': self.cells[cid].world.grants.region.data_re_per_prb}
+                       if self.align_grant_re else {}),
+                )
         if self.post_decode_observer is not None:
             for cid, tx in transmissions.items():
                 if isinstance(tx, FrozenTransmitPlan):
                     self.post_decode_observer(cid, tx, received[cid], links[cid], self.cells[cid].world.state.retry_reservations)
+        if self.public_grant_observer is not None:
+            # Transmitter-known grant headers only. SINR and actual error
+            # probabilities are receiver-side quantities and do not enter P.
+            headers={c:{k:(v.candidate_index, v.assigned_rbgs, v.mcs_index, v.num_layers)
+                        for k,v in cell_links.items()} for c,cell_links in links.items()}
+            self.public_grant_observer(t,headers)
+        return self._commit_links(t,cells,order,decisions,arr,counts,links)
+
+    def _commit_links(self,t,cells,order,decisions,arr,counts,links):
         # Pre-computed from one shared H, these links cannot depend on the
         # sequential packet-world commit order. Never expose partial results.
         original = {cid: self.cells[cid].world.link_provider for cid in cells}

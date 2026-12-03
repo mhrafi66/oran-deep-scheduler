@@ -1,8 +1,7 @@
 """T: exact k-subset conditional Bernoulli distribution (T1--T4).
 
 No Gumbel-top-k and no Plackett-Luce substitution; normalization uses
-log-space elementary symmetric sums. Selector-to-R allocation integration
-and full-pool E64 sharing remain separate engineering tasks.
+log-space elementary symmetric sums. The selector and downstream allocator share one full-pool E64 pass.
 """
 from dataclasses import dataclass
 import torch
@@ -110,21 +109,23 @@ def subset_kl(old_logits,new_logits,eligible,k):
 
 
 class TShortlistScores(nn.Module):
-    """Causal 40-UE selector scoring head; incomplete until shared E64-59 integration."""
+    """One shared full-pool E64 and 128->32->1 equivariant selector."""
     def __init__(self):
         super().__init__()
-        self.ue=nn.Sequential(nn.Linear(16,64),nn.SiLU(),nn.Linear(64,64),nn.SiLU())
-        self.global_features=nn.Linear(12,64)
+        from oran_scheduler.rl.phase6_r_actor import REncoderE64
+        self.encoder = REncoderE64()
         self.score=nn.Sequential(nn.Linear(128,32),nn.SiLU(),nn.Linear(32,1))
 
-    def forward(self,full):
+    def encode_and_score(self, full):
         full.require_radio()
-        if full.ue.shape!=(40,16) or full.ue_valid.shape!=(40,):
-            raise ValueError('T requires complete 40 UE pool')
-        emb=self.ue(full.ue)
-        good=full.ue_valid
-        context=(emb*good[:,None]).sum(0)/good.sum().clamp_min(1) + self.global_features(full.global_features)
-        return self.score(torch.cat((emb,context[None,:].expand_as(emb)),dim=-1)).squeeze(-1)
+        if full.ue.shape != (40,16):
+            raise ValueError('T requires full admitted pool')
+        ue, rb, context = self.encoder(full)
+        logits = self.score(torch.cat((ue,context.expand_as(ue)), -1)).squeeze(-1)
+        return logits, (ue, rb, context)
+
+    def forward(self,full):
+        return self.encode_and_score(full)[0]
 
 @dataclass(frozen=True)
 class THierarchicalTrace:
@@ -135,17 +136,18 @@ class THierarchicalTrace:
 
 
 class TTwoLevelPrototype(nn.Module):
-    """Functional T shortlist -> R allocator baseline, NOT frozen T E64 sharing.
+    """Exact T subset -> R decoder with one shared full-pool E64 pass.
 
-    This demonstrates exact end-to-end conditional subset*allocation likelihood
-    and stable selected-ID mapping without changing the 40-UE service ledger.
-    The final Phase-IV T must replace the double encoder with shared E64-59.
+    Historical class name is retained for imports. Checkpoints from the old
+    two-encoder prototype are intentionally incompatible (strict loading).
     """
     def __init__(self):
         super().__init__()
         from oran_scheduler.rl.phase6_r_actor import RRelationalActor
         self.selector=TShortlistScores()
         self.allocator=RRelationalActor()
+        # Decoder-only path: avoid unused second encoder and optimizer state.
+        del self.allocator.encoder
 
     def forward(self,full,*,greedy=False,subset=None,allocation_actions=None,
                 generator=None,required_retries=()):
@@ -155,7 +157,7 @@ class TTwoLevelPrototype(nn.Module):
         if len(retries)!=len(set(retries)) or len(retries)>10 or any(
                 not 0<=u<40 or not bool(full.ue_valid[u]) for u in retries):
             raise ValueError('T required HARQ retries must be distinct admitted UE IDs')
-        logits=self.selector(full)
+        logits, cache = self.selector.encode_and_score(full)
         forced=torch.zeros(40,dtype=torch.bool,device=logits.device)
         if retries:
             forced=torch.zeros_like(forced).scatter(0,torch.as_tensor(retries,device=logits.device),True)
@@ -169,5 +171,8 @@ class TTwoLevelPrototype(nn.Module):
         combined=forced|chosen_optional.chosen
         indices=tuple(int(i) for i in torch.where(combined)[0].tolist())
         gathered=from_phase4(full,indices)
-        alloc=self.allocator.rollout(gathered,actions=allocation_actions,greedy=greedy,generator=generator)
+        ix=torch.tensor([max(u,0) for u in gathered.candidate_ids],device=logits.device)
+        selected_ue=cache[0].index_select(0,ix)*gathered.ue_valid[:,None]
+        alloc=self.allocator.rollout(gathered,actions=allocation_actions,greedy=greedy,
+                                    generator=generator,encoded_cache=(selected_ue,cache[1],cache[2]))
         return THierarchicalTrace(chosen_optional,alloc,chosen_optional.logp+alloc.logp,indices)

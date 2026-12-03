@@ -108,7 +108,7 @@ def s_mpo_objectives(candidate_q_twins:torch.Tensor,replayed_logps:torch.Tensor,
         raise ValueError('MPO trace/Q/KL batch mismatch')
     if eta.numel()!=1 or alpha.numel()!=1 or bool(eta.detach()<=0) or bool(alpha.detach()<0):
         raise ValueError('MPO requires eta>0 and alpha>=0')
-    if not 0<e_budget and 0<kl_budget:raise ValueError('Positive MPO budgets required')
+    if not (math.isfinite(e_budget) and math.isfinite(kl_budget) and e_budget>0 and kl_budget>0):raise ValueError('Positive MPO budgets required')
     q=candidate_q_twins.detach().amin(-1)
     weights=torch.softmax(q/eta.detach(),dim=-1).detach()
     logmeanexp=torch.logsumexp(q/eta,dim=1)-math.log(n)
@@ -182,7 +182,9 @@ def x_component_ppo_loss(new_components:torch.Tensor,old_components:torch.Tensor
         raise ValueError('X requires aligned [T,C,16] logp, A, and genuine flags')
     if not 0<clip<1 or physical_ttis<1 or physical_ttis!=new_components.shape[0]:
         raise ValueError('Invalid X physical-time divisor or clip')
-    diff=(new_components-old_components.detach()).clamp(-30.,30.)
+    diff=new_components-old_components.detach()
+    if bool((diff[genuine].abs()>30).any()):
+        raise FloatingPointError('Extreme PPO policy drift; reject update, do not clamp log ratios')
     ratio=diff.exp(); a=scalar_advantages.detach()
     surrogate=torch.minimum(ratio*a,ratio.clamp(1-clip,1+clip)*a)
     loss=-(surrogate*genuine).sum()/physical_ttis
@@ -216,7 +218,10 @@ def t_hierarchical_ppo_loss(selector_new_logp:torch.Tensor,selector_old_logp:tor
     if physical_ttis!=selector_new_logp.shape[0] or physical_ttis<=0 or not 0<clip<1:
         raise ValueError('Invalid physical divisor or clip')
     def surrogate(current,previous,a):
-        r=(current-previous.detach()).clamp(-30,30).exp()
+        delta=current-previous.detach()
+        if bool((delta.abs()>30).any()):
+            raise FloatingPointError('Extreme hierarchical PPO policy drift')
+        r=delta.exp()
         return torch.minimum(r*a.detach(),r.clamp(1-clip,1+clip)*a.detach())
     # All cells make a subset decision, even when k=0 or 10 is deterministic:
     # its exact logp is then zero, so the score-gradient is zero.

@@ -122,7 +122,7 @@ def _whole_world_replay_and_reference_kl(
         cell_lps = []
         cell_kls = []
         for cid, snap in sorted(record.actors.items()):
-            if snap.architecture != 'W' or snap.observation.tti_index != t:
+            if snap.architecture != 'W' or snap.observation.tti_index != record.tti_index:
                 raise ValueError('Recorded W action/physical TTI mismatch')
             if batch.dual_version is not None and snap.dual_version != batch.dual_version:
                 raise ValueError('W frozen dual versions differ')
@@ -156,7 +156,7 @@ def _whole_world_replay_and_reference_kl(
         # The documented W M-step budget is ~0.02 nats PER CELL complete
         # trace, not per 21-cell concatenated schedule. Only cells where the
         # actor actually ran contribute to this policy KL denominator.
-        kl_world.append(torch.stack(cell_kls).mean())
+        kl_world.append(torch.stack(cell_kls).sum())
     return torch.stack(new_world_lps), torch.stack(kl_world)
 
 

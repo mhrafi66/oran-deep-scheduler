@@ -1,0 +1,133 @@
+arm,arch,scope,item,seconds,calls
+baseline_graph_teacher,R,warm cohort 0 (production Pilot.cohort),actor_update,977.3260998569895,1
+baseline_graph_teacher,R,warm cohort 0 (production Pilot.cohort),capture_io_excluded,5.294708345551044,0
+baseline_graph_teacher,R,warm cohort 0 (production Pilot.cohort),collect[actor],195.79826563806273,1
+baseline_graph_teacher,R,warm cohort 0 (production Pilot.cohort),collect[teacher],783.5303008500487,4
+baseline_graph_teacher,R,warm cohort 0 (production Pilot.cohort),fit_prefix_values[actor],855.6200461208355,1
+baseline_graph_teacher,R,warm cohort 0 (production Pilot.cohort),fit_prefix_values[teacher],545.8527945277747,4
+baseline_graph_teacher,R,warm cohort 0 (production Pilot.cohort),freeze_prefix_batch[actor],80.40743521112017,1
+baseline_graph_teacher,R,warm cohort 0 (production Pilot.cohort),freeze_prefix_batch[teacher],207.0160745109897,4
+baseline_graph_teacher,R,warm cohort 0 (production Pilot.cohort),imitate,91.07212615781464,4
+baseline_graph_teacher,R,warm cohort 0 (production Pilot.cohort),pilot_init,0.8738844750914723,0
+baseline_graph_teacher,R,warm cohort 0 (production Pilot.cohort),preference_probe,7.081928153987974,2
+baseline_graph_teacher,R,warm cohort 0 (production Pilot.cohort),prefix_ppo_epochs,40.136574652045965,1
+baseline_graph_teacher,R,warm cohort 0 (production Pilot.cohort),teacher_actions[teacher],56.316785492235795,64
+baseline_graph_teacher,R,warm cohort 0 (production Pilot.cohort),teacher_values(warmstart),757.1143137589097,4
+baseline_graph_teacher,R,warm cohort 0 (production Pilot.cohort),world.policy_step(PHY+packets+actor),911.3610436727758,80
+baseline_graph_teacher,R,warm cohort 0,COHORT_WALL,2807.472477210453,1
+baseline_graph_teacher,R,warm cohort 0,peak_gpu_MiB,1305.8212890625,
+baseline_graph_teacher,R,warm cohort 0,peak_rss_GB,2.536285400390625,
+optimized_shared_critic_cir_cache,R,warm cohort 0 (production Pilot.cohort),actor_update,95.38131166715175,1
+optimized_shared_critic_cir_cache,R,warm cohort 0 (production Pilot.cohort),capture_io_excluded,0.0,0
+optimized_shared_critic_cir_cache,R,warm cohort 0 (production Pilot.cohort),collect[actor],180.0379384420812,1
+optimized_shared_critic_cir_cache,R,warm cohort 0 (production Pilot.cohort),collect[teacher],750.440927155083,4
+optimized_shared_critic_cir_cache,R,warm cohort 0 (production Pilot.cohort),fit_prefix_values[actor],49.852471651975065,1
+optimized_shared_critic_cir_cache,R,warm cohort 0 (production Pilot.cohort),fit_prefix_values[teacher],37.4731242551934,4
+optimized_shared_critic_cir_cache,R,warm cohort 0 (production Pilot.cohort),freeze_prefix_batch[actor],4.945484075928107,1
+optimized_shared_critic_cir_cache,R,warm cohort 0 (production Pilot.cohort),freeze_prefix_batch[teacher],15.1183846287895,4
+optimized_shared_critic_cir_cache,R,warm cohort 0 (production Pilot.cohort),imitate,92.68827533605509,4
+optimized_shared_critic_cir_cache,R,warm cohort 0 (production Pilot.cohort),pilot_init,0.967607919126749,0
+optimized_shared_critic_cir_cache,R,warm cohort 0 (production Pilot.cohort),preference_probe,7.1901930121239275,2
+optimized_shared_critic_cir_cache,R,warm cohort 0 (production Pilot.cohort),prefix_ppo_epochs,40.55220787413418,1
+optimized_shared_critic_cir_cache,R,warm cohort 0 (production Pilot.cohort),teacher_actions[teacher],56.481274214340374,64
+optimized_shared_critic_cir_cache,R,warm cohort 0 (production Pilot.cohort),teacher_values(warmstart),52.662581918993965,4
+optimized_shared_critic_cir_cache,R,warm cohort 0 (production Pilot.cohort),world.policy_step(PHY+packets+actor),862.5757105180528,80
+optimized_shared_critic_cir_cache,R,warm cohort 0,COHORT_WALL,1179.2024370289873,1
+optimized_shared_critic_cir_cache,R,warm cohort 0,peak_gpu_MiB,10260.61376953125,
+optimized_shared_critic_cir_cache,R,warm cohort 0,peak_rss_GB,2.5317726135253906,
+reference,R,"critic replay (freeze_prefix, actor phase, real capture)",seconds,77.66635987884365,1
+reference,R,critic replay (freeze),peak_gpu_MiB,46.8427734375,
+reference#control,R,"critic replay (freeze_prefix, actor phase, real capture)",seconds,77.02344457502477,1
+reference#control,R,critic replay (freeze),peak_gpu_MiB,46.8427734375,
+exact,R,"critic replay (freeze_prefix, actor phase, real capture)",seconds,4.785416655940935,1
+exact,R,critic replay (freeze),peak_gpu_MiB,226.236328125,
+reference,R,"critic replay (fit_prefix, actor phase, real capture)",seconds,811.2938385710586,1
+reference,R,critic replay (fit),peak_gpu_MiB,113.34814453125,
+reference#control,R,"critic replay (fit_prefix, actor phase, real capture)",seconds,813.7867922980804,1
+reference#control,R,critic replay (fit),peak_gpu_MiB,117.24267578125,
+shared,R,"critic replay (fit_prefix, actor phase, real capture)",seconds,48.8381507769227,1
+shared,R,critic replay (fit),peak_gpu_MiB,522.37451171875,
+exact,R,"critic replay (fit_prefix, actor phase, real capture)",seconds,791.643809458008,1
+exact,R,critic replay (fit),peak_gpu_MiB,278.79638671875,
+reference,T,"critic replay (freeze_prefix, actor phase, real capture)",seconds,81.02194974687882,1
+reference,T,critic replay (freeze),peak_gpu_MiB,46.89404296875,
+reference#control,T,"critic replay (freeze_prefix, actor phase, real capture)",seconds,80.67975923395716,1
+reference#control,T,critic replay (freeze),peak_gpu_MiB,46.89404296875,
+exact,T,"critic replay (freeze_prefix, actor phase, real capture)",seconds,5.296509464038536,1
+exact,T,critic replay (freeze),peak_gpu_MiB,230.0869140625,
+reference,T,"critic replay (fit_prefix, actor phase, real capture)",seconds,859.5737629248761,1
+reference,T,critic replay (fit),peak_gpu_MiB,111.41796875,
+shared,T,"critic replay (fit_prefix, actor phase, real capture)",seconds,55.07766862702556,1
+shared,T,critic replay (fit),peak_gpu_MiB,556.568359375,
+cir_cache_12,R,PHY world.policy_step TTI 0,actor_forward,0.34335427661426365,15
+cir_cache_12,R,PHY world.policy_step TTI 0,cir_generate,4.339274095604196,150
+cir_cache_12,R,PHY world.policy_step TTI 0,ChannelSlice.read(decode-side),4.515065005747601,250
+cir_cache_12,R,PHY world.policy_step TTI 0,cir_hit,0.006856096209958196,
+cir_cache_12,R,PHY world.policy_step TTI 0,publish(CSI report),0.00011903280392289162,15
+cir_cache_12,R,PHY world.policy_step TTI 0,TTI_WALL,7.181563025107607,
+cir_cache_12,R,PHY world.policy_step TTI 1,actor_forward,0.1988213735166937,15
+cir_cache_12,R,PHY world.policy_step TTI 1,cir_generate,15.841720175929368,722
+cir_cache_12,R,PHY world.policy_step TTI 1,ChannelSlice.read(decode-side),3.484885983169079,248
+cir_cache_12,R,PHY world.policy_step TTI 1,cir_hit,0.006734865950420499,
+cir_cache_12,R,PHY world.policy_step TTI 1,publish(CSI report),17.896140216849744,15
+cir_cache_12,R,PHY world.policy_step TTI 1,TTI_WALL,23.84001579019241,
+cir_cache_12,R,PHY world.policy_step TTI 2,actor_forward,0.1871146683115512,15
+cir_cache_12,R,PHY world.policy_step TTI 2,cir_generate,3.037857502931729,138
+cir_cache_12,R,PHY world.policy_step TTI 2,ChannelSlice.read(decode-side),3.1572574698366225,265
+cir_cache_12,R,PHY world.policy_step TTI 2,cir_hit,0.004295756109058857,
+cir_cache_12,R,PHY world.policy_step TTI 2,publish(CSI report),0.0001122660469263792,15
+cir_cache_12,R,PHY world.policy_step TTI 2,TTI_WALL,5.555308519862592,
+cir_cache_12,R,PHY world.policy_step TTI 3,actor_forward,0.18764670612290502,15
+cir_cache_12,R,PHY world.policy_step TTI 3,cir_generate,15.791569993831217,717
+cir_cache_12,R,PHY world.policy_step TTI 3,ChannelSlice.read(decode-side),3.206977554829791,266
+cir_cache_12,R,PHY world.policy_step TTI 3,cir_hit,0.004426708212122321,
+cir_cache_12,R,PHY world.policy_step TTI 3,publish(CSI report),18.151856404962018,15
+cir_cache_12,R,PHY world.policy_step TTI 3,TTI_WALL,23.760603470960632,
+cir_cache_12,R,PHY world.policy_step TTI 4,actor_forward,0.19684356171637774,15
+cir_cache_12,R,PHY world.policy_step TTI 4,cir_generate,3.3175567106809467,150
+cir_cache_12,R,PHY world.policy_step TTI 4,ChannelSlice.read(decode-side),3.4739428679458797,258
+cir_cache_12,R,PHY world.policy_step TTI 4,cir_hit,0.005754644982516766,
+cir_cache_12,R,PHY world.policy_step TTI 4,publish(CSI report),0.00011366186663508415,15
+cir_cache_12,R,PHY world.policy_step TTI 4,TTI_WALL,5.888298542937264,
+cir_cache_12,R,PHY world.policy_step TTI 5,actor_forward,0.19587988476268947,15
+cir_cache_12,R,PHY world.policy_step TTI 5,cir_generate,15.70967602939345,714
+cir_cache_12,R,PHY world.policy_step TTI 5,ChannelSlice.read(decode-side),3.462367439875379,246
+cir_cache_12,R,PHY world.policy_step TTI 5,cir_hit,0.005587111227214336,
+cir_cache_12,R,PHY world.policy_step TTI 5,publish(CSI report),17.738245754968375,15
+cir_cache_12,R,PHY world.policy_step TTI 5,TTI_WALL,23.52412481792271,
+cir_cache_2400,R,PHY world.policy_step TTI 0,actor_forward,0.32221772451885045,15
+cir_cache_2400,R,PHY world.policy_step TTI 0,cir_generate,4.4006635919213295,150
+cir_cache_2400,R,PHY world.policy_step TTI 0,ChannelSlice.read(decode-side),4.574718376388773,250
+cir_cache_2400,R,PHY world.policy_step TTI 0,cir_hit,0.006571609061211348,
+cir_cache_2400,R,PHY world.policy_step TTI 0,publish(CSI report),0.00011515547521412373,15
+cir_cache_2400,R,PHY world.policy_step TTI 0,TTI_WALL,7.181789141148329,
+cir_cache_2400,R,PHY world.policy_step TTI 1,actor_forward,0.19643682474270463,15
+cir_cache_2400,R,PHY world.policy_step TTI 1,cir_generate,12.518923176219687,578
+cir_cache_2400,R,PHY world.policy_step TTI 1,ChannelSlice.read(decode-side),3.4446981644723564,248
+cir_cache_2400,R,PHY world.policy_step TTI 1,cir_hit,0.007206300972029567,
+cir_cache_2400,R,PHY world.policy_step TTI 1,publish(CSI report),14.652016643201932,15
+cir_cache_2400,R,PHY world.policy_step TTI 1,TTI_WALL,20.51585083291866,
+cir_cache_2400,R,PHY world.policy_step TTI 2,actor_forward,0.18775736773386598,15
+cir_cache_2400,R,PHY world.policy_step TTI 2,cir_generate,3.0110705154947937,138
+cir_cache_2400,R,PHY world.policy_step TTI 2,ChannelSlice.read(decode-side),3.1292612147517502,265
+cir_cache_2400,R,PHY world.policy_step TTI 2,cir_hit,0.0041246614418923855,
+cir_cache_2400,R,PHY world.policy_step TTI 2,publish(CSI report),0.0001136076170951128,15
+cir_cache_2400,R,PHY world.policy_step TTI 2,TTI_WALL,5.48109573405236,
+cir_cache_2400,R,PHY world.policy_step TTI 3,actor_forward,0.18759173853322864,15
+cir_cache_2400,R,PHY world.policy_step TTI 3,cir_generate,12.657378562958911,582
+cir_cache_2400,R,PHY world.policy_step TTI 3,ChannelSlice.read(decode-side),3.160659003769979,266
+cir_cache_2400,R,PHY world.policy_step TTI 3,cir_hit,0.005122333066537976,
+cir_cache_2400,R,PHY world.policy_step TTI 3,publish(CSI report),15.050939734792337,15
+cir_cache_2400,R,PHY world.policy_step TTI 3,TTI_WALL,20.587015149882063,
+cir_cache_2400,R,PHY world.policy_step TTI 4,actor_forward,0.1960890251211822,15
+cir_cache_2400,R,PHY world.policy_step TTI 4,cir_generate,3.2769053063821048,150
+cir_cache_2400,R,PHY world.policy_step TTI 4,ChannelSlice.read(decode-side),3.432132729329169,258
+cir_cache_2400,R,PHY world.policy_step TTI 4,cir_hit,0.005560681456699967,
+cir_cache_2400,R,PHY world.policy_step TTI 4,publish(CSI report),0.000109419459477067,15
+cir_cache_2400,R,PHY world.policy_step TTI 4,TTI_WALL,5.809525608085096,
+cir_cache_2400,R,PHY world.policy_step TTI 5,actor_forward,0.1963760273065418,15
+cir_cache_2400,R,PHY world.policy_step TTI 5,cir_generate,12.328188006067649,569
+cir_cache_2400,R,PHY world.policy_step TTI 5,ChannelSlice.read(decode-side),3.4312062026001513,246
+cir_cache_2400,R,PHY world.policy_step TTI 5,cir_hit,0.006367105059325695,
+cir_cache_2400,R,PHY world.policy_step TTI 5,publish(CSI report),14.394187702797353,15
+cir_cache_2400,R,PHY world.policy_step TTI 5,TTI_WALL,20.12023221515119,

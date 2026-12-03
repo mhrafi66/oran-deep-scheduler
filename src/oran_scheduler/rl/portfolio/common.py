@@ -3,7 +3,7 @@
 Action score tensors in this package are TRAINING TRACE probabilities. They are
 not the marginalized probabilities of a PHY allocation after HARQ reservation.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import torch
 from torch.nn import functional as F
 from oran_scheduler.schedulers.allocation import CellAllocation, validate_cell_allocation
@@ -19,6 +19,7 @@ class PortfolioTrace:
     actions: torch.Tensor
     legal_masks: torch.Tensor
     component_logps: torch.Tensor
+    categorical_logits: torch.Tensor | None = field(default=None, kw_only=True)
 
 
 def masked_choice(logits, legal, action=None, *, greedy=False, generator=None):
@@ -69,7 +70,10 @@ def portfolio_ppo_loss(current_logp, old_logp, advantage, mask, *, clip=.1):
     """Per genuine augmented-state action; caller owns global world-TTI divisor."""
     if current_logp.shape != old_logp.shape or current_logp.shape != advantage.shape or mask.shape != advantage.shape:
         raise ValueError('PPO shapes mismatch')
-    ratio = torch.exp((current_logp-old_logp.detach()).clamp(-30,30))
+    delta = current_logp-old_logp.detach()
+    if not bool(torch.isfinite(delta).all()) or bool((delta[mask].abs()>30).any()):
+        raise FloatingPointError('Extreme/nonfinite PPO policy drift')
+    ratio = torch.exp(delta)
     a = advantage.detach()
     return -(torch.minimum(ratio*a, ratio.clamp(1-clip,1+clip)*a)*mask).sum()
 

@@ -5,6 +5,7 @@ This module does NOT grant packet completion rewards for proposed capacity.
 A complete X actor still requires the goal+bundle+residual prefix critic/GAE.
 """
 from dataclasses import dataclass
+import math
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -68,13 +69,34 @@ class XGoalBundleHead(nn.Module):
         self.goal_embed=nn.Sequential(nn.Linear(104,64),nn.SiLU())
         self.goal_score=nn.Linear(64,1)
         self.goal_stop=nn.Parameter(torch.zeros(()))
+        self.goal_stop_embedding=nn.Parameter(torch.zeros(64))
+        self.register_buffer('legacy_goal_scores',torch.tensor(False))
+        self.global_context=nn.Linear(64,64)
+        self.allocation_context=nn.Linear(4,64)
+        self.goal_projection=nn.Linear(104,32)
         self.bundle_score=nn.Sequential(nn.Linear(168,64),nn.SiLU(),nn.Linear(64,1))
         self.bundle_skip=nn.Parameter(torch.zeros(()))
+
+    def _load_from_state_dict(self,state_dict,prefix,*args):
+        # Historical checkpoints stored only a scalar STOP logit. Preserve the
+        # complete historical head, including its candidate activation order.
+        embedding=prefix+'goal_stop_embedding'
+        legacy=prefix+'legacy_goal_scores'
+        if embedding not in state_dict and legacy not in state_dict and prefix+'goal_stop' in state_dict:
+            state_dict=dict(state_dict)
+            state_dict[embedding]=torch.zeros_like(self.goal_stop_embedding)
+            state_dict[legacy]=torch.ones_like(self.legacy_goal_scores)
+        super()._load_from_state_dict(state_dict,prefix,*args)
+
+    def goal_logits(self,input_goal,context):
+        raw=self.goal_score(F.silu(self.goal_embed[0](input_goal)+context)).flatten()
+        stop=self.goal_score(F.silu(self.goal_stop_embedding+context)).reshape(())+self.goal_stop
+        return torch.cat((stop.reshape(1),raw))
 
     @staticmethod
     def goal_masks(obs,targeted,raw_prefix_bytes):
         packet_valid=obs.packet_valid & obs.ue_valid[:,None] & obs.eligible[:,None]
-        exists=(obs.rbg[:,2]>.5)[None,:]&obs.edge_valid
+        exists=(obs.rbg[:,2]>.5)[None,:]&obs.ue_valid[:,None]
         if raw_prefix_bytes.shape!=(10,4) or not bool(torch.isfinite(raw_prefix_bytes).all()) or bool((raw_prefix_bytes<0).any()):
             raise ValueError('X requires exact public EDF prefix demand [10,4] in BYTES')
         legal=packet_valid & (raw_prefix_bytes>0)
@@ -91,14 +113,25 @@ class XGoalBundleHead(nn.Module):
         ue,rb,ctx=self.encoder(obs) if cache is None else cache
         packets=self.packet(obs.packet)
         # Eight per-goal causal features from current packet/UE tensors.
-        goal_feat=torch.stack((obs.packet[:,:,0],obs.packet[:,:,1],obs.packet[:,:,4],
-            obs.packet[:,:,6],obs.packet[:,:,8],obs.ue[:,7,None].expand(-1,4),
+        scale=math.log1p(2**20)
+        lb=lambda x: torch.log1p(x.clamp_min(0)).clamp_max(scale)/scale
+        original=torch.expm1(obs.packet[:,:,0]*scale)*obs.packet_valid
+        slack=obs.packet[:,:,4].masked_fill(~obs.packet_valid,1.).cummin(1).values
+        goal_feat=torch.stack((lb(raw_prefix_bytes),obs.packet[:,:,6],slack,
+            lb(original.cumsum(1)),obs.packet[:,:,8].cummax(1).values,
+            obs.ue[:,7,None].expand(-1,4),
             torch.arange(1,5,device=ue.device,dtype=ue.dtype)[None,:].expand(10,-1)/4,
-            obs.packet[:,:,9]),dim=-1)
+            (raw_prefix_bytes>0).to(ue.dtype)),dim=-1)
+        summary=torch.stack((used.float().sum()/(18*8),used.any(1).float().mean(),
+                              targeted.float().mean(),(used*obs.ranks[None]).sum()/(18*16)))
+        allocation_context=self.allocation_context(summary)
         input_goal=torch.cat((ue[:,None,:].expand(-1,4,-1),packets,goal_feat),dim=-1)
-        goal_ctx=self.goal_embed(input_goal)
-        raw=self.goal_score(F.silu(goal_ctx+ctx[None,None,:])).flatten()
-        logits=torch.cat((self.goal_stop.reshape(1),raw))
+        if bool(self.legacy_goal_scores):
+            # Preserve the addition order of the deployed floating-point graph.
+            raw=self.goal_score(F.silu(self.goal_embed(input_goal)+self.global_context(ctx)[None,None,:]+allocation_context)).flatten()
+            logits=torch.cat((self.goal_stop.reshape(1),raw))
+        else:
+            logits=self.goal_logits(input_goal,self.global_context(ctx)+allocation_context)
         goal_legal=self.goal_masks(obs,targeted,raw_prefix_bytes)
         if goal_legal_override is not None:
             if goal_legal_override.shape!=(10,4) or goal_legal_override.dtype!=torch.bool:
@@ -114,11 +147,11 @@ class XGoalBundleHead(nn.Module):
             return XGoalBundleChoice(choice,None,zero,goal_lp,goal_e,(),goal_lp,goal_lp.new_zeros(()),goal_e,goal_e.new_zeros(()))
         u=(int(choice)-1)//4; d=(int(choice)-1)%4
         streams=(used*obs.ranks[None,:]).sum(-1)
-        free=(obs.rbg[:,2]>.5)&obs.edge_valid[u]&(~used[:,u])&(used.sum(-1)<8)&((streams+obs.ranks[u])<=16)
+        free=(obs.rbg[:,2]>.5)&(~used[:,u])&(used.sum(-1)<8)&((streams+obs.ranks[u])<=16)
         # Caller provides nonprivileged nominal PHY bytes and exact public EDF demand.
         nominal=nominal_bytes[u]
         age=obs.edge[u,:,2].clamp_min(0)*32
-        error=obs.edge[u,:,3].clamp(0,1)
+        error=torch.where(obs.edge_valid[u],obs.edge[u,:,3].clamp(0,1),1.)
         # Max reported partner overlap, masking invalid pair reports.
         pair_valid=obs.pair[:,u,:,2]>.5
         partners=(used.to(obs.pair.dtype)*obs.pair[:,u,:,0]*pair_valid).amax(-1)
@@ -129,16 +162,16 @@ class XGoalBundleHead(nn.Module):
         scores=[self.bundle_skip]
         for incidence in options[1:]:
             select=rb[incidence].mean(0)
-            g=goal_ctx[u,d]
-            feats=torch.stack((incidence.float().sum()/18,nominal[incidence].sum(),
-                               nominal[incidence].sum()/(demand+1e-6),
+            g=self.goal_projection(input_goal[u,d])
+            feats=torch.stack((incidence.float().sum()/18,lb(nominal[incidence].sum()),
+                               (nominal[incidence].sum()/(demand+1e-6)).clamp(0,2)/2,
                                age[incidence].max()/32,error[incidence].mean(),
                                partners[incidence].max(),
                                (16.-(used*obs.ranks).sum(-1).float()[incidence].mean())/16,
                                (incidence.nonzero().max()-incidence.nonzero().min()).float()/18))
-            inp=torch.cat((select,ue[u],g[:32],feats),dim=0)
+            inp=torch.cat((select,ue[u],g,feats),dim=0)
             assert inp.shape==(168,)
-            scores.append(self.bundle_score(inp).squeeze())
+            scores.append(self.bundle_score[2](F.silu(self.bundle_score[0](inp)+allocation_context)).squeeze())
         bs=torch.stack(scores)
         bi,blp,be=masked_choice(bs,torch.ones_like(bs,dtype=torch.bool),bundle,
                                 greedy=greedy,generator=generator)

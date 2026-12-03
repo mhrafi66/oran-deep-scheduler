@@ -167,3 +167,20 @@ def test_all_21_simultaneously_active_cell_beams_cause_interference():
     quieter = decode_coupled_frozen_plans(
         transmissions=muted, current_h_freq=h, physical_tti=0)
     assert quieter[0].band_sinrs[0].item() == pytest.approx(4./(19.+.1), rel=1e-5)
+
+
+def test_streamed_chunked_receiver_equals_dense_with_neighbor():
+    h=channel().repeat_interleave(3,dim=-1)
+    class Slice:
+        tti=0
+        ndim=7
+        frequency_chunk=2
+        shape=h.shape
+        def read(self,b,ues,left,right):
+            return h[b,list(ues),:,:,:,:,left:right].permute(0,4,5,2,1,3)
+    plans={i:replace(make_plan(i,i),subcarriers_per_rbg=3) for i in range(2)}
+    dense=decode_coupled_frozen_plans(transmissions=plans,current_h_freq=h,physical_tti=0)
+    chunk=decode_coupled_frozen_plans(transmissions=plans,current_h_freq=Slice(),physical_tti=0)
+    for i in plans:torch.testing.assert_close(dense[i].band_sinrs[0],chunk[i].band_sinrs[0])
+    with pytest.raises(ValueError,match='stale'):
+        decode_coupled_frozen_plans(transmissions=plans,current_h_freq=Slice(),physical_tti=1)

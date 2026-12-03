@@ -86,6 +86,8 @@ class Phase4WorldTransition:
     terminated: bool
     prefix_count: int
     dual_version: int
+    initialization_feedback: tuple[float, ...] | None = None
+    feedback_tti: int | None = None
 
     @property
     def reward_and_costs(self) -> tuple[float, ...]:
@@ -100,54 +102,16 @@ WholeLinkProvider = Callable[[PublicCellObservation, DownlinkSchedulingDecision,
 RadioProvider = Callable[[PublicCellObservation], PublishedRadioTensors | None]
 
 
-def edf_flow_packer(public: PublicCellObservation,
-                    sized: Sequence[SizedNRGrant]) -> dict[FlowKey, int]:
-    """Deterministic, work-conserving EDF flow packing on PUBLIC unsent bytes.
-
-    Within a flow, the existing packet-world assigns bytes FIFO; fixed PDB per
-    flow makes its FIFO an EDF ordering. Across flows, choose the earliest
-    public packet deadline (arrival/ID for ties). Retransmits reuse the same
-    original flow-plan quantities; this function does not move their ranges.
-    """
-    result: dict[FlowKey, int] = {}
-    harq = {p.ue_index: p for p in public.harq}
-    for item in sized:
-        ue = item.plan.ue_index
-        cap = item.payload_capacity_bytes
-        proc = harq.get(ue)
-        if proc is not None:
-            if proc.state != 'retransmit':
-                raise ValueError('Cannot pack new bytes during hidden HARQ feedback')
-            plan = dict(proc.planned_flow_bytes)
-            if sum(plan.values()) > cap:
-                raise ValueError('Retry grant cannot preserve original payload')
-            result.update(plan)
-            continue
-        flows = [f for f in public.flows if f.ue_index == ue and f.eligible_unsent_bytes]
-        flows.sort(key=lambda f: (
-            min((float('inf') if p.deadline_tti is None else p.deadline_tti,
-                 p.arrival_tti, p.packet_id) for p in f.packets
-                if p.eligible_unsent_bytes > 0),
-            f.flow_id,
-        ))
-        for flow in flows:
-            amount = min(cap, flow.eligible_unsent_bytes)
-            if amount:
-                result[flow.key] = amount
-                cap -= amount
-            if cap == 0:
-                break
-    return result
+from oran_scheduler.simulator.phase4_edf import edf_flow_packer
 
 
 class Phase4TrainingWorld:
     """A single locally scheduled cell; batch/joint-world coupling is Round 4.
 
-    ``step`` returns C1/C2/C3 event increments at the exact t of the public
-    events (ACKs, original offers and failures). They can be known before the
-    action at this TTI; this is an explicit event-time convention, not oracle
-    PHY feedback or reward for a partial TB. Actions still affect future TTI
-    rewards via actual delivery/ACKs. No gamma discount is implied.
+    ``step`` returns C1/C2/C3 events at t+1, after the submitted action.
+    Events at reset belong to a separate zero-action initialization boundary.
+    All cohort accounting includes that boundary; policy returns do not attach
+    its already-known costs to the first sampled action. Gamma remains one.
     """
 
     def __init__(self, *, packet_world: Phase4PacketWorld,
@@ -212,7 +176,7 @@ class Phase4TrainingWorld:
             raise RuntimeError('Missing or repeated public event boundary')
         # Training-only records() exposes only immutable offers and CONFIRMED
         # state; it does not contain the hidden decode result.
-        offers = {row.offer.packet_id: row.offer for row in self.packet_world.records()}
+        offers = self.packet_world.event_offers(public.new_public_events)
         self._increment = self.objective.accept(
             tti_index=public.tti_index, events=public.new_public_events,
             offer_lookup=offers,
@@ -259,6 +223,7 @@ class Phase4TrainingWorld:
         self._dual_version_at_reset = self.dual.version
         public = self.packet_world.begin_tti(tti_index=0, arrivals=initial_arrivals)
         self._public = self._accept_public(public)
+        self.initialization_feedback = self._increment.as_vector()
         return self._public
 
     @property
@@ -348,18 +313,21 @@ class Phase4TrainingWorld:
             p.ue_index: len(p.assigned_rbgs) / 18 for p in planned
         }
         old = self._public
-        inc = self._increment
         terminated = t + 1 == self.config.total_ttis
+        # h_t already contains events at t. The reward of (h_t,A_t)->h_{t+1}
+        # is the NEW event batch at t+1, including the final drain boundary.
+        public = self.packet_world.begin_tti(tti_index=t + 1, arrivals=next_arrivals)
         if terminated:
+            offers = self.packet_world.event_offers(public.new_public_events)
+            inc = self.objective.accept(tti_index=t + 1,
+                events=public.new_public_events, offer_lookup=offers)
             self.closed = self.objective.close(rows=self.packet_world.records())
             self._public = None
             self._increment = None
             nxt = None
         else:
-            public = self.packet_world.begin_tti(
-                tti_index=t + 1, arrivals=next_arrivals,
-            )
             self._public = self._accept_public(public)
+            inc = self._increment
             nxt = self._public
         return Phase4WorldTransition(
             tti_index=t, state=old, reward=inc.reward,
@@ -369,4 +337,6 @@ class Phase4TrainingWorld:
             scheduled=execution, next_state=nxt,
             terminated=terminated, prefix_count=prefix_count,
             dual_version=old.dual_version,
+            initialization_feedback=self.initialization_feedback if t == 0 else None,
+            feedback_tti=t + 1,
         )

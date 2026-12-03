@@ -58,11 +58,16 @@ def bridge_portfolio_action(
     bridge merges reserved retries, validates identities, and freezes reported
     transmitters. No post-hoc action repair is permitted.
     """
-    if architecture not in ('S', 'W', 'X', 'P', 'T'):
+    if architecture not in ('R', 'S', 'W', 'X', 'P', 'T'):
         raise ValueError('Only S/W/X/P and prototype T have complete allocation traces')
     if not isinstance(state, Phase4WorldState) or not isinstance(observation, RObservation):
         raise TypeError('Public state and causal observation required')
-    if architecture == 'T':
+    if architecture == 'R':
+        from oran_scheduler.rl.phase6_r_actor import RTrace
+        if not isinstance(trace,RTrace):
+            raise TypeError('R requires a native R trace')
+        radio_trace = trace
+    elif architecture == 'T':
         if not isinstance(trace, THierarchicalTrace):
             raise TypeError('T requires its exact subset and allocation trace')
         if trace.selected_ids != tuple(u for u in observation.candidate_ids if u >= 0):
@@ -89,7 +94,7 @@ def bridge_portfolio_action(
             raise ValueError('Policy action and radio observation devices disagree')
         radio_trace = bridge_only_rtrace(trace)
     # Never accidentally let R PPO consume fabricated probability fields.
-    if architecture != 'T' and not torch.isnan(radio_trace.logp):
+    if architecture not in ('R','T') and not torch.isnan(radio_trace.logp):
         raise AssertionError('Physical ABI adapter unexpectedly has real R log probabilities')
     if radio_trace.decision.queue_ue_by_candidate != tuple(
             u for u in observation.candidate_ids if u >= 0):

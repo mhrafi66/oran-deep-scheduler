@@ -166,9 +166,12 @@ def test_actor_new_data_on_reserved_band_rejected(monkeypatch):
         invoke(monkeypatch,state2,obs,trace)
 
 
-def test_new_data_without_published_per_rbg_csi_fails_closed(monkeypatch):
+def test_missing_report_routes_to_open_loop_for_physical_identity(monkeypatch):
     state, obs = setup()
     trace = run_trace(obs, decisions=((0, 0, 1),))
     obs = replace(obs, edge_valid=torch.zeros_like(obs.edge_valid))
-    with pytest.raises(ValueError, match='missing/unpublished'):
-        invoke(monkeypatch, state, obs, trace)
+    with pytest.raises(ValueError,match='validity differs'):
+        invoke(monkeypatch,state,obs,trace)
+    state=replace(state,tensors=replace(state.tensors,edge_valid=torch.zeros_like(state.tensors.edge_valid)))
+    _, events = invoke(monkeypatch, state, obs, trace)
+    assert events[0]['missing_edges'] == {(6, 0)}

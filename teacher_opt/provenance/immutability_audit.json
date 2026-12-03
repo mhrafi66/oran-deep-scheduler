@@ -1,0 +1,46 @@
+{
+ "frozen_source_unchanged": true,
+ "frozen_changed_or_new": [],
+ "checkpoints": {
+  "/uufs/chpc.utah.edu/common/home/u1472438/oran-rwt-long-15cells-20261119T211737Z/r/segment-0/cohort_001.pt": {
+   "before": "fcd6fcaaac0d80a4c4b972c0f34622d653e259a5877ca57f3dfae9c8278bfb1d",
+   "after": "fcd6fcaaac0d80a4c4b972c0f34622d653e259a5877ca57f3dfae9c8278bfb1d",
+   "unchanged": true
+  },
+  "/uufs/chpc.utah.edu/common/home/u1472438/oran-rwt-long-15cells-20261119T211737Z/w/segment-1/cohort_012.pt": {
+   "before": "01aff7b5e48e785ee6da66f95e8a7a3a5a75d49f6e1ed57eaded22c06f048f1e",
+   "after": "01aff7b5e48e785ee6da66f95e8a7a3a5a75d49f6e1ed57eaded22c06f048f1e",
+   "unchanged": true
+  },
+  "/uufs/chpc.utah.edu/common/home/u1472438/oran-rwt-long-15cells-20261119T211737Z/t/segment-2/cohort_013.pt": {
+   "before": "1cfbc92ce41a710276382f1830220ae500d161a2ecdb6019c6c76dc2edb9552c",
+   "after": "1cfbc92ce41a710276382f1830220ae500d161a2ecdb6019c6c76dc2edb9552c",
+   "unchanged": true
+  }
+ },
+ "ORAN_R_Inference_Optimization_unchanged": true,
+ "ORAN_W_Inference_Optimization_unchanged": true,
+ "ORAN_S_Inference_Optimization_unchanged": true,
+ "ORAN_T_Inference_Optimization_unchanged": true,
+ "ORAN_X_Inference_Optimization_unchanged": true,
+ "patch_apply_returncode": 0,
+ "patch_reproduces_working_files": true,
+ "patch_mismatches": [],
+ "patch_modified": [
+  "src/oran_scheduler/rl/portfolio/rwt/collection.py"
+ ],
+ "patch_new": [
+  "src/oran_scheduler/rl/portfolio/rwt/teacher_fast.py",
+  "teacher_opt/aggregate.py",
+  "teacher_opt/benchmark.py",
+  "teacher_opt/harness.py",
+  "teacher_opt/make_provenance.py",
+  "teacher_opt/parity.py",
+  "teacher_opt/profile_reference.py",
+  "teacher_opt/run_benchmarks.sh",
+  "teacher_opt/run_corpus.sh",
+  "teacher_opt/run_existing_suites.sh",
+  "teacher_opt/train_compat.py",
+  "tests/rl/test_rwt_teacher_fast.py"
+ ]
+}

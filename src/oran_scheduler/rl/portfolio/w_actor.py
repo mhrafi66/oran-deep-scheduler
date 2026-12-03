@@ -5,6 +5,7 @@ scorer with no learned group-ID embedding. Computational prototype; a GPU
 chunked scoring path and numerical benchmark are still required before rollout.
 """
 from itertools import combinations
+import math
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -25,8 +26,12 @@ def group_catalogue():
 
 
 class WWholeGroupActor(nn.Module):
-    def __init__(self):
+    def __init__(self, *, prior_anneal_ttis=100000):
         super().__init__()
+        if type(prior_anneal_ttis) is not int or prior_anneal_ttis < 0:
+            raise ValueError("Invalid prior schedule")
+        self.register_buffer("prior_anneal_ttis", torch.tensor(prior_anneal_ttis))
+        self.register_buffer("collected_world_ttis", torch.tensor(0,dtype=torch.long))
         self.encoder=REncoderE64()
         self.member=nn.Sequential(nn.Linear(72,32),nn.SiLU(),nn.Linear(32,32),nn.SiLU())
         self.pair=nn.Sequential(nn.Linear(4,16),nn.SiLU(),nn.Linear(16,16),nn.SiLU())
@@ -40,7 +45,7 @@ class WWholeGroupActor(nn.Module):
         mem=self.catalogue
         legal_ue=obs.ue_valid & obs.eligible
         available=(obs.rbg[:,2]>.5)
-        permitted=legal_ue[None,:]&obs.edge_valid.transpose(0,1)
+        permitted=legal_ue[None,:].expand(18,-1)
         bad=torch.einsum('gk,mk->mg',mem.float(),(~permitted).float())>0
         # Rank is an exact integer sum. CUDA does not implement Long @ Long
         # (addmv_impl_cuda); elementwise integer arithmetic works on CPU/GPU.
@@ -67,30 +72,52 @@ class WWholeGroupActor(nn.Module):
         pairs=self.pair(obs.pair)  # [18,10,10,16]
         offdiag=(~torch.eye(10,dtype=torch.bool,device=mem.device))
         pairmask=self.catalogue[:,:,None] & self.catalogue[:,None,:] & offdiag[None,:,:]
-        pc=pairmask.sum((-1,-2)).clamp_min(1).to(ue.dtype)
-        pair_mean=torch.einsum('gij,mijd->mgd',pairmask.to(ue.dtype),pairs)/pc[None,:,None]
+        valid_pair = obs.pair[...,2] > .5
+        pairs = pairs * valid_pair[...,None]
+        pc=torch.einsum('gij,mij->mg',pairmask.to(ue.dtype),valid_pair.to(ue.dtype)).clamp_min(1)
+        pair_mean=torch.einsum('gij,mijd->mgd',pairmask.to(ue.dtype),pairs)/pc[:,:,None]
         pair_max=[]
         for m in range(18):
             # bounded 1013x10x10x16 temporary; CPU-safe, not yet profiled at 21 cells.
-            x=pairs[m][None,:,:,:].masked_fill(~pairmask[:,:,:,None],torch.finfo(ue.dtype).min)
+            x=pairs[m][None,:,:,:].masked_fill(~(pairmask & valid_pair[m][None])[:,:,:,None],torch.finfo(ue.dtype).min)
             x=x.amax((1,2))
-            pair_max.append(torch.where(pairmask.any((1,2))[:,None],x,torch.zeros_like(x)))
+            pair_max.append(torch.where((pairmask & valid_pair[m][None]).any((1,2))[:,None],x,torch.zeros_like(x)))
         pair_max=torch.stack(pair_max)
         sizes=self.catalogue.sum(-1).to(ue.dtype)
         rank=(mem@obs.ranks.to(ue.dtype))
         # Causal queue/slack only; zeros are valid as declared missing-data defaults.
-        backlog=(mem @ obs.ue[:,0].clamp_min(0))
+        # Recover bounded byte feature before summing; sum(log bytes) is wrong.
+        # Values above the observation cap remain irrecoverably clipped, as in E64.
+        raw_backlog=torch.expm1(obs.ue[:,0].clamp(0,1)*math.log1p(2**20))
+        backlog=torch.log1p(mem @ raw_backlog).clamp_max(math.log1p(2**20))/math.log1p(2**20)
         slack=obs.ue[:,14]
         slack_min=[]
         for g in range(len(mem)):
             value=slack[self.catalogue[g]].min() if bool(self.catalogue[g].any()) else slack.new_zeros(())
             slack_min.append(value)
         slack_min=torch.stack(slack_min)
-        extras=torch.stack((sizes/8,rank/16,backlog/10,slack_min),dim=-1)
+        extras=torch.stack((sizes/8,rank/16,backlog,slack_min),dim=-1)
         extras=extras[None,:,:].expand(18,-1,-1)
         feat=torch.cat((sums,member_max,pair_mean,pair_max,extras),dim=-1)
         assert feat.shape==(18,1013,100)
-        return self.final(F.silu(self.group(feat)+self.rbg(rb)[:,None,:]+self.context(ctx)[None,None,:])).squeeze(-1)
+        raw = self.final(F.silu(self.group(feat)+self.rbg(rb)[:,None,:]+self.context(ctx)[None,None,:])).squeeze(-1)
+        return raw + self.cardinality_prior(obs)
+
+    def cardinality_prior(self, obs):
+        horizon = int(self.prior_anneal_ttis)
+        weight = 0. if horizon == 0 else max(0., 1. - int(self.collected_world_ttis)/horizon)
+        n = int((obs.ue_valid & obs.eligible).sum())
+        size = self.catalogue.sum(-1)
+        bias = obs.ue.new_zeros(1013)
+        for k in range(min(n,8)+1):
+            bias = torch.where(size == k, bias.new_tensor(-weight*math.log(math.comb(n,k))), bias)
+        return bias[None,:]
+
+    @torch.no_grad()
+    def set_collection_step(self, world_ttis):
+        if type(world_ttis) is not int or world_ttis < 0:
+            raise ValueError('World-TTI prior schedule must be nonnegative')
+        self.collected_world_ttis.fill_(world_ttis)
 
     def rollout(self,obs,*,groups=None,greedy=False,generator=None):
         logits=self.logits(obs)

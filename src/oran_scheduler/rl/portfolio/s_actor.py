@@ -17,7 +17,7 @@ class SConditionalActor(nn.Module):
         super().__init__()
         self.encoder=REncoderE64()
         self.decoder=RDecoderD64()
-        self.round_bias=nn.Parameter(torch.zeros(2,11))
+        self.round_context=nn.Linear(3,64)
 
     def rollout(self, obs, *, actions=None, greedy=False, generator=None):
         obs.validate()
@@ -26,13 +26,15 @@ class SConditionalActor(nn.Module):
         cache=self.encoder(obs)
         used=torch.zeros((18,10),dtype=torch.bool,device=obs.ue.device)
         stopped=torch.zeros(18,dtype=torch.bool,device=obs.ue.device)
-        choices=[]; masks=[]; logps=[]; entropies=[]
+        choices=[]; masks=[]; logps=[]; entropies=[]; raw_logits=[]
         for j in range(8):
             a_j=[]; l_j=[]; p_j=[]; e_j=[]
             for b, bands in enumerate((FIRST,SECOND)):
                 ix=torch.tensor(bands,device=obs.ue.device,dtype=torch.long)
                 legal=RRelationalActor._legal(obs,used,stopped).index_select(0,ix)
-                logits=self.decoder(obs,cache,used,j).index_select(0,ix)+self.round_bias[b]
+                context = self.round_context(obs.ue.new_tensor([j/8., float(b==0), float(b==1)]))
+                logits=self.decoder(obs,cache,used,j,dynamic_context=context).index_select(0,ix)
+                raw_logits.append(logits)
                 replay=None if actions is None else actions[j,b]
                 chosen,lp,entropy=masked_choice(logits,legal,replay,greedy=greedy,generator=generator)
                 a_j.append(chosen); l_j.append(legal); p_j.append(lp.sum()); e_j.append(entropy.sum())
@@ -49,6 +51,7 @@ class SConditionalActor(nn.Module):
         comps=torch.stack(logps)
         allocation,decision=incidence_to_allocation(used,obs.candidate_ids)
         return PortfolioTrace(comps.sum(),torch.stack(entropies).sum(),allocation,decision,
-                              acts,torch.stack(masks),comps)
+                              acts,torch.stack(masks),comps,
+                              categorical_logits=torch.stack(raw_logits).reshape(8,2,9,11))
 
     forward=rollout

@@ -106,7 +106,7 @@ class WServiceDualController:
                 raise ValueError('Incomplete or invalid all-cell physical feedback')
             # Sum raw event costs across the FULL closed cohort; 40 UE + 3 class.
             # Do not replace this with a per-TTI mean or a shortlisted-UE cost.
-            accum.append(target.feedback[:, :, 1:].double().sum(dim=0))
+            accum.append(target.cohort_components[:, 1:].double())
         avg = torch.stack(accum).mean(dim=0)
         updated = (self.values + self.lr * avg).clamp_(0, self.maximum)
         previous = self.values

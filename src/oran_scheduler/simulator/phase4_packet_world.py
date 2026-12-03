@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import random
+from oran_scheduler.utils.event_rng import event_uniform
 from typing import Callable, Mapping, Sequence
 
 from oran_scheduler.simulator.service_aware_traffic import (
@@ -58,6 +59,35 @@ class PacketEvent:
     start: int = 0
     end: int = 0
     decode_tti: int | None = None
+
+
+@dataclass(frozen=True)
+class ArrivedFeedback:
+    """One receiver message. Identity is independent of ACK versus NACK."""
+    cohort_seed: int
+    cell: int
+    ue: int
+    sent_tti: int
+    attempt: int
+    ranges: tuple[PacketRange, ...]
+    due_tti: int
+    ack: bool
+
+    def __post_init__(self):
+        ints=(self.cohort_seed,self.cell,self.ue,self.sent_tti,self.attempt,self.due_tti)
+        if any(type(v) is not int or v<0 for v in ints) or type(self.ack) is not bool:
+            raise ValueError("Invalid feedback fields")
+        if self.attempt<1 or self.due_tti<=self.sent_tti or not isinstance(self.ranges,tuple) or not self.ranges:
+            raise ValueError("Invalid HARQ event clock or manifest")
+        if any(not isinstance(r,PacketRange) or any(type(x) is not int for x in (r.packet_id,r.start,r.end))
+               or r.packet_id<0 or not 0<=r.start<r.end for r in self.ranges):
+            raise ValueError("Invalid immutable packet byte range")
+
+    @property
+    def identity(self):
+        # At most one transmitted TB per UE and slot. Compare the entire
+        # payload separately so corrupt byte ranges cannot create a new ID.
+        return self.cohort_seed, self.cell, self.ue, self.sent_tti
 
 
 @dataclass(frozen=True)
@@ -111,6 +141,7 @@ class PublicCellObservation:
     new_public_events: tuple[PacketEvent, ...]
     # Public HARQ feedback identifiers, emitted only when feedback matures.
     nack_ues: tuple[int, ...] = ()
+    arrived_feedback: tuple[ArrivedFeedback, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -197,8 +228,10 @@ class Phase4PacketWorld:
                 raise ValueError("seed must be a nonnegative integer")
             self._seed = seed
         self._rng = random.Random(self._seed)
+        self._scenario_conditioner = None
         self._packets: dict[int, _Packet] = {}
-        self._by_flow: dict[FlowKey, list[int]] = {k: [] for k in self._specs}
+        self._by_flow: dict[FlowKey, dict[int,None]] = {k: {} for k in self._specs}
+        self._unsettled = {}
         self._pending: dict[int, _PendingTB] = {}
         self._next_id = 0
         self._last_executed_tti = -1
@@ -206,6 +239,8 @@ class Phase4PacketWorld:
         self._events: list[PacketEvent] = []
         self._new_events: list[PacketEvent] = []
         self._new_nack_ues: list[int] = []
+        self._seen_feedback = {}
+        self._arrived = []
         self._observation: PublicCellObservation | None = None
         self._attempt_count = self._ack_count = self._nack_count = 0
 
@@ -241,6 +276,8 @@ class Phase4PacketWorld:
                                    p.offer.size_bytes, span.start, span.end,
                                    proc.last_attempt_tti))
             if p.confirmed_end == p.offer.size_bytes:
+                self._by_flow[(p.offer.ue_index,p.offer.flow_id)].pop(span.packet_id,None)
+                self._unsettled.pop(span.packet_id,None)
                 p.final_decode_tti = proc.last_attempt_tti
                 on_time = (p.offer.deadline_tti is None or
                            proc.last_attempt_tti <= p.offer.deadline_tti)
@@ -257,11 +294,13 @@ class Phase4PacketWorld:
     def _fail(self, p: _Packet, at_tti: int):
         if not self._unresolved(p):
             return
+        self._unsettled.pop(p.offer.packet_id,None)
         p.failed_original_tti = at_tti
         self._emit(PacketEvent(at_tti, p.offer.packet_id, "failed",
                                p.offer.size_bytes))
         if self._specs[(p.offer.ue_index, p.offer.flow_id)].expiry_policy == "drop":
             p.dropped = True
+            self._by_flow[(p.offer.ue_index,p.offer.flow_id)].pop(p.offer.packet_id,None)
 
     def _process_due_feedback(self, tti: int):
         for ue, proc in tuple(sorted(self._pending.items())):
@@ -280,27 +319,54 @@ class Phase4PacketWorld:
                 continue
             if tti < proc.feedback_ready_tti:
                 continue
-            if proc.decoded_private:
-                self._confirm(proc, ack_tti=tti)
-                self._ack_count += 1
-                del self._pending[ue]
+            self._apply_feedback(self._message(proc), tti)
+
+    def _message(self, proc):
+        return ArrivedFeedback(self._seed, self.origin_cell_id, proc.ue,
+                               proc.last_attempt_tti, proc.attempts, proc.manifest,
+                               proc.feedback_ready_tti, proc.decoded_private)
+
+    def _check_feedback(self, event, boundary):
+        if not isinstance(event, ArrivedFeedback) or type(event.ack) is not bool:
+            raise ValueError("Malformed arrived feedback")
+        known = self._seen_feedback.get(event.identity)
+        if known is not None:
+            if known != event:
+                raise ValueError("Contradictory duplicate HARQ message")
+            return False
+        proc = self._pending.get(event.ue)
+        if (proc is None or proc.ready_retransmit or boundary != event.due_tti
+                or event != self._message(proc)):
+            raise ValueError("Unknown, premature or inconsistent HARQ message")
+        return True
+
+    def _apply_feedback(self, event, boundary):
+        if not self._check_feedback(event, boundary):
+            return
+        proc = self._pending[event.ue]
+        if event.ack:
+            self._confirm(proc, ack_tti=boundary)
+            self._ack_count += 1
+            del self._pending[event.ue]
+        else:
+            self._nack_count += 1
+            self._new_nack_ues.append(event.ue)
+            expired = any(
+                self._packets[s.packet_id].offer.deadline_tti is not None
+                and boundary > self._packets[s.packet_id].offer.deadline_tti
+                and self._specs[(event.ue, self._packets[s.packet_id].offer.flow_id)].expiry_policy == "drop"
+                for s in proc.manifest)
+            if proc.attempts >= self.max_transmissions or expired:
+                self._release(proc)
+                del self._pending[event.ue]
             else:
-                self._nack_count += 1
-                self._new_nack_ues.append(ue)
-                expired = any(
-                    self._packets[s.packet_id].offer.deadline_tti is not None
-                    and tti > self._packets[s.packet_id].offer.deadline_tti
-                    and self._specs[(ue, self._packets[s.packet_id].offer.flow_id)].expiry_policy == "drop"
-                    for s in proc.manifest
-                )
-                if proc.attempts >= self.max_transmissions or expired:
-                    self._release(proc)
-                    del self._pending[ue]
-                else:
-                    proc.ready_retransmit = True
+                proc.ready_retransmit = True
+        self._seen_feedback[event.identity] = event
+        self._arrived.append(event)
 
     def _expire(self, tti: int):
-        for p in self._packets.values():
+        for ident in tuple(self._unsettled):
+            p = self._packets[ident]
             if (not p.offer.admitted or not self._unresolved(p)
                     or p.offer.deadline_tti is None or tti <= p.offer.deadline_tti):
                 continue
@@ -310,7 +376,7 @@ class Phase4PacketWorld:
             self._fail(p, tti)
 
     def begin_tti(self, *, tti_index: int,
-                  arrivals: Sequence[FlowPacketArrival] = ()) -> PublicCellObservation:
+                  arrivals: Sequence[FlowPacketArrival] = (), arrived_feedback: Sequence[ArrivedFeedback] = ()) -> PublicCellObservation:
         if type(tti_index) is not int or tti_index != self._last_executed_tti + 1:
             raise ValueError("Physical TTIs must be consecutive starting from zero")
         if self._active_tti is not None:
@@ -321,6 +387,13 @@ class Phase4PacketWorld:
                 raise ValueError("Invalid arrival; must match configured flow")
         self._new_events = []
         self._new_nack_ues = []
+        received = tuple(arrived_feedback)
+        # Validate the whole external batch before changing packet/HARQ state.
+        for event in received:
+            self._check_feedback(event, tti_index)
+        self._arrived = []
+        for event in received:
+            self._apply_feedback(event, tti_index)
         self._process_due_feedback(tti_index)
         self._expire(tti_index)
         for e in events:
@@ -337,7 +410,9 @@ class Phase4PacketWorld:
                                 admitted)
             p = _Packet(offer)
             self._packets[ident] = p
-            self._by_flow[e.key].append(ident)
+            if admitted:
+                self._by_flow[e.key][ident]=None
+                self._unsettled[ident]=None
             self._emit(PacketEvent(tti_index, ident, "offered", e.size_bytes))
             if not admitted:
                 p.failed_original_tti = tti_index
@@ -380,7 +455,7 @@ class Phase4PacketWorld:
         return PublicCellObservation(
             tti, tuple(flow_views), statuses,
             sum(f.backlog_bytes for f in flow_views), tuple(self._new_events),
-            tuple(self._new_nack_ues),
+            tuple(self._new_nack_ues), tuple(self._arrived),
         )
 
     def _new_manifest(self, key: FlowKey, requested: int) -> tuple[PacketRange, ...]:
@@ -449,7 +524,11 @@ class Phase4PacketWorld:
         tti = self._active_tti
         for tb in transport_blocks:
             scheduled += tb.payload_capacity_bytes
-            success_private = self._rng.random() >= tb.tbler
+            success_private = event_uniform(self._seed, "decode", self.origin_cell_id,
+                                            tb.ue_index, tti) >= tb.tbler
+            if self._scenario_conditioner is not None:
+                success_private = self._scenario_conditioner(self.origin_cell_id, tb.ue_index, tti,
+                                                           tb.tbler, success_private)
             proc = self._pending.get(tb.ue_index)
             if proc:
                 proc.attempts += 1
@@ -470,6 +549,10 @@ class Phase4PacketWorld:
         self._last_executed_tti = tti
         self._active_tti = None
         return PublicTTIExecution(tti, len(transport_blocks), scheduled, original_payload)
+
+    def event_offers(self, events):
+        """Immutable public metadata for the current boundary, O(events)."""
+        return {e.packet_id: self._packets[e.packet_id].offer for e in events}
 
     def records(self) -> tuple[PacketLedgerRow, ...]:
         """Publicly confirmed ledger only; no latent TB success flags."""

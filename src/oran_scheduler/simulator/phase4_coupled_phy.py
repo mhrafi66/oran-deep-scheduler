@@ -111,8 +111,10 @@ def decode_coupled_frozen_plans(
     from current H. This function does not adapt MCS or make actor decisions.
     """
     h = current_h_freq
-    if (not isinstance(h, torch.Tensor) or h.ndim != 7
-            or not torch.is_complex(h) or not bool(torch.isfinite(h).all())):
+    dense = isinstance(h, torch.Tensor)
+    if not dense and (not callable(getattr(h, "read", None)) or h.tti != physical_tti):
+        raise ValueError("Invalid or stale streamed physical channel")
+    if h.ndim != 7 or (dense and (not torch.is_complex(h) or not bool(torch.isfinite(h).all()))):
         raise TypeError('current_h_freq must be finite complex [B,UE,RX,BS,TX,symbol,SC]')
     if type(physical_tti) is not int or physical_tti < 0:
         raise ValueError('Invalid physical TTI')
@@ -149,26 +151,36 @@ def decode_coupled_frozen_plans(
         spans = plan_sc_spans(plan)
         for band in plan.bands:
             start, stop = spans[band.rbg_index]
-            all_bs = h[
-                plan.batch_index, list(band.physical_ues), :, :, :, :, start:stop
-            ].permute(0, 4, 5, 2, 1, 3).contiguous()
-            layer_h = all_bs[:, :, :, bs][band.layer_ue_position].permute(
-                1, 2, 0, 3, 4
-            ).contiguous()
-            cov = scheduled_interference_covariance(
-                all_bs_channel=all_bs, serving_cell_index=bs,
-                rbg_index=band.rbg_index, transmissions=transmissions,
-            )
-            layer_cov = cov[band.layer_ue_position].permute(1, 2, 0, 3, 4).contiguous()
-            sinr = _receive_sinr(
-                layer_h, band.precoder, plan.tx_power_w,
-                plan.noise_power_w, layer_cov,
-            )
-            if (tuple(sinr.shape) != (S, stop - start,
-                                    len(band.layer_ue_position))
-                    or not bool(torch.isfinite(sinr).all())
-                    or bool((sinr < 0).any())):
-                raise RuntimeError('Invalid scheduled-cell SINR')
+            pieces = []
+            width = stop - start if dense else h.frequency_chunk
+            for left in range(start, stop, width):
+                right = min(stop, left + width)
+                if dense:
+                    all_bs = h[plan.batch_index, list(band.physical_ues), :, :, :, :, left:right].permute(
+                        0, 4, 5, 2, 1, 3).contiguous()
+                else:
+                    all_bs = h.read(plan.batch_index, band.physical_ues, left, right)
+                    if tuple(all_bs.shape) != (len(band.physical_ues), S, right-left, BS, RX, TX):
+                        raise ValueError("Streamed physical channel axes differ from declared geometry")
+                layer_h = all_bs[:, :, :, bs][band.layer_ue_position].permute(
+                    1, 2, 0, 3, 4
+                ).contiguous()
+                cov = scheduled_interference_covariance(
+                    all_bs_channel=all_bs, serving_cell_index=bs,
+                    rbg_index=band.rbg_index, transmissions=transmissions,
+                )
+                layer_cov = cov[band.layer_ue_position].permute(1, 2, 0, 3, 4).contiguous()
+                sinr = _receive_sinr(
+                    layer_h, band.precoder, plan.tx_power_w,
+                    plan.noise_power_w, layer_cov,
+                )
+                if (tuple(sinr.shape) != (S, right - left,
+                                        len(band.layer_ue_position))
+                        or not bool(torch.isfinite(sinr).all())
+                        or bool((sinr < 0).any())):
+                    raise RuntimeError('Invalid scheduled-cell SINR')
+                pieces.append(sinr)
+            sinr = torch.cat(pieces, dim=1)
             sinrs.append(sinr)
         result[bs] = ActualGrantSINR(tuple(sinrs))
     return result

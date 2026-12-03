@@ -1,0 +1,62 @@
+{
+ "frozen_source_unchanged": true,
+ "frozen_changed": [],
+ "checkpoints": {
+  "/uufs/chpc.utah.edu/common/home/u1472438/oran-rwt-long-15cells-20261119T211737Z/r/segment-0/cohort_001.pt": {
+   "before": "fcd6fcaaac0d80a4c4b972c0f34622d653e259a5877ca57f3dfae9c8278bfb1d",
+   "after": "fcd6fcaaac0d80a4c4b972c0f34622d653e259a5877ca57f3dfae9c8278bfb1d",
+   "unchanged": true
+  },
+  "/uufs/chpc.utah.edu/common/home/u1472438/oran-rwt-long-15cells-20261119T211737Z/w/segment-1/cohort_012.pt": {
+   "before": "01aff7b5e48e785ee6da66f95e8a7a3a5a75d49f6e1ed57eaded22c06f048f1e",
+   "after": "01aff7b5e48e785ee6da66f95e8a7a3a5a75d49f6e1ed57eaded22c06f048f1e",
+   "unchanged": true
+  },
+  "/uufs/chpc.utah.edu/common/home/u1472438/oran-rwt-long-15cells-20261119T211737Z/t/segment-2/cohort_013.pt": {
+   "before": "1cfbc92ce41a710276382f1830220ae500d161a2ecdb6019c6c76dc2edb9552c",
+   "after": "1cfbc92ce41a710276382f1830220ae500d161a2ecdb6019c6c76dc2edb9552c",
+   "unchanged": true
+  }
+ },
+ "fingerprints": {
+  "frozen": "b64c782665b3e962550c3ebf72365cab767670916e7c9ef5c654beb562875a11",
+  "teacher_tree": "2c0f46eae27c8ba47f8cffda7ff3294f34f8ecf4c07c9c01c0bc068795951c41",
+  "this_tree": "87f5f6170c67ec092a56a81d408fa33e8b8d3a73825ee674ce565f4a87902309",
+  "RWT_SOURCE_SHA256_file": "b64c782665b3e962550c3ebf72365cab767670916e7c9ef5c654beb562875a11"
+ },
+ "patch_apply_returncode": 0,
+ "patch_reproduces_working_files": true,
+ "patch_mismatches": [],
+ "patch_modified": [
+  "src/oran_scheduler/rl/portfolio/rwt/collection.py",
+  "src/oran_scheduler/rl/portfolio/rwt/learner.py"
+ ],
+ "patch_new": [
+  "e2e_opt/aggregate.py",
+  "e2e_opt/baseline_cohort.py",
+  "e2e_opt/critic_replay.py",
+  "e2e_opt/forecast.py",
+  "e2e_opt/integrated_compare.py",
+  "e2e_opt/make_provenance.py",
+  "e2e_opt/phy_profile.py",
+  "e2e_opt/pipeline_rest.sh",
+  "e2e_opt/run_guarded.sh",
+  "src/oran_scheduler/rl/portfolio/critic_fast.py",
+  "src/oran_scheduler/rl/portfolio/rwt/cir_cache.py",
+  "src/oran_scheduler/rl/portfolio/rwt/teacher_fast.py",
+  "teacher_opt/aggregate.py",
+  "teacher_opt/benchmark.py",
+  "teacher_opt/harness.py",
+  "teacher_opt/make_provenance.py",
+  "teacher_opt/parity.py",
+  "teacher_opt/profile_reference.py",
+  "teacher_opt/run_benchmarks.sh",
+  "teacher_opt/run_corpus.sh",
+  "teacher_opt/run_existing_suites.sh",
+  "teacher_opt/train_compat.py",
+  "tests/rl/test_rt_critic_fast.py",
+  "tests/rl/test_rwt_teacher_fast.py"
+ ],
+ "scratch_copy": "/tmp/claude-1638699/-uufs-chpc-utah-edu-common-home-u1472438/7448af96-0a1a-4ced-8cba-cc78f69c9948/scratchpad/rt_patched_frozen",
+ "scratch_fingerprint": "87f5f6170c67ec092a56a81d408fa33e8b8d3a73825ee674ce565f4a87902309"
+}

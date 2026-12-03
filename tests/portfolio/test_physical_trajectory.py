@@ -150,11 +150,11 @@ def test_x_requires_nonempty_pf_candidate_shortlist_in_world_runner():
     # Regression: previous X smoke skipped shortlist inside an elif branch,
     # so X operated on an empty PF candidate set and could never serve data.
     from run_phase4_portfolio_world_smoke import portfolio_shortlist
-    for arch in ('S','W','X','P'):
+    for arch in ('R','S','W','X','P'):
         assert portfolio_shortlist(arch)==(0,1)
     assert portfolio_shortlist('T')==()
     with pytest.raises(ValueError):
-        portfolio_shortlist('R')
+        portfolio_shortlist('unknown')
 
 
 def test_T_forced_harq_retry_is_replayed_without_selector_probability(fake_freezer):

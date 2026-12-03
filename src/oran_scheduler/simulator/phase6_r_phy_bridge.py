@@ -77,6 +77,10 @@ def bridge_r_action(
         raise ValueError('Invalid physical cell index')
 
     ids = tuple(u for u in observation.candidate_ids if u >= 0)
+    if ids:
+        public_mask=state.tensors.edge_valid[list(ids)].to(observation.edge_valid.device)
+        if not torch.equal(public_mask,observation.edge_valid[:len(ids)]):
+            raise ValueError('Shortlist report validity differs from published cell state')
     if trace.decision.queue_ue_by_candidate != ids:
         raise ValueError('Actor decision shortlist differs from its observation')
     actions = trace.allocation.candidate_by_user_slot
@@ -141,18 +145,17 @@ def bridge_r_action(
     forced_rank = rank.clone()
     for ue, reservation in retry.items():
         forced_rank[batch_index, local_to_global[ue]] = reservation.num_layers
-    # A user without a *published* per-RBG channel report must not silently
-    # use the hidden/unpublished CSI stored in an otherwise full snapshot.
-    # An explicit no-CSI fallback PHY is a separate, future feature.
-    for rbg in range(M):
-        for pos in merged[:, rbg].tolist():
-            if pos >= 0 and not bool(observation.edge_valid[pos, rbg]):
-                raise ValueError('Cannot freeze missing/unpublished per-RBG CSI')
-    # Keep the new-data actor's rank interpretation consistent with the PHY.
+    missing = set()
     for pos, ue in enumerate(ids):
-        if ue not in retry and bool((merged == pos).any()):
-            if int(rank[batch_index, mapped[pos]]) != int(observation.ranks[pos]):
-                raise ValueError('Actor reported rank disagrees with transmit CSI')
+        scheduled = (merged == pos).any(dim=0)
+        for r in torch.where(scheduled & ~observation.edge_valid[pos])[0].tolist():
+            missing.add((mapped[pos], r))
+        if not scheduled.any() or ue in retry:
+            continue
+        if any(g == mapped[pos] for g, _ in missing):
+            forced_rank[batch_index, mapped[pos]] = 1
+        elif int(rank[batch_index, mapped[pos]]) != int(observation.ranks[pos]):
+            raise ValueError('Actor reported rank disagrees with transmit CSI')
     # Only public original-HARQ rank constraints may override *reported* RI.
     # Never mutate the published report or derive a rank from hidden H.
     report_for_plan = replace(reported_csi, recommended_rank=forced_rank)
@@ -166,7 +169,7 @@ def bridge_r_action(
         serving_cell_index=serving_cell_index,
         tx_power_w=tx_power_w, noise_power_w=noise_power_w,
         reported_interference_w=reported_interference_w,
-        batch_index=batch_index,
+        batch_index=batch_index, missing_edges=frozenset(missing),
         rbg_subcarrier_spans=rbg_subcarrier_spans,
     )
     for ue, reservation in retry.items():

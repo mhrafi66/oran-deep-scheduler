@@ -41,6 +41,12 @@ class CompletedCohortTargets:
     actor_presence: torch.Tensor
     duals: torch.Tensor
     dual_version: int | None
+    initialization_feedback: torch.Tensor | None = None
+
+    @property
+    def cohort_components(self):
+        initial = torch.zeros_like(self.feedback[0]) if self.initialization_feedback is None else self.initialization_feedback
+        return initial + self.feedback.sum(0)
 
 
 def _checked_feedback(trajectory: PortfolioPhysicalTrajectory) -> torch.Tensor:
@@ -104,6 +110,8 @@ def completed_cohort_targets(
         world_lagrangian=net_step, world_returns=net_returns,
         actor_presence=trajectory.actor_presence.detach().cpu().clone(),
         duals=lam, dual_version=version,
+        initialization_feedback=(None if trajectory.initialization_feedback is None
+                                 else trajectory.initialization_feedback.detach().cpu().double().clone()),
     )
 
 
@@ -145,14 +153,11 @@ def physical_boundary_gae(
         raise ValueError('Critic values contain NaN or Inf')
     if not bool((values[-1] == 0).all()):
         raise ValueError('Completed cohort requires zero postterminal bootstrap')
-    advantages = torch.empty_like(feedback)
-    accum = torch.zeros_like(feedback[0])
-    for t in range(feedback.shape[0] - 1, -1, -1):
-        next_v = values[t + 1]  # terminal row is explicitly zero
-        delta = feedback[t] + next_v - values[t]
-        accum = delta + trace_lambda * accum
-        advantages[t] = accum
-    value_targets = advantages + values[:-1]
+    from .numerical_targets import physical_component_gae
+    advantages_np, targets_np = physical_component_gae(
+        feedback.numpy(), values.numpy(), trace_lambda=trace_lambda, terminal=True)
+    advantages = torch.from_numpy(advantages_np)
+    value_targets = torch.from_numpy(targets_np)
     world_advantages = network_lagrangian(
         advantages[:, :, 0], advantages[:, :, 1:], targets.duals,
     )
@@ -172,7 +177,7 @@ def assert_original_packet_reward_reconciles(
         raise TypeError('Expected completed physical-cohort targets')
     if type(timely_original_bytes) is not int or timely_original_bytes < 0:
         raise ValueError('Timely original bytes must be a nonnegative integer')
-    observed = float(targets.feedback[:, :, 0].sum())
+    observed = float(targets.cohort_components[:, 0].sum())
     expected = 8.0 * timely_original_bytes / SCALE_BITS
     if not torch.isclose(
         torch.tensor(observed, dtype=torch.float64),

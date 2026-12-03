@@ -1,0 +1,25 @@
+# Phase IV architecture evidence tracker
+
+11 November 2026 UTC. Revised source fingerprint `189ed8a22349383b2c8dde36bac55e8d907d14df1eb3b282e6b1d9c9e81fc54a`. Disposition for full-scale work remains **BLOCKED** pending the independent exact-source audit.
+
+| Architecture | Supplied CHPC evidence on the merged November 10 tree | Executed on revised CPU source | Still required |
+|---|---|---|---|
+| R | 3 native cohorts each way. Cohort-0 assignments 691/623. | Two cold traces, 152 equal events each. 2 UEs per active cell; 4 TTIs/cohort. CPU branch A = branch B and uninterrupted = resumed, exact at cohort 2. | GPU branch, 3-cohort split equivalence, matched greedy/sampled service. |
+| S | Both processes failed in teacher setup. No CHPC training cohort. | Two cold traces, 162 equal events each. 2 UEs per active cell; 11 TTIs/cohort. CPU branch A = branch B and uninterrupted = resumed, exact at cohort 2. Teacher warm start completed. The native sampled minibatch at cohort 2 had zero legal policy choices; twin Q updated, actor and Adam state stayed fixed. A separate TTI-0 replay positive control produced a genuine accepted MPO update. | GPU teacher, twin-Q/MPO updates and replay, full 4,096-entry warm fill / production cadence. |
+| W | 3 native cohorts each way. Cohort-0 assignments 654/697. | Two cold traces, 157 equal events each. 2 UEs per active cell; 4 TTIs/cohort. CPU branch A = branch B and uninterrupted = resumed, exact at cohort 2. | GPU exact state, full legal group support and matched greedy-empty service diagnostics. |
+| X | 3 native cohorts each way. Cohort-0 assignments 757/766. | Two cold traces, 157 equal events each. 2 UEs per active cell; 4 TTIs/cohort. CPU branch A = branch B and uninterrupted = resumed, exact at cohort 2. | GPU exact state and matched assignment-to-TB-to-ACK diagnosis. Historical zero-delivery checkpoint unavailable. |
+| P | Outside the five-model campaign. | Two cold traces, 160 equal events each. 128 real physical hypotheses at one published root; ESS 1.336, three resampled ancestors. 32 native proposals; A/B reverse-order physical suffix replay matched. | Held-out report/ACK calibration, full independent search/validation, student fitting, transfer and P optimizer resume. |
+| T | 3 native cohorts each way. Two genuine 10-of-12 choices per cohort, selector head changed and omitted UE demand retained. | Two cold traces, 157 equal events each. 12 UEs per active cell; 4 TTIs/cohort. CPU branch A = branch B and uninterrupted = resumed, exact at cohort 2. Genuine selector decisions [2, 2] in the two cohorts; selector head changes [True, True]. | GPU exact state/selector learning on this fingerprint and full omitted-demand accounting. |
+
+
+## What the shared evidence establishes
+
+- The final-source unit run passed 42 tests. The selected PyTorch/Sionna suite passed 189 tests and skipped four CUDA-only cases. Three additional explicitly CUDA-bound temporal tests are reserved for CHPC. All six negative full-scale launch checks retained their expected exit status.
+- Historical CPU reruns of R/T/W/X agree through initialization and first public input, then disagree on the default Torch RNG at temporal import and on cell 0's first action. Historic S fails at the same device-type boundary on both hosts. The original CHPC evidence has no per-TTI traces.
+- Every new CPU parent starts just one cohort, is copied to two fresh interpreters and is preserved with its hash. Independent uninterrupted two-cohort runs match resumed checkpoints. A one-bit edit to Sionna's private RNG fails the comparator in each of the five cases. Small CPU config files are separate from CHPC configs and are supplied with the raw output.
+- The 21-active-cell CPU physical test used one UE per cell and 18 PRBs. Every cell generated a physical link and all original demand closed. A separate two-UE, 273-PRB CPU probe measured zero relative CIR error for the selected dense and streamed time sample, verified stale report reuse and read the final 12 subcarriers. The 21 × 40 × 4,624 ledger test also closed. These measurements cover different workloads.
+- No corrected-source CUDA evidence, full 21 × 40 × 273 × 4,624-TTI physical run, constraint-price update, or comparative performance result is claimed. The older two-cell full-band probe and historical GPU campaigns have different evidence and source provenance.
+- For P, the observed single-root ESS is low. It warrants held-out calibration across independent reports and both ACK outcomes. A single published report and a short terminal suffix cannot qualify 16-TTI nonterminal value bootstrap, full particle calibration or student transfer.
+- Keep the frozen parents and hash-bound failure evidence. No scientific go/no-go about the architecture algorithms follows from exact execution alone. No final release or full-scale run is authorized.
+
+See [repair diagnosis and exact CHPC commands](../REPRODUCIBILITY_REPAIR.md). Machine-readable evidence and original logs are in `../../evidence/repair`.

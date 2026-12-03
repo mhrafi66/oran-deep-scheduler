@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 import math
 from typing import Iterable, Literal, Mapping
 
-from oran_scheduler.simulator.traffic import FTP3TrafficConfig
+from oran_scheduler.simulator.traffic_config import FTP3TrafficConfig
 
 
 FlowKey = tuple[int, str]

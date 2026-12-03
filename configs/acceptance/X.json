@@ -1,0 +1,15 @@
+{
+  "schema": "phase4-integrated-v2",
+  "architecture": "X",
+  "learner": "prefix_ppo",
+  "mode": "acceptance",
+  "seed": 20490017,
+  "active_cells": 3,
+  "packet_bytes": 64,
+  "epochs": 2,
+  "gae_lambda": 0.95,
+  "dual_interval_world_ttis": 22,
+  "max_cohorts": 64,
+  "s_candidates": 4,
+  "s_batch": 2
+}

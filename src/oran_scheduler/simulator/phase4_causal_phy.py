@@ -56,6 +56,7 @@ class FrozenTransmitPlan:
     # None denotes the validated uniform reduced-band path. When supplied,
     # these are the exact contiguous SC spans corresponding to each NR RBG.
     rbg_subcarrier_spans: tuple[tuple[int, int], ...] | None = None
+    conservative_candidates: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -112,7 +113,7 @@ def freeze_transmitter_from_report(
     subcarriers_per_rbg: int, serving_cell_index: int,
     tx_power_w: float, noise_power_w: float,
     reported_interference_w: float = 0.0, batch_index: int = 0,
-    tti_duration_s: float = 0.0005,
+    tti_duration_s: float = 0.0005, missing_edges=frozenset(),
     rbg_subcarrier_spans: tuple[tuple[int, int], ...] | None = None,
 ) -> FrozenTransmitPlan:
     """Create a transmit plan with NO argument for actual/hidden channel.
@@ -191,13 +192,31 @@ def freeze_transmitter_from_report(
         ue_layer = selected_layer[:, 0]
         local_layer = selected_layer[:, 1]
         layer_eff = eff[batch_index, physical, r][ue_layer, local_layer]
+        missing = torch.tensor([(int(g), r) in missing_edges for g in physical.tolist()],
+                               dtype=torch.bool, device=snap.device)
+        public_beams = None
+        if bool(missing.any()):
+            # Predeclared orthonormal DFT columns, independent of hidden or stale
+            # entries. Retries preserve their original rank, including rank two.
+            antenna = torch.arange(num_tx, device=snap.device)
+            slots = (2 * physical[ue_layer] + local_layer) % num_tx
+            phases = 2 * torch.pi * slots[:, None] * antenna[None, :] / num_tx
+            public_beams = torch.polar(torch.ones_like(phases), phases).to(snap.dtype) / num_tx**.5
+            layer_eff = torch.where(missing[ue_layer, None], public_beams.conj() * ((n+i_floor)/p)**.5, layer_eff)
         alpha = float(len(ue_layer)) * (n + i_floor) / p
         W = _rzf(layer_eff, alpha)
+        if public_beams is not None:
+            W = torch.where(missing[ue_layer][None, :], public_beams.T, W)
         if W.shape != (num_tx, len(ue_layer)) or not bool(torch.isfinite(W).all()):
             raise RuntimeError("Invalid Sionna RZF transmit matrix")
         reported_snap = snap[batch_index, physical, r]
+        reported_snap = torch.where(missing[:, None, None], torch.zeros_like(reported_snap), reported_snap)
         sc_start, sc_stop = spans[r]
         band_width = sc_stop - sc_start
+        if public_beams is not None:
+            reported_snap = reported_snap.clone()
+            for layer in torch.where(missing[ue_layer])[0].tolist():
+                reported_snap[ue_layer[layer], local_layer[layer]] = public_beams[layer].conj()
         predicted_layer_h = reported_snap[ue_layer][None, None, :, :, :].expand(
             1, band_width, -1, -1, -1,
         )
@@ -208,6 +227,8 @@ def freeze_transmitter_from_report(
                 1, band_width, len(ue_layer), -1, -1,
             )
         predicted_sinr = _receive_sinr(predicted_layer_h, W, p, n, estimated_cov)
+        if public_beams is not None:
+            predicted_sinr[..., missing[ue_layer]] = 0
         if predicted_sinr.shape != (1, band_width, len(ue_layer)) or not bool(torch.isfinite(predicted_sinr).all()) or bool((predicted_sinr < 0).any()):
             raise RuntimeError("Invalid predicted post-RZF SINR")
         bands.append(FrozenRBG(
@@ -227,6 +248,7 @@ def freeze_transmitter_from_report(
         tx_power_w=p, noise_power_w=n, reported_interference_w=i_floor,
         num_rx_ant=num_rx, num_tx_ant=num_tx, bands=tuple(bands),
         rbg_subcarrier_spans=rbg_subcarrier_spans,
+        conservative_candidates=tuple(i for i,g in enumerate(candidate_ues.tolist()) if any(u == g for u,_ in missing_edges)),
     )
 
 
@@ -304,6 +326,40 @@ def _per_ue_sinr(
     return result
 
 
+def _validate_phy_tbler(tbler: torch.Tensor, bler: torch.Tensor | None) -> torch.Tensor:
+    """Convert ONLY Sionna's documented missing-BLER-table sentinel to NACK.
+
+    Sionna 2.0.1 fills missing BLER rows with +inf, then computes
+    ``1 - (1 - BLER)**num_cb``. The result can be +inf *or* -inf depending
+    on the parity of ``num_cb``. Neither value is a legitimate probability.
+    This bridge conservatively assigns TBLER=1 for an *identified missing
+    BLER row*. It still raises on NaN, negative BLER, invalid finite
+    probabilities, or nonfinite TBLER without a matching +inf BLER sentinel.
+    """
+    import warnings
+    if not isinstance(tbler, torch.Tensor):
+        raise TypeError('Sionna TBLER must be a tensor')
+    if bler is not None:
+        if not isinstance(bler, torch.Tensor) or bler.shape != tbler.shape:
+            raise ValueError('Sionna BLER and TBLER shape mismatch')
+        missing = torch.isposinf(bler)
+        if bool((missing & ~torch.isinf(tbler)).any()):
+            raise RuntimeError('Missing BLER row did not yield infinite TBLER')
+        if bool((~missing & (~torch.isfinite(bler) | (bler < 0) | (bler > 1))).any()):
+            raise RuntimeError('Invalid Sionna BLER (not a documented missing row)')
+        if bool(missing.any()):
+            warnings.warn(
+                'Sionna BLER table has no row for a scheduled MCS; '
+                'treating this transport block as a deterministic NACK. '
+                'Investigate missing table coverage before research-scale training.',
+                RuntimeWarning, stacklevel=2,
+            )
+            tbler = torch.where(missing, torch.ones_like(tbler), tbler)
+    if not bool(torch.isfinite(tbler).all()) or bool(((tbler < 0) | (tbler > 1)).any()):
+        raise RuntimeError('Sionna PHY produced an invalid TBLER without a valid missing-row sentinel')
+    return tbler
+
+
 @torch.no_grad()
 def finalize_causal_whole_grant_links(
     *, plan: FrozenTransmitPlan, outcome: ActualGrantSINR,
@@ -328,7 +384,11 @@ def finalize_causal_whole_grant_links(
         data_symbols = grant_data_re_per_prb // 12
         candidate_data = {u: (p[:data_symbols], a[:data_symbols], bands)
                           for u, (p, a, bands) in candidate_data.items()}
-    forced = {} if forced_mcs_by_candidate is None else dict(forced_mcs_by_candidate)
+    # PDSCH Table 2 in Sionna 2.0.1 has no calibrated rows for MCS 0/1.
+    # MCS 2 is the smallest *calibrated* coding choice. Never manufacture
+    # BLER values for unsupported MCS 0 during a missing-report grant.
+    forced = dict.fromkeys(plan.conservative_candidates, 2)
+    forced.update(forced_mcs_by_candidate or {})
     if any(type(k) is not int or k not in candidate_data or type(v) is not int
            or not 0 <= v <= 27 for k, v in forced.items()):
         raise ValueError('Forced HARQ MCS must map scheduled candidate to NR table-2 MCS 0..27')
@@ -358,10 +418,11 @@ def finalize_causal_whole_grant_links(
                 if candidate in forced:
                     flat[item_index] = forced[candidate]
             mcs = flat.reshape_as(mcs)
-        _, _, _, tbler, _ = phy(
+        _, _, _, tbler, bler = phy(
             mcs_index=mcs, sinr=actual, mcs_table_index=config.mcs_table_index,
             mcs_category=config.mcs_category,
         )
+        tbler = _validate_phy_tbler(tbler, bler)
         mcs_cpu = mcs.reshape(-1).detach().to(device="cpu", dtype=torch.long).tolist()
         tbler_cpu = tbler.reshape(-1).detach().to(device="cpu").tolist()
         if len(mcs_cpu) != len(items) or len(tbler_cpu) != len(items):

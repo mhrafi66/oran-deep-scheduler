@@ -35,7 +35,7 @@ def _inverse_softplus(x: float) -> float:
 
 
 class WAdaptiveVMPOPrices(nn.Module):
-    """Positive E-step temperature eta and M-step KL penalty alpha.
+    """Positive E-step temperature eta and projected nonnegative KL price alpha.
 
     eta minimizes eta*(eps_E + logmeanexp(elite A / eta)). The actor receives
     detached elite weights. alpha minimizes alpha*(eps_KL - measured_KL), which
@@ -44,7 +44,7 @@ class WAdaptiveVMPOPrices(nn.Module):
     """
 
     def __init__(self, *, eta_init: float = 1., alpha_init: float = .1,
-                 epsilon_e: float = .1, epsilon_kl: float = .02):
+                 epsilon_e: float = .1, epsilon_kl: float = .42):
         super().__init__()
         if not (math.isfinite(epsilon_e) and epsilon_e > 0
                 and math.isfinite(epsilon_kl) and epsilon_kl > 0):
@@ -52,13 +52,16 @@ class WAdaptiveVMPOPrices(nn.Module):
         self.epsilon_e = float(epsilon_e)
         self.epsilon_kl = float(epsilon_kl)
         self.raw_eta = nn.Parameter(torch.tensor(_inverse_softplus(eta_init), dtype=torch.float32))
-        self.raw_alpha = nn.Parameter(torch.tensor(_inverse_softplus(alpha_init), dtype=torch.float32))
+        if not math.isfinite(alpha_init) or alpha_init < 0:
+            raise ValueError('Nonnegative finite alpha initialization required')
+        # Historical parameter name; v2 stores alpha itself, not softplus(alpha).
+        self.raw_alpha = nn.Parameter(torch.tensor(alpha_init, dtype=torch.float32))
 
     def eta(self) -> torch.Tensor:
         return F.softplus(self.raw_eta) + 1e-6
 
     def alpha(self) -> torch.Tensor:
-        return F.softplus(self.raw_alpha) + 1e-8
+        return self.raw_alpha.clamp_min(0.)
 
     def temperature_loss(self, frozen_advantages: torch.Tensor) -> torch.Tensor:
         a = frozen_advantages.detach().to(device=self.raw_eta.device, dtype=self.raw_eta.dtype)
@@ -85,7 +88,7 @@ class WAdaptiveVMPOPrices(nn.Module):
     def clamp_parameters_(self):
         # Numerical safeguard; positive support is imposed by softplus above.
         self.raw_eta.clamp_(-12., 12.)
-        self.raw_alpha.clamp_(-12., 12.)
+        self.raw_alpha.clamp_(min=0.)
 
 
 @dataclass(frozen=True)
@@ -115,7 +118,7 @@ def w_adaptive_vmpo_step(*, actor: WWholeGroupActor,
                          eta_optimizer: torch.optim.Optimizer,
                          alpha_optimizer: torch.optim.Optimizer,
                          batch: WPhysicalActorBatch,
-                         max_grad_norm: float = 1.) -> WAdaptiveStepResult:
+                         max_grad_norm: float = 1., eta_steps: int = 10) -> WAdaptiveStepResult:
     """One bounded on-policy W update; adapt eta/alpha with separate optimizers.
 
     Restores *both* actor weights and actor-optimizer moments if measured
@@ -128,6 +131,8 @@ def w_adaptive_vmpo_step(*, actor: WWholeGroupActor,
         raise TypeError('W adaptive update requires frozen cohort and V-MPO prices')
     if any(p.requires_grad for p in reference.parameters()):
         raise ValueError('The generating behavior policy must be frozen')
+    if eta_steps != 10:
+        raise ValueError('W requires ten temperature-dual steps per update')
     if not math.isfinite(max_grad_norm) or max_grad_norm <= 0:
         raise ValueError('Invalid W actor gradient norm cap')
     if next(actor.parameters()).device != prices.raw_eta.device:
@@ -142,24 +147,27 @@ def w_adaptive_vmpo_step(*, actor: WWholeGroupActor,
     old_adv_std = float((advantages-advantages.mean()).square().mean().sqrt())
 
     # FAIL CLOSED before modifying any optimizer: a fresh cohort MUST have
-    # exactly the parameters that generated its recorded native decisions.
+    # a reference that reproduces its recorded native decisions.
     actor_optimizer.zero_grad(set_to_none=True)
     logp, kl = _whole_world_replay_and_reference_kl(actor, reference, batch)
     kl_before = float(kl.detach().mean())
-    if not math.isfinite(kl_before) or kl_before > 1e-5:
-        raise ValueError('New W cohort must begin at its frozen generating actor')
+    if not math.isfinite(kl_before) or kl_before > prices.epsilon_kl:
+        raise ValueError('W actor exceeds frozen-reference KL budget before fitting')
 
     # E-step dual minimization uses ONLY the frozen physical advantages.
-    eta_optimizer.zero_grad(set_to_none=True)
-    e_loss = prices.temperature_loss(advantages)
-    if not bool(torch.isfinite(e_loss)):
-        raise ValueError('Nonfinite W temperature objective')
-    e_loss.backward()
-    eta_optimizer.step()
-    prices.clamp_parameters_()
+    for _ in range(eta_steps):
+        eta_optimizer.zero_grad(set_to_none=True)
+        e_loss = prices.temperature_loss(advantages)
+        if not bool(torch.isfinite(e_loss)):
+            raise ValueError('Nonfinite W temperature objective')
+        e_loss.backward()
+        if not bool(torch.isfinite(prices.raw_eta.grad).all()):
+            raise ValueError('Nonfinite W temperature gradient')
+        eta_optimizer.step()
+        prices.clamp_parameters_()
 
     # M-step: joint logp of complete 21-cell world action per physical TTI;
-    # KL is an exact old-vs-new categorical calculation, averaged per cell.
+    # KL is the sum of exact old-vs-new band/cell categorical KLs per world TTI.
     loss, _, _, top, weights = w_vmpo_objectives(
         logp, advantages.to(logp.dtype), prices.eta().detach(), kl,
         prices.alpha().detach(), top_fraction=.5, epsilon_e=prices.epsilon_e,
@@ -175,11 +183,18 @@ def w_adaptive_vmpo_step(*, actor: WWholeGroupActor,
                   for k,t in actor.state_dict().items())
     if not changed:
         raise RuntimeError('V-MPO actor did not update parameters')
-    with torch.no_grad():
-        _, after_kls = _whole_world_replay_and_reference_kl(actor, reference, batch)
-        new_kl = float(after_kls.mean())
+    try:
+        with torch.no_grad():
+            _, after_kls = _whole_world_replay_and_reference_kl(actor, reference, batch)
+            new_kl = float(after_kls.mean())
+    except Exception:
+        actor.load_state_dict(prior_parameters)
+        actor_optimizer.load_state_dict(prior_optimizer)
+        raise
     if not math.isfinite(new_kl) or new_kl < -1e-5:
-        raise ValueError('Invalid W updated exact reference KL')
+        actor.load_state_dict(prior_parameters)
+        actor_optimizer.load_state_dict(prior_optimizer)
+        raise ValueError('Invalid W updated exact reference KL; actor and optimizer restored')
     accepted = new_kl <= prices.epsilon_kl + 1e-6
     if not accepted:
         actor.load_state_dict(prior_parameters)
@@ -188,11 +203,12 @@ def w_adaptive_vmpo_step(*, actor: WWholeGroupActor,
 
     # Constraint dual minimization = ascent for KL > budget. Its measured
     # input is *not* differentiated through the actor or reference.
-    alpha_optimizer.zero_grad(set_to_none=True)
+    # Canonical projected ascent, not Adam in a transformed coordinate.
+    # The legacy optimizer argument is retained for old driver call signatures;
+    # its state remains empty and it never updates alpha in this routine.
     a_loss = prices.multiplier_loss(torch.tensor(new_kl, device=prices.raw_alpha.device))
-    a_loss.backward()
-    alpha_optimizer.step()
-    prices.clamp_parameters_()
+    with torch.no_grad():
+        prices.raw_alpha.add_(.01 * (new_kl - prices.epsilon_kl)).clamp_(min=0.)
 
     return WAdaptiveStepResult(
         accepted=accepted, actor_loss=float(loss.detach()),

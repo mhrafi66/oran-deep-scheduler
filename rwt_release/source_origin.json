@@ -1,0 +1,7 @@
+{
+  "archive": "ORAN_X_CHPC_Source_20261112(1).zip",
+  "archive_sha256": "7dc3405df5a443f79405a642bea99dc116d213ef64cf253a4a30d9787dd78dde",
+  "source_sha256": "2a89c67b7e2631660dbe74f144afe3ed3e7e91c3ddd0d5c285e6a45bee3b3cee",
+  "git_status": "Extracted export; live CHPC checkout and Git status unavailable",
+  "authority": "Latest retrieved integrated export, includes prior X repair; preserve S/X/P and PHY bytes"
+}

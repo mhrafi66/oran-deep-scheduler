@@ -1,0 +1,1250 @@
+{
+ "definition": "bitwise: every MU score call (band, candidate set, float32 bits of total and per-UE rates), every SDS result (allocation tensor, rate/PF-sum bits, evaluation count), teacher labels (values, dtype, device) and stats",
+ "corpus_totals": {
+  "score_calls": 53988,
+  "ttis": 88,
+  "exact_eager": true,
+  "exact_graph": true,
+  "fallbacks": 0
+ },
+ "tie_statistics": {
+  "slots": 8708,
+  "contested_slots": 7303,
+  "exact_top_ties": 0,
+  "near_top_ties_rel1e6": 0,
+  "slots_no_passing_candidate": 806
+ },
+ "corpus_episodes": [
+  {
+   "file": "parity_both_R_c2_u40_s73100021_heavy.json",
+   "arch": "R",
+   "cells": 2,
+   "users": 40,
+   "seed": 73100021,
+   "protocol_over": {
+    "arrival_probability": 0.9,
+    "packet_bytes": 512
+   },
+   "ttis": 8,
+   "score_calls": 4029,
+   "fallbacks": 0,
+   "exact": {
+    "eager": true,
+    "graph": true
+   },
+   "ref_seconds": 36.038527448428795,
+   "mode_seconds": {
+    "eager": 4.847353144781664,
+    "graph": 1.680732489330694
+   },
+   "max_abs_score_diff": 0.0,
+   "nonzero_assignments": 693,
+   "retries": 24,
+   "available_rbgs": 150,
+   "ttis_with_zero_available_rbgs": 3,
+   "tie_stats": {
+    "slots": 617,
+    "contested_slots": 530,
+    "exact_top_ties": 0,
+    "near_top_ties_rel1e6": 0,
+    "slots_no_passing_candidate": 74
+   }
+  },
+  {
+   "file": "parity_both_R_c2_u8_s73100031_smallpool.json",
+   "arch": "R",
+   "cells": 2,
+   "users": 8,
+   "seed": 73100031,
+   "protocol_over": {},
+   "ttis": 10,
+   "score_calls": 1143,
+   "fallbacks": 0,
+   "exact": {
+    "eager": true,
+    "graph": true
+   },
+   "ref_seconds": 4.351569215068594,
+   "mode_seconds": {
+    "eager": 1.4742151810787618,
+    "graph": 0.5941568207927048
+   },
+   "max_abs_score_diff": 0.0,
+   "nonzero_assignments": 414,
+   "retries": 12,
+   "available_rbgs": 234,
+   "ttis_with_zero_available_rbgs": 2,
+   "tie_stats": {
+    "slots": 297,
+    "contested_slots": 125,
+    "exact_top_ties": 0,
+    "near_top_ties_rel1e6": 0,
+    "slots_no_passing_candidate": 81
+   }
+  },
+  {
+   "file": "parity_both_R_c3_u40_s73100011_train.json",
+   "arch": "R",
+   "cells": 3,
+   "users": 40,
+   "seed": 73100011,
+   "protocol_over": {},
+   "ttis": 10,
+   "score_calls": 8462,
+   "fallbacks": 0,
+   "exact": {
+    "eager": true,
+    "graph": true
+   },
+   "ref_seconds": 32.40131938876584,
+   "mode_seconds": {
+    "eager": 9.977633735630661,
+    "graph": 3.45283359894529
+   },
+   "max_abs_score_diff": 0.0,
+   "nonzero_assignments": 1684,
+   "retries": 48,
+   "available_rbgs": 324,
+   "ttis_with_zero_available_rbgs": 2,
+   "tie_stats": {
+    "slots": 1492,
+    "contested_slots": 1234,
+    "exact_top_ties": 0,
+    "near_top_ties_rel1e6": 0,
+    "slots_no_passing_candidate": 132
+   }
+  },
+  {
+   "file": "parity_both_T_c2_u16_s73100032_freshcsi.json",
+   "arch": "T",
+   "cells": 2,
+   "users": 16,
+   "seed": 73100032,
+   "protocol_over": {
+    "report_age": 0,
+    "report_period": 1,
+    "missing": 0.0
+   },
+   "ttis": 10,
+   "score_calls": 4230,
+   "fallbacks": 0,
+   "exact": {
+    "eager": true,
+    "graph": true
+   },
+   "ref_seconds": 15.86994754220359,
+   "mode_seconds": {
+    "eager": 4.727344115730375,
+    "graph": 1.765771951759234
+   },
+   "max_abs_score_diff": 0.0,
+   "nonzero_assignments": 1095,
+   "retries": 23,
+   "available_rbgs": 198,
+   "ttis_with_zero_available_rbgs": 3,
+   "tie_stats": {
+    "slots": 900,
+    "contested_slots": 749,
+    "exact_top_ties": 0,
+    "near_top_ties_rel1e6": 0,
+    "slots_no_passing_candidate": 3
+   }
+  },
+  {
+   "file": "parity_both_T_c2_u40_s73100022_light.json",
+   "arch": "T",
+   "cells": 2,
+   "users": 40,
+   "seed": 73100022,
+   "protocol_over": {
+    "arrival_probability": 0.1,
+    "deadline": 12
+   },
+   "ttis": 8,
+   "score_calls": 3816,
+   "fallbacks": 0,
+   "exact": {
+    "eager": true,
+    "graph": true
+   },
+   "ref_seconds": 14.924580914201215,
+   "mode_seconds": {
+    "eager": 4.499908808618784,
+    "graph": 1.593591082142666
+   },
+   "max_abs_score_diff": 0.0,
+   "nonzero_assignments": 648,
+   "retries": 43,
+   "available_rbgs": 144,
+   "ttis_with_zero_available_rbgs": 4,
+   "tie_stats": {
+    "slots": 576,
+    "contested_slots": 501,
+    "exact_top_ties": 0,
+    "near_top_ties_rel1e6": 0,
+    "slots_no_passing_candidate": 72
+   }
+  },
+  {
+   "file": "parity_both_T_c3_u40_s73100013_train.json",
+   "arch": "T",
+   "cells": 3,
+   "users": 40,
+   "seed": 73100013,
+   "protocol_over": {},
+   "ttis": 10,
+   "score_calls": 8871,
+   "fallbacks": 0,
+   "exact": {
+    "eager": true,
+    "graph": true
+   },
+   "ref_seconds": 35.77666661888361,
+   "mode_seconds": {
+    "eager": 10.44851350132376,
+    "graph": 3.624224096769467
+   },
+   "max_abs_score_diff": 0.0,
+   "nonzero_assignments": 1716,
+   "retries": 47,
+   "available_rbgs": 324,
+   "ttis_with_zero_available_rbgs": 3,
+   "tie_stats": {
+    "slots": 1536,
+    "contested_slots": 1313,
+    "exact_top_ties": 0,
+    "near_top_ties_rel1e6": 0,
+    "slots_no_passing_candidate": 144
+   }
+  },
+  {
+   "file": "parity_both_W_c2_u40_s73100001_smoke.json",
+   "arch": "W",
+   "cells": 2,
+   "users": 40,
+   "seed": 73100001,
+   "protocol_over": {},
+   "ttis": 4,
+   "score_calls": 3366,
+   "fallbacks": 0,
+   "exact": {
+    "eager": true,
+    "graph": true
+   },
+   "ref_seconds": 12.882926776073873,
+   "mode_seconds": {
+    "eager": 4.012614250881597,
+    "graph": 1.4094773521646857
+   },
+   "max_abs_score_diff": 0.0,
+   "nonzero_assignments": 135,
+   "retries": 1,
+   "available_rbgs": 135,
+   "ttis_with_zero_available_rbgs": 0,
+   "tie_stats": {
+    "slots": 0,
+    "contested_slots": 0,
+    "exact_top_ties": 0,
+    "near_top_ties_rel1e6": 0,
+    "slots_no_passing_candidate": 0
+   }
+  },
+  {
+   "file": "parity_both_W_c2_u40_s73100023_noisycsi.json",
+   "arch": "W",
+   "cells": 2,
+   "users": 40,
+   "seed": 73100023,
+   "protocol_over": {
+    "missing": 0.25,
+    "nmse_db": -8.0,
+    "speed_kmh": 120.0
+   },
+   "ttis": 8,
+   "score_calls": 3502,
+   "fallbacks": 0,
+   "exact": {
+    "eager": true,
+    "graph": true
+   },
+   "ref_seconds": 22.988300716970116,
+   "mode_seconds": {
+    "eager": 4.359187786933035,
+    "graph": 1.594511090312153
+   },
+   "max_abs_score_diff": 0.0,
+   "nonzero_assignments": 144,
+   "retries": 34,
+   "available_rbgs": 144,
+   "ttis_with_zero_available_rbgs": 3,
+   "tie_stats": {
+    "slots": 555,
+    "contested_slots": 451,
+    "exact_top_ties": 0,
+    "near_top_ties_rel1e6": 0,
+    "slots_no_passing_candidate": 79
+   }
+  },
+  {
+   "file": "parity_both_W_c2_u40_s73100033_harqheavy.json",
+   "arch": "W",
+   "cells": 2,
+   "users": 40,
+   "seed": 73100033,
+   "protocol_over": {
+    "ack_delay": 1,
+    "deadline": 3,
+    "arrival_probability": 0.95,
+    "packet_bytes": 1500
+   },
+   "ttis": 10,
+   "score_calls": 8010,
+   "fallbacks": 0,
+   "exact": {
+    "eager": true,
+    "graph": true
+   },
+   "ref_seconds": 31.909593414748088,
+   "mode_seconds": {
+    "eager": 9.162073772866279,
+    "graph": 3.4352751462720335
+   },
+   "max_abs_score_diff": 0.0,
+   "nonzero_assignments": 243,
+   "retries": 3,
+   "available_rbgs": 315,
+   "ttis_with_zero_available_rbgs": 0,
+   "tie_stats": {
+    "slots": 1269,
+    "contested_slots": 1161,
+    "exact_top_ties": 0,
+    "near_top_ties_rel1e6": 0,
+    "slots_no_passing_candidate": 74
+   }
+  },
+  {
+   "file": "parity_both_W_c3_u40_s73100012_train.json",
+   "arch": "W",
+   "cells": 3,
+   "users": 40,
+   "seed": 73100012,
+   "protocol_over": {},
+   "ttis": 10,
+   "score_calls": 8559,
+   "fallbacks": 0,
+   "exact": {
+    "eager": true,
+    "graph": true
+   },
+   "ref_seconds": 32.20642193965614,
+   "mode_seconds": {
+    "eager": 9.858473145635799,
+    "graph": 3.615070772357285
+   },
+   "max_abs_score_diff": 0.0,
+   "nonzero_assignments": 326,
+   "retries": 43,
+   "available_rbgs": 326,
+   "ttis_with_zero_available_rbgs": 2,
+   "tie_stats": {
+    "slots": 1466,
+    "contested_slots": 1239,
+    "exact_top_ties": 0,
+    "near_top_ties_rel1e6": 0,
+    "slots_no_passing_candidate": 147
+   }
+  }
+ ],
+ "early_runs": [
+  {
+   "file": "parity_eager_R_c3_u40_s73100001.json",
+   "arch": "R",
+   "ttis": 6,
+   "score_calls": 5417,
+   "all_exact": true,
+   "fallbacks": 0
+  },
+  {
+   "file": "parity_graph_R_c3_u40_s73100001.json",
+   "arch": "R",
+   "ttis": 6,
+   "score_calls": 5417,
+   "all_exact": true,
+   "fallbacks": 0
+  }
+ ],
+ "benchmark_15cell_label_parity": {
+  "R": {
+   "ttis": 16,
+   "evaluations": 42753,
+   "labels_equal": {
+    "eager": true,
+    "graph": true
+   }
+  },
+  "T": {
+   "ttis": 16,
+   "evaluations": 42753,
+   "labels_equal": {
+    "eager": true,
+    "graph": true
+   }
+  },
+  "W": {
+   "ttis": 16,
+   "evaluations": 42753,
+   "labels_equal": {
+    "eager": true,
+    "graph": true
+   }
+  }
+ },
+ "training_compatibility": {
+  "graph": {
+   "mode": "graph",
+   "cells": 2,
+   "seed": 73200001,
+   "archs": {
+    "R": {
+     "teacher_evaluations": 5742,
+     "collection_seconds_reference": 46.611738882027566,
+     "collection_seconds_fast": 34.11315180710517,
+     "metrics_identical": true,
+     "allocation_sha256_equal": true,
+     "trajectory_records_identical": true,
+     "frames_identical": true,
+     "rng_after_collection_identical": true,
+     "imitation_rows_identical": true,
+     "imitation_rows": [
+      {
+       "loss": 1.7967704758048058,
+       "gradient_norm": 2.093186616897583,
+       "learning_rate": 0.0001,
+       "genuine_labels": 1287,
+       "source": "teacher_demonstration_data",
+       "stop_gradient_alignment": {
+        "genuine_heads": [
+         18,
+         18,
+         0,
+         0,
+         0,
+         0,
+         0,
+         0
+        ],
+        "stop_gradient_norm": [
+         0.0014001999516040087,
+         0.01506570354104042,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0
+        ],
+        "stage0_cosine": [
+         0.9999998807907104,
+         -0.8756784796714783,
+         null,
+         null,
+         null,
+         null,
+         null,
+         null
+        ]
+       }
+      },
+      {
+       "loss": 1.7948661763221025,
+       "gradient_norm": 2.143278121948242,
+       "learning_rate": 0.0001,
+       "genuine_labels": 1287,
+       "source": "teacher_demonstration_data",
+       "stop_gradient_alignment": {
+        "genuine_heads": [
+         18,
+         18,
+         0,
+         0,
+         0,
+         0,
+         0,
+         0
+        ],
+        "stop_gradient_norm": [
+         0.0014001999516040087,
+         0.01506570354104042,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0
+        ],
+        "stage0_cosine": [
+         0.9999998807907104,
+         -0.8756784796714783,
+         null,
+         null,
+         null,
+         null,
+         null,
+         null
+        ]
+       }
+      },
+      {
+       "loss": 1.7928644474595785,
+       "gradient_norm": 2.193338632583618,
+       "learning_rate": 0.0001,
+       "genuine_labels": 1287,
+       "source": "teacher_demonstration_data",
+       "stop_gradient_alignment": {
+        "genuine_heads": [
+         18,
+         18,
+         0,
+         0,
+         0,
+         0,
+         0,
+         0
+        ],
+        "stop_gradient_norm": [
+         0.0014001999516040087,
+         0.01506570354104042,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0
+        ],
+        "stage0_cosine": [
+         0.9999998807907104,
+         -0.8756784796714783,
+         null,
+         null,
+         null,
+         null,
+         null,
+         null
+        ]
+       }
+      },
+      {
+       "loss": 1.7907706964761019,
+       "gradient_norm": 2.243041515350342,
+       "learning_rate": 0.0001,
+       "genuine_labels": 1287,
+       "source": "teacher_demonstration_data",
+       "stop_gradient_alignment": {
+        "genuine_heads": [
+         18,
+         18,
+         0,
+         0,
+         0,
+         0,
+         0,
+         0
+        ],
+        "stop_gradient_norm": [
+         0.0014001999516040087,
+         0.01506570354104042,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0
+        ],
+        "stage0_cosine": [
+         0.9999998807907104,
+         -0.8756784796714783,
+         null,
+         null,
+         null,
+         null,
+         null,
+         null
+        ]
+       }
+      }
+     ],
+     "actor_parameters_identical": true,
+     "optimizer_state_identical": true,
+     "reference_vs_reference_control": {
+      "imitation_rows_identical": true,
+      "actor_parameters_identical": true,
+      "optimizer_state_identical": true
+     },
+     "timely_fraction": 0.0625,
+     "scheduled_transport_blocks": 118,
+     "all_identical": true
+    },
+    "W": {
+     "teacher_evaluations": 5742,
+     "collection_seconds_reference": 126.15115778893232,
+     "collection_seconds_fast": 49.7823006559629,
+     "metrics_identical": true,
+     "allocation_sha256_equal": true,
+     "trajectory_records_identical": true,
+     "frames_identical": true,
+     "rng_after_collection_identical": true,
+     "imitation_rows_identical": true,
+     "imitation_rows": [
+      {
+       "loss": 2.188822274329141,
+       "gradient_norm": 2.5468173027038574,
+       "learning_rate": 0.0001,
+       "genuine_labels": 252,
+       "source": "teacher_demonstration_data",
+       "stop_gradient_alignment": null
+      },
+      {
+       "loss": 2.184274291153997,
+       "gradient_norm": 2.469252586364746,
+       "learning_rate": 0.0001,
+       "genuine_labels": 252,
+       "source": "teacher_demonstration_data",
+       "stop_gradient_alignment": null
+      },
+      {
+       "loss": 2.1795979149173945,
+       "gradient_norm": 2.3326892852783203,
+       "learning_rate": 0.0001,
+       "genuine_labels": 252,
+       "source": "teacher_demonstration_data",
+       "stop_gradient_alignment": null
+      },
+      {
+       "loss": 2.174945963313803,
+       "gradient_norm": 2.1926214694976807,
+       "learning_rate": 0.0001,
+       "genuine_labels": 252,
+       "source": "teacher_demonstration_data",
+       "stop_gradient_alignment": null
+      }
+     ],
+     "actor_parameters_identical": true,
+     "optimizer_state_identical": true,
+     "reference_vs_reference_control": {
+      "imitation_rows_identical": true,
+      "actor_parameters_identical": true,
+      "optimizer_state_identical": true
+     },
+     "timely_fraction": 0.0625,
+     "scheduled_transport_blocks": 118,
+     "all_identical": true
+    },
+    "T": {
+     "teacher_evaluations": 5742,
+     "collection_seconds_reference": 45.23100469307974,
+     "collection_seconds_fast": 25.350908566033468,
+     "metrics_identical": true,
+     "allocation_sha256_equal": true,
+     "trajectory_records_identical": true,
+     "frames_identical": true,
+     "rng_after_collection_identical": true,
+     "imitation_rows_identical": true,
+     "imitation_rows": [
+      {
+       "loss": 1.5981488970072648,
+       "gradient_norm": 0.5629478693008423,
+       "learning_rate": 0.0001,
+       "genuine_labels": 1305,
+       "source": "teacher_demonstration_data",
+       "stop_gradient_alignment": {
+        "genuine_heads": [
+         18,
+         18,
+         0,
+         0,
+         0,
+         0,
+         0,
+         0
+        ],
+        "stop_gradient_norm": [
+         0.0024786610156297684,
+         0.0020810365676879883,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0
+        ],
+        "stage0_cosine": [
+         1.0000001192092896,
+         -0.6662747263908386,
+         null,
+         null,
+         null,
+         null,
+         null,
+         null
+        ]
+       }
+      },
+      {
+       "loss": 1.5974110621027648,
+       "gradient_norm": 0.5530565977096558,
+       "learning_rate": 0.0001,
+       "genuine_labels": 1305,
+       "source": "teacher_demonstration_data",
+       "stop_gradient_alignment": {
+        "genuine_heads": [
+         18,
+         18,
+         0,
+         0,
+         0,
+         0,
+         0,
+         0
+        ],
+        "stop_gradient_norm": [
+         0.0024786610156297684,
+         0.0020810365676879883,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0
+        ],
+        "stage0_cosine": [
+         1.0000001192092896,
+         -0.6662747263908386,
+         null,
+         null,
+         null,
+         null,
+         null,
+         null
+        ]
+       }
+      },
+      {
+       "loss": 1.5950577205055931,
+       "gradient_norm": 0.5433694124221802,
+       "learning_rate": 0.0001,
+       "genuine_labels": 1305,
+       "source": "teacher_demonstration_data",
+       "stop_gradient_alignment": {
+        "genuine_heads": [
+         18,
+         18,
+         0,
+         0,
+         0,
+         0,
+         0,
+         0
+        ],
+        "stop_gradient_norm": [
+         0.0024786610156297684,
+         0.0020810365676879883,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0
+        ],
+        "stage0_cosine": [
+         1.0000001192092896,
+         -0.6662747263908386,
+         null,
+         null,
+         null,
+         null,
+         null,
+         null
+        ]
+       }
+      },
+      {
+       "loss": 1.5917707610481073,
+       "gradient_norm": 0.5386247038841248,
+       "learning_rate": 0.0001,
+       "genuine_labels": 1305,
+       "source": "teacher_demonstration_data",
+       "stop_gradient_alignment": {
+        "genuine_heads": [
+         18,
+         18,
+         0,
+         0,
+         0,
+         0,
+         0,
+         0
+        ],
+        "stop_gradient_norm": [
+         0.0024786610156297684,
+         0.0020810365676879883,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0
+        ],
+        "stage0_cosine": [
+         1.0000001192092896,
+         -0.6662747263908386,
+         null,
+         null,
+         null,
+         null,
+         null,
+         null
+        ]
+       }
+      }
+     ],
+     "actor_parameters_identical": true,
+     "optimizer_state_identical": true,
+     "reference_vs_reference_control": {
+      "imitation_rows_identical": true,
+      "actor_parameters_identical": true,
+      "optimizer_state_identical": true
+     },
+     "timely_fraction": 0.0625,
+     "scheduled_transport_blocks": 118,
+     "all_identical": true
+    }
+   }
+  },
+  "eager": {
+   "mode": "eager",
+   "cells": 2,
+   "seed": 73200001,
+   "archs": {
+    "R": {
+     "teacher_evaluations": 5742,
+     "collection_seconds_reference": 45.7713390821591,
+     "collection_seconds_fast": 29.774581567849964,
+     "metrics_identical": true,
+     "allocation_sha256_equal": true,
+     "trajectory_records_identical": true,
+     "frames_identical": true,
+     "rng_after_collection_identical": true,
+     "imitation_rows_identical": true,
+     "imitation_rows": [
+      {
+       "loss": 1.7967704758048058,
+       "gradient_norm": 2.093186616897583,
+       "learning_rate": 0.0001,
+       "genuine_labels": 1287,
+       "source": "teacher_demonstration_data",
+       "stop_gradient_alignment": {
+        "genuine_heads": [
+         18,
+         18,
+         0,
+         0,
+         0,
+         0,
+         0,
+         0
+        ],
+        "stop_gradient_norm": [
+         0.0014001999516040087,
+         0.01506570354104042,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0
+        ],
+        "stage0_cosine": [
+         0.9999998807907104,
+         -0.8756784796714783,
+         null,
+         null,
+         null,
+         null,
+         null,
+         null
+        ]
+       }
+      },
+      {
+       "loss": 1.7948661763221025,
+       "gradient_norm": 2.143278121948242,
+       "learning_rate": 0.0001,
+       "genuine_labels": 1287,
+       "source": "teacher_demonstration_data",
+       "stop_gradient_alignment": {
+        "genuine_heads": [
+         18,
+         18,
+         0,
+         0,
+         0,
+         0,
+         0,
+         0
+        ],
+        "stop_gradient_norm": [
+         0.0014001999516040087,
+         0.01506570354104042,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0
+        ],
+        "stage0_cosine": [
+         0.9999998807907104,
+         -0.8756784796714783,
+         null,
+         null,
+         null,
+         null,
+         null,
+         null
+        ]
+       }
+      },
+      {
+       "loss": 1.7928644474595785,
+       "gradient_norm": 2.193338632583618,
+       "learning_rate": 0.0001,
+       "genuine_labels": 1287,
+       "source": "teacher_demonstration_data",
+       "stop_gradient_alignment": {
+        "genuine_heads": [
+         18,
+         18,
+         0,
+         0,
+         0,
+         0,
+         0,
+         0
+        ],
+        "stop_gradient_norm": [
+         0.0014001999516040087,
+         0.01506570354104042,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0
+        ],
+        "stage0_cosine": [
+         0.9999998807907104,
+         -0.8756784796714783,
+         null,
+         null,
+         null,
+         null,
+         null,
+         null
+        ]
+       }
+      },
+      {
+       "loss": 1.7907706964761019,
+       "gradient_norm": 2.243041515350342,
+       "learning_rate": 0.0001,
+       "genuine_labels": 1287,
+       "source": "teacher_demonstration_data",
+       "stop_gradient_alignment": {
+        "genuine_heads": [
+         18,
+         18,
+         0,
+         0,
+         0,
+         0,
+         0,
+         0
+        ],
+        "stop_gradient_norm": [
+         0.0014001999516040087,
+         0.01506570354104042,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0
+        ],
+        "stage0_cosine": [
+         0.9999998807907104,
+         -0.8756784796714783,
+         null,
+         null,
+         null,
+         null,
+         null,
+         null
+        ]
+       }
+      }
+     ],
+     "actor_parameters_identical": true,
+     "optimizer_state_identical": true,
+     "reference_vs_reference_control": {
+      "imitation_rows_identical": true,
+      "actor_parameters_identical": true,
+      "optimizer_state_identical": true
+     },
+     "timely_fraction": 0.0625,
+     "scheduled_transport_blocks": 118,
+     "all_identical": true
+    },
+    "W": {
+     "teacher_evaluations": 5742,
+     "collection_seconds_reference": 45.911541127134115,
+     "collection_seconds_fast": 31.12892946600914,
+     "metrics_identical": true,
+     "allocation_sha256_equal": true,
+     "trajectory_records_identical": true,
+     "frames_identical": true,
+     "rng_after_collection_identical": true,
+     "imitation_rows_identical": true,
+     "imitation_rows": [
+      {
+       "loss": 2.188822274329141,
+       "gradient_norm": 2.5468173027038574,
+       "learning_rate": 0.0001,
+       "genuine_labels": 252,
+       "source": "teacher_demonstration_data",
+       "stop_gradient_alignment": null
+      },
+      {
+       "loss": 2.184274291153997,
+       "gradient_norm": 2.469252586364746,
+       "learning_rate": 0.0001,
+       "genuine_labels": 252,
+       "source": "teacher_demonstration_data",
+       "stop_gradient_alignment": null
+      },
+      {
+       "loss": 2.1795979149173945,
+       "gradient_norm": 2.3326892852783203,
+       "learning_rate": 0.0001,
+       "genuine_labels": 252,
+       "source": "teacher_demonstration_data",
+       "stop_gradient_alignment": null
+      },
+      {
+       "loss": 2.174945963313803,
+       "gradient_norm": 2.1926214694976807,
+       "learning_rate": 0.0001,
+       "genuine_labels": 252,
+       "source": "teacher_demonstration_data",
+       "stop_gradient_alignment": null
+      }
+     ],
+     "actor_parameters_identical": true,
+     "optimizer_state_identical": true,
+     "reference_vs_reference_control": {
+      "imitation_rows_identical": true,
+      "actor_parameters_identical": true,
+      "optimizer_state_identical": true
+     },
+     "timely_fraction": 0.0625,
+     "scheduled_transport_blocks": 118,
+     "all_identical": true
+    },
+    "T": {
+     "teacher_evaluations": 5742,
+     "collection_seconds_reference": 44.20965121500194,
+     "collection_seconds_fast": 29.728414320154116,
+     "metrics_identical": true,
+     "allocation_sha256_equal": true,
+     "trajectory_records_identical": true,
+     "frames_identical": true,
+     "rng_after_collection_identical": true,
+     "imitation_rows_identical": true,
+     "imitation_rows": [
+      {
+       "loss": 1.5981488970072648,
+       "gradient_norm": 0.5629478693008423,
+       "learning_rate": 0.0001,
+       "genuine_labels": 1305,
+       "source": "teacher_demonstration_data",
+       "stop_gradient_alignment": {
+        "genuine_heads": [
+         18,
+         18,
+         0,
+         0,
+         0,
+         0,
+         0,
+         0
+        ],
+        "stop_gradient_norm": [
+         0.0024786610156297684,
+         0.0020810365676879883,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0
+        ],
+        "stage0_cosine": [
+         1.0000001192092896,
+         -0.6662747263908386,
+         null,
+         null,
+         null,
+         null,
+         null,
+         null
+        ]
+       }
+      },
+      {
+       "loss": 1.5974110621027648,
+       "gradient_norm": 0.5530565977096558,
+       "learning_rate": 0.0001,
+       "genuine_labels": 1305,
+       "source": "teacher_demonstration_data",
+       "stop_gradient_alignment": {
+        "genuine_heads": [
+         18,
+         18,
+         0,
+         0,
+         0,
+         0,
+         0,
+         0
+        ],
+        "stop_gradient_norm": [
+         0.0024786610156297684,
+         0.0020810365676879883,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0
+        ],
+        "stage0_cosine": [
+         1.0000001192092896,
+         -0.6662747263908386,
+         null,
+         null,
+         null,
+         null,
+         null,
+         null
+        ]
+       }
+      },
+      {
+       "loss": 1.5950577205055931,
+       "gradient_norm": 0.5433694124221802,
+       "learning_rate": 0.0001,
+       "genuine_labels": 1305,
+       "source": "teacher_demonstration_data",
+       "stop_gradient_alignment": {
+        "genuine_heads": [
+         18,
+         18,
+         0,
+         0,
+         0,
+         0,
+         0,
+         0
+        ],
+        "stop_gradient_norm": [
+         0.0024786610156297684,
+         0.0020810365676879883,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0
+        ],
+        "stage0_cosine": [
+         1.0000001192092896,
+         -0.6662747263908386,
+         null,
+         null,
+         null,
+         null,
+         null,
+         null
+        ]
+       }
+      },
+      {
+       "loss": 1.5917707610481073,
+       "gradient_norm": 0.5386247038841248,
+       "learning_rate": 0.0001,
+       "genuine_labels": 1305,
+       "source": "teacher_demonstration_data",
+       "stop_gradient_alignment": {
+        "genuine_heads": [
+         18,
+         18,
+         0,
+         0,
+         0,
+         0,
+         0,
+         0
+        ],
+        "stop_gradient_norm": [
+         0.0024786610156297684,
+         0.0020810365676879883,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0
+        ],
+        "stage0_cosine": [
+         1.0000001192092896,
+         -0.6662747263908386,
+         null,
+         null,
+         null,
+         null,
+         null,
+         null
+        ]
+       }
+      }
+     ],
+     "actor_parameters_identical": true,
+     "optimizer_state_identical": true,
+     "reference_vs_reference_control": {
+      "imitation_rows_identical": true,
+      "actor_parameters_identical": true,
+      "optimizer_state_identical": true
+     },
+     "timely_fraction": 0.0625,
+     "scheduled_transport_blocks": 118,
+     "all_identical": true
+    }
+   }
+  }
+ },
+ "tests": {
+  "pytest_new_teacher_fast.txt": "11 passed, 14 warnings in 407.28s (0:06:47)",
+  "pytest_scratch_patched_frozen.txt": "257 passed in 277.89s (0:04:37)",
+  "existing_suites/pytest_frozen.txt": "246 passed in 123.97s (0:02:03)",
+  "existing_suites/pytest_working.txt": "246 passed in 121.87s (0:02:01)"
+ }
+}

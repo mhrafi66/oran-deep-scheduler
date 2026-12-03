@@ -51,7 +51,8 @@ def x_public_aux_from_state(*,state,obs,reported_rates,rate_source:str,
         raise ValueError('X reported rate tensor must be [40,18] on policy device')
     if not bool(torch.isfinite(reported_rates).all()) or bool((reported_rates<0).any()):
         raise ValueError('X reported solo rate must be finite and nonnegative')
-    if not 0<data_re_per_rbg<=16*12*14:
+    re = torch.as_tensor(data_re_per_rbg,device=obs.ue.device,dtype=obs.ue.dtype)
+    if re.shape not in ((),(18,)) or not bool(((re>0)&(re<=16*12*14)).all()):
         raise ValueError('X nominal data RE geometry invalid')
     if state.packets is None:
         raise ValueError("X raw packet builder requires an actual public packet snapshot")
@@ -68,7 +69,7 @@ def x_public_aux_from_state(*,state,obs,reported_rates,rate_source:str,
             total+=float(packet.eligible_unsent_bytes)
             # Waiting-retry users have no legal new-data action this TTI.
             raw[pos,depth]=total if bool(obs.eligible[pos]) else 0.
-        estimates[pos]=reported_rates[u]*float(data_re_per_rbg)/8.
+        estimates[pos]=reported_rates[u]*re/8.
     result=XPublicAux(raw,estimates,rate_source)
     result.validate(obs)
     # By construction, the public EDF snapshot and the same normalized tensor
@@ -86,6 +87,7 @@ class XFullTrace(PortfolioTrace):
     goal_masks: torch.Tensor             # [4,41], including forced zero-padding
     proposals: tuple[tuple[tuple[int,...],...],...]
     genuine_components: torch.Tensor     # [16], 4 goal + 4 bundle + 8 residual
+    component_entropies: torch.Tensor
 
 
 class XCompletionBundleActor(nn.Module):
@@ -135,7 +137,7 @@ class XCompletionBundleActor(nn.Module):
             remaining=(used.sum(-1)<8)
             stream=(used*obs.ranks[None,:]).sum(-1)
             room=(stream[:,None]+obs.ranks[None,:])<=16
-            legal_band=(obs.rbg[:,2]>.5)[:,None]&obs.edge_valid.T&(~used)&remaining[:,None]&room
+            legal_band=(obs.rbg[:,2]>.5)[:,None]&(~used)&remaining[:,None]&room
             valid=valid&legal_band.any(0)[:,None]
             if goal_actions is not None:
                 goal=goal_actions[j]
@@ -206,6 +208,7 @@ class XCompletionBundleActor(nn.Module):
             legal_masks=torch.stack(residual_masks),component_logps=components,
             goal_actions=torch.stack(goals),bundle_actions=torch.stack(bundles),
             goal_masks=torch.stack(g_masks),proposals=tuple(proposals),
-            genuine_components=torch.tensor(component_genuine,dtype=torch.bool,device=device))
+            genuine_components=torch.tensor(component_genuine,dtype=torch.bool,device=device),
+            component_entropies=all_entropy)
 
     forward=rollout

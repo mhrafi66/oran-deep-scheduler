@@ -31,9 +31,10 @@ from oran_scheduler.rl.portfolio.x_actor import XCompletionBundleActor
 from oran_scheduler.rl.portfolio.p_planning import PCausalStudent
 from oran_scheduler.rl.portfolio.t_subset import TTwoLevelPrototype
 
-ACTORS={'S':SConditionalActor,'W':WWholeGroupActor,'X':XCompletionBundleActor,
+from oran_scheduler.rl.phase6_r_actor import RRelationalActor
+ACTORS={'R':RRelationalActor,'S':SConditionalActor,'W':WWholeGroupActor,'X':XCompletionBundleActor,
         'P':PCausalStudent,'T':TTwoLevelPrototype}
-PREFIX_COUNT={'S':16,'W':1,'X':16,'P':16,'T':9}
+PREFIX_COUNT={'R':8,'S':16,'W':1,'X':16,'P':16,'T':9}
 
 
 def portfolio_shortlist(architecture: str, candidate_ids=(0, 1)) -> tuple[int, ...]:
@@ -47,12 +48,17 @@ def portfolio_shortlist(architecture: str, candidate_ids=(0, 1)) -> tuple[int, .
 def evaluate_portfolio(*,arch,actor,seed,active_cells,packet_bytes,H,report,rates,power,noise,
                        greedy=True,record_evidence=False,return_trajectory=False,
                        capture_w_value_frames=False, capture_x_value_frames=False,
-                       frozen_service_duals=None, service_dual_version=0):
+                       frozen_service_duals=None, service_dual_version=0,
+                       capture_full_value_frames=False):
     if capture_w_value_frames and (arch != 'W' or not return_trajectory):
         raise ValueError('Training-only W value capture requires W physical trajectory return')
     if capture_x_value_frames and (arch != 'X' or not return_trajectory or capture_w_value_frames):
         raise ValueError('Training-only X value capture requires X physical trajectory return')
     value_frames=[]
+    full_frames=[]
+    if capture_full_value_frames and not return_trajectory:
+        raise ValueError("Full frames require native trajectory")
+    from oran_scheduler.rl.portfolio.network_models import capture_public_frame
     device=str(H.device)
     clock=Phase4CohortConfig(injection_ttis=5,max_deadline_ttis=4,max_ack_delay_ttis=2)
     network,cells=make_network(seed,active_cells,report,power,noise,clock,device,
@@ -72,6 +78,8 @@ def evaluate_portfolio(*,arch,actor,seed,active_cells,packet_bytes,H,report,rate
     network.reset(initial_arrivals={cid:offer() for cid in range(active_cells)})
     if capture_w_value_frames or capture_x_value_frames:
         value_frames.append(capture_w_causal_value_frame(network.states))
+    if capture_full_value_frames:
+        full_frames.append(capture_public_frame(network.states))
     decisions={};transmissions={}
     for cid in range(21):
         decisions[cid],transmissions[cid]=silent(cid,0,device)
@@ -86,6 +94,8 @@ def evaluate_portfolio(*,arch,actor,seed,active_cells,packet_bytes,H,report,rate
     assigned=0;mu=0;tail_txs=0
     for t in range(1,clock.total_ttis):
         decisions={};transmissions={};prefix_counts={};recorded={}
+        if capture_full_value_frames:
+            full_frames.append(capture_public_frame(network.states))
         if capture_w_value_frames or capture_x_value_frames:
             value_frames.append(capture_w_causal_value_frame(network.states))
         for cid in range(21):
@@ -197,6 +207,8 @@ def evaluate_portfolio(*,arch,actor,seed,active_cells,packet_bytes,H,report,rate
         physical_ttis=clock.total_ttis)
     # Training-only caller explicitly opts into live native trajectory. The
     # normal JSON smoke remains schema-compatible and never serializes graphs.
+    if capture_full_value_frames:
+        return row, trajectory, tuple(full_frames)
     if capture_w_value_frames or capture_x_value_frames:
         if len(value_frames) != clock.total_ttis:
             raise ValueError("Missing predecision causal value frames")

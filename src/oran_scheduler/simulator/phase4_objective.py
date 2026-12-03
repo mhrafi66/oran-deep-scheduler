@@ -81,6 +81,7 @@ class Phase4ObjectiveLedger:
         self._last_tti = -1
         self._offered_ue = [0] * self.num_ues
         self._timely_ue = [0] * self.num_ues
+        self._debt_ue = [0.0] * self.num_ues
         self._offered_class = [0] * 3
         self._failed_class = [0] * 3
         self._time_reward_bytes = 0
@@ -99,7 +100,7 @@ class Phase4ObjectiveLedger:
         return tuple(self._timely_ue)
 
     def demand_debt_bytes(self, ue: int) -> float:
-        return max(0.0, TARGET_Q * self._offered_ue[ue] - self._timely_ue[ue])
+        return self._debt_ue[ue]
 
     def accept(self, *, tti_index: int, events: Sequence[PacketEvent],
                offer_lookup: Mapping[int, PacketOffer]) -> ObjectiveIncrement:
@@ -167,6 +168,7 @@ class Phase4ObjectiveLedger:
         for i in range(self.num_ues):
             self._offered_ue[i] += offered_ue[i]
             self._timely_ue[i] += timely_ue[i]
+            self._debt_ue[i] = max(0., self._debt_ue[i]+TARGET_Q*offered_ue[i]-timely_ue[i])
         for k in range(3):
             self._offered_class[k] += offered_cls[k]
             self._failed_class[k] += failed_cls[k]

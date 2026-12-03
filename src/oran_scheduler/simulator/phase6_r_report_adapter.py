@@ -131,12 +131,12 @@ def svd_report_to_radio(
         frobenius = gram.abs().square().sum((-1,-2)) / torch.minimum(
             rank_i[:,None], rank_i[None,:]).to(torch.float32)[None,:,:]
         largest = torch.linalg.svdvals(gram)[...,0].square()
-        for j, u in enumerate(local):
-            for k, w in enumerate(local):
-                pair[:,u,w,0] = frobenius[:,j,k].real.clamp(0.,1.)
-                pair[:,u,w,1] = largest[:,j,k].real.clamp(0.,1.)
-                pair[:,u,w,2] = 1.
-                # pair[:,u,w,3] = 0: report ages equal in this adapter.
+        # One scatter per feature instead of thousands of GPU scalar launches
+        # for every 40-UE cell and physical boundary.
+        left,right = local_idx[:,None],local_idx[None,:]
+        pair[:,left,right,0] = frobenius.real.clamp(0.,1.)
+        pair[:,left,right,1] = largest.real.clamp(0.,1.)
+        pair[:,left,right,2] = 1.
 
     result = PublishedRadioTensors(
         report_tti, ue_radio.cpu(), reported.cpu(), edge.cpu(),

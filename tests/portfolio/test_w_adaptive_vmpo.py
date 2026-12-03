@@ -103,7 +103,9 @@ def test_adaptive_real_feedback_actor_and_duals_cpu(fake_freezer):
     assert float(r_prices.alpha().detach())==pytest.approx(result.alpha_after)
     assert float(r_prices.eta().detach())==pytest.approx(result.eta_after)
     assert len(r_actor_opt.state)>0
-    assert len(r_eopt.state)>0 and len(r_kopt.state)>0
+    assert len(r_eopt.state)>0 and len(r_kopt.state)==0
+    assert result.alpha_after == pytest.approx(max(0., result.alpha_before + .01*(result.reference_kl_after-prices.epsilon_kl)), abs=1e-7)
+    assert int(next(iter(r_eopt.state.values()))['step']) == 10
 
 
 def test_bad_behavior_reference_fails_without_modifying_duals_or_actor(fake_freezer):
