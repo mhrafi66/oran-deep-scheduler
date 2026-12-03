@@ -67,7 +67,8 @@ class TemporalTests(unittest.TestCase):
         for folder in ('temporal','full-scale'):
             for p in Path('configs',folder).glob('*.json'):
                 cfg=validate_config(json.loads(p.read_text()))
-                self.assertEqual(cfg['architecture'],p.stem)
+                # Variants are named <architecture>_<variant>.json, e.g. X_credit.json.
+                self.assertEqual(cfg['architecture'],p.stem.split('_')[0])
         cfg=json.loads(Path('configs/temporal/T.json').read_text())
         cfg['temporal']['injection']=4096
         with self.assertRaises(ValueError):validate_config(cfg)
