@@ -108,3 +108,57 @@ def test_measured_interference_shape_is_checked():
         base.make_plan(alloc, candidate, csi, reported_interference_w=torch.zeros((2, 17)))
     with pytest.raises(ValueError):
         base.make_plan(alloc, candidate, csi, reported_interference_w=-torch.ones((2, 18)))
+
+
+def test_background_cell_adds_full_load_isotropic_interference():
+    """A BackgroundCell is silent for scheduling but radiates P/T * H H^H."""
+    from oran_scheduler.simulator.phase4_coupled_phy import (
+        BackgroundCell, SilentCell, scheduled_interference_covariance)
+    g = torch.Generator().manual_seed(3)
+    h = torch.randn((2, 1, 3, 3, 4, 8), dtype=torch.complex64, generator=g)   # [UE, sym, SC, BS, RX, TX]
+    quiet = {0: SilentCell(0, 0), 1: SilentCell(1, 0), 2: SilentCell(2, 0)}
+    loud = {0: SilentCell(0, 0), 1: SilentCell(1, 0), 2: BackgroundCell(2, 0, 2.0)}
+    assert isinstance(loud[2], SilentCell)
+    zero = scheduled_interference_covariance(all_bs_channel=h, serving_cell_index=0, rbg_index=0,
+                                             transmissions=quiet)
+    assert torch.count_nonzero(zero) == 0
+    cov = scheduled_interference_covariance(all_bs_channel=h, serving_cell_index=0, rbg_index=0,
+                                            transmissions=loud)
+    hn = h[:, :, :, 2]
+    expected = (2.0 / 8) * hn @ hn.mH
+    assert torch.allclose(cov, expected, atol=1e-5)
+    # Own cell as background is ignored (never self-interference).
+    own = scheduled_interference_covariance(all_bs_channel=h, serving_cell_index=2, rbg_index=0,
+                                            transmissions=loud)
+    assert torch.count_nonzero(own) == 0
+
+
+def test_realistic_preset_includes_background_load():
+    from oran_scheduler.simulator.phase4_radio_fidelity import RadioFidelity
+    assert RadioFidelity.realistic().background_load and not RadioFidelity.legacy().background_load
+
+
+def test_olla_fast_start_uses_big_steps_until_first_ack():
+    from oran_scheduler.simulator.phase4_radio_fidelity import OuterLoopLA, RadioFidelity
+    msg = lambda ack, ue=0: SimpleNamespace(attempt=1, cell=0, ue=ue, ack=ack)
+    olla = OuterLoopLA(RadioFidelity(olla=True, olla_fast_start_step_db=3.0))
+    olla.update([msg(False), msg(False)])
+    assert olla.offset(0, 0) == pytest.approx(6.0)
+    olla.update([msg(True), msg(False)])
+    assert olla.offset(0, 0) == pytest.approx(6.0 - 1 / 9 + 1.0)
+    plain = OuterLoopLA(RadioFidelity(olla=True))
+    plain.update([msg(False), msg(False)])
+    assert plain.offset(0, 0) == pytest.approx(2.0)
+
+
+def test_olla_cell_prior_starts_new_ues_from_cell_mean():
+    from oran_scheduler.simulator.phase4_radio_fidelity import OuterLoopLA, RadioFidelity
+    msg = lambda ack, ue: SimpleNamespace(attempt=1, cell=0, ue=ue, ack=ack)
+    olla = OuterLoopLA(RadioFidelity(olla=True, olla_cell_prior=True))
+    olla.update([msg(False, 0)] * 4 + [msg(False, 1)] * 2)
+    # UE 1 started from UE 0's 4 dB, so it ends at 6 dB; a new UE starts at the mean, 5 dB.
+    assert olla.offset(0, 1) == pytest.approx(6.0)
+    assert olla.offset(0, 5) == pytest.approx(5.0)
+    assert olla.offset(1, 5) == 0.0                      # other cell: no data
+    olla.update([msg(False, 5)])
+    assert olla.offset(0, 5) == pytest.approx(6.0)

@@ -33,6 +33,22 @@ class SilentCell:
     decision_tti: int
 
 
+@dataclass(frozen=True)
+class BackgroundCell(SilentCell):
+    """A sector outside the simulated area, modelled as a fully loaded interferer.
+
+    Small runs simulate only a few cells in detail. The other sectors of the
+    21-sector layout still exist physically; leaving them silent would make
+    the network unrealistically quiet. A background cell schedules nobody
+    and is never decoded (it *is* a SilentCell for the scheduler), but on
+    every RBG it radiates ``tx_power_w`` spread evenly over its ports
+    (isotropic, i.e. random beams on average), the usual full-load
+    assumption for the outer tiers of a system simulation. It is declared
+    explicitly, so no cell is ever an implicit hidden interferer.
+    """
+    tx_power_w: float = 0.0
+
+
 CellTransmission = FrozenTransmitPlan | SilentCell
 
 
@@ -79,6 +95,10 @@ def scheduled_interference_covariance(
         if isinstance(plan, SilentCell):
             if plan.serving_cell_index != neighbor:
                 raise ValueError('Silent cell index mismatch')
+            if isinstance(plan, BackgroundCell) and plan.tx_power_w > 0:
+                # Full load, power split evenly over the T ports: P/T * H H^H.
+                hn = h[:, :, :, neighbor]
+                cov = cov + (plan.tx_power_w / T) * torch.einsum('usfrt,usfqt->usfrq', hn, hn.conj())
             continue
         if not isinstance(plan, FrozenTransmitPlan) or plan.serving_cell_index != neighbor:
             raise ValueError('Missing or invalid scheduled neighbor plan')

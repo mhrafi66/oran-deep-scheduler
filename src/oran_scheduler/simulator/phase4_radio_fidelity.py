@@ -67,6 +67,15 @@ class RadioFidelity:
     olla:
         Per-UE outer-loop correction of the MCS-selection SINR driven by
         first-transmission HARQ ACK/NACK.
+    olla_fast_start_step_db:
+        Step per NACK while a UE has not had its first ACK (0 = off, plain
+        OLLA). A cold-started UE whose CQI is several dB optimistic then
+        reaches a working MCS in a few transmissions instead of ~10; after
+        the first ACK the normal ``olla_step_db`` rule takes over.
+    olla_cell_prior:
+        A UE with no feedback yet starts from the mean offset of the UEs of
+        its cell that have feedback (a cell-level initial offset), instead
+        of from 0 dB.
     full_carrier_psd:
         Spread the 44 dBm gNB power over the full 273-PRB carrier, so the
         18-PRB reduced band sees the per-RE power of a real 100 MHz cell.
@@ -80,6 +89,12 @@ class RadioFidelity:
         then have a stronger interferer than server.
     association_pool_factor:
         Pool size per sector as a multiple of the UEs kept per cell.
+    background_load:
+        When only some of the 21 sectors are simulated (a small run), the
+        others transmit at full load as isotropic background interferers, both
+        at decode and in the UE's CSI-IM measurement. No effect with all 21
+        cells active. Lets a 3- or 4-cell run see a realistic interference
+        level, so small GPUs can run small worlds and big GPUs the full one.
     data_re_per_prb:
         PDSCH data resource elements per PRB used for transport block size.
         156 = 13 symbols x 12 with no DMRS; 144 leaves room for one control
@@ -94,9 +109,12 @@ class RadioFidelity:
     olla_step_db: float = 1.0
     olla_bler_target: float = 0.10
     olla_offset_limit_db: float = 20.0
+    olla_fast_start_step_db: float = 0.0
+    olla_cell_prior: bool = False
     full_carrier_psd: bool = False
     strongest_cell_association: bool = False
     association_pool_factor: int = 3
+    background_load: bool = False
     noise_figure_db: float = 0.0
     data_re_per_prb: int = 156
     gnb_power_dbm: float = 44.0
@@ -109,6 +127,8 @@ class RadioFidelity:
                 raise ValueError(f'{name} must be finite')
         if not 0 < self.olla_bler_target < 1 or self.olla_step_db <= 0:
             raise ValueError('OLLA needs a BLER target in (0, 1) and a positive step')
+        if not 0 <= self.olla_fast_start_step_db <= 10:
+            raise ValueError('olla_fast_start_step_db must lie in [0, 10]')
         if self.interference_measurement not in ('isotropic', 'scheduled'):
             raise ValueError("interference_measurement must be 'isotropic' or 'scheduled'")
         if not 0 < self.interference_filter <= 1:
@@ -132,7 +152,7 @@ class RadioFidelity:
         """All link-level fixes on (audit step 1)."""
         return cls(interference_aware_csi=True, interference_measurement='scheduled', cqi_3gpp_table=True, olla=True,
                    full_carrier_psd=True, noise_figure_db=9.0, data_re_per_prb=144,
-                   strongest_cell_association=True)
+                   strongest_cell_association=True, background_load=True)
 
     @property
     def is_legacy(self) -> bool:
@@ -178,11 +198,21 @@ class OuterLoopLA:
         target = float(fidelity.olla_bler_target)
         self.step_ack = self.step_nack * target / (1 - target)
         self.limit = float(fidelity.olla_offset_limit_db)
+        self.fast_step = float(fidelity.olla_fast_start_step_db)
+        self.cell_prior = bool(fidelity.olla_cell_prior)
         self.offset_db: dict[tuple[int, int], float] = {}
+        self.had_ack: set[tuple[int, int]] = set()
         self.acks = self.nacks = 0
 
+    def _prior(self, cell: int) -> float:
+        if not self.cell_prior:
+            return 0.0
+        known = [v for (c, _), v in self.offset_db.items() if c == cell]
+        return sum(known) / len(known) if known else 0.0
+
     def offset(self, cell: int, ue: int) -> float:
-        return self.offset_db.get((cell, ue), 0.0)
+        value = self.offset_db.get((cell, ue))
+        return self._prior(cell) if value is None else value
 
     def update(self, feedback) -> None:
         """Consume an iterable of ``ArrivedFeedback`` messages."""
@@ -190,12 +220,14 @@ class OuterLoopLA:
             if msg.attempt != 1:
                 continue
             key = (msg.cell, msg.ue)
-            value = self.offset_db.get(key, 0.0)
+            value = self.offset(msg.cell, msg.ue)
             if msg.ack:
                 value -= self.step_ack
                 self.acks += 1
+                self.had_ack.add(key)
             else:
-                value += self.step_nack
+                fast = self.fast_step > 0 and key not in self.had_ack
+                value += self.fast_step if fast else self.step_nack
                 self.nacks += 1
             self.offset_db[key] = min(self.limit, max(-self.limit, value))
 

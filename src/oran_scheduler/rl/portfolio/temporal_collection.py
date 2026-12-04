@@ -7,7 +7,7 @@ from oran_scheduler.phy.link_adaptation import LinkAdaptationConfig
 from oran_scheduler.rl.phase6_r_reported_pf import PublicACKPFHistory, reported_su_pf_allocation
 from oran_scheduler.schedulers.allocation import CellAllocation
 from oran_scheduler.simulator.phase4_causal_phy import freeze_transmitter_from_report
-from oran_scheduler.simulator.phase4_coupled_phy import SilentCell
+from oran_scheduler.simulator.phase4_coupled_phy import BackgroundCell, SilentCell
 from oran_scheduler.simulator.phase4_joint_world import Phase4JointWorld,LocalCell
 from oran_scheduler.simulator.phase4_packet_world import Phase4PacketWorld
 from oran_scheduler.simulator.phase4_training_world import Phase4CohortConfig,Phase4TrainingWorld
@@ -103,7 +103,8 @@ class TemporalWorld:
         for c in range(21):
             matrix = torch.full((8,18),-1,device=self.device,dtype=torch.long)
             dec = DownlinkSchedulingDecision(CellAllocation(matrix),(),None)
-            tx = SilentCell(c,t)
+            tx = (BackgroundCell(c,t,r.power) if c >= self.p.active_cells and self.fidelity.background_load
+                  else SilentCell(c,t))
             if c < self.p.active_cells:
                 state,rates,ids = self.policy_inputs(c)
                 mapping = self.net.cells[c].global_ue_by_local

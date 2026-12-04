@@ -448,7 +448,12 @@ class TemporalRadio:
         h = every[:, :cells].permute(1, 0, 2, 3)               # [cell, RBG, RX, TX]
         received = torch.einsum('crxt,crtl->crxl', h, W).abs().square().sum((-1, -2)) * scale
         received[serving] = 0
-        return received.sum(0) / self.rx
+        total = received.sum(0)
+        active = self.p.active_cells
+        if self.fidelity.background_load and active < every.shape[1]:
+            # Sectors outside the simulated area: full load, isotropic (as at decode).
+            total = total + every[:, active:].abs().square().sum((1, 2, 3)) * self.power / self.tx
+        return total / self.rx
 
     def public_features(self, cid, public):
         t = public.tti_index
