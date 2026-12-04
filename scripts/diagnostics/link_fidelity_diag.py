@@ -115,6 +115,38 @@ def observer(cid, tx, received, links, retries):
                              tbler=None if link is None else link.tbler))
 
 
+def link_windows(rows):
+    """Link quality per 10-TTI window, to see whether OLLA converges.
+
+    Only first transmissions with a valid report count: that is what OLLA
+    targets. Residual = predicted SINR - OLLA offset - actual SINR.
+    """
+    window = defaultdict(list)
+    for r in rows:
+        if r['tbler'] is not None and r['pred_db'] > -100 and not r['retx']:
+            window[r['tti'] // 10].append(r)
+    return [dict(ttis=f'{10*k}-{10*k+9}', grants=len(v),
+                 tbler=round(sum(r['tbler'] for r in v) / len(v), 3),
+                 median_mcs=float(torch.tensor([float(r['mcs']) for r in v]).median()),
+                 residual_db_median=round(float(torch.tensor(
+                     [r['pred_db'] - r['olla_db'] - r['act_db'] for r in v]).median()), 2))
+            for k, v in sorted(window.items())]
+
+
+OUT = sys.argv[4] if len(sys.argv) > 4 else 'sim_diag.json'
+
+
+def save_partial(k, t):
+    """Write what we have so far, so a killed job (preemption) loses at most 10 TTIs."""
+    partial = dict(cohort=k, tti_done=t, seconds=round(time.time() - t0), by_10tti=link_windows(rows),
+                   timely_bytes=outcome['timely'], failed_bytes=outcome['failed'])
+    with open(OUT + '.partial.tmp', 'w') as fh:
+        json.dump(dict(summary=partial, rows=rows), fh)
+    os.replace(OUT + '.partial.tmp', OUT + '.partial.json')
+    last = partial['by_10tti'][-1] if partial['by_10tti'] else {}
+    print(f'cohort {k} tti {t} {partial["seconds"]}s last window {last}', flush=True)
+
+
 t0 = time.time()
 for k in range(cohorts):
     world = TemporalWorld(protocol, layout_seed=27111901 + k, cohort_seed=91000 + k, prices=prices,
@@ -138,6 +170,8 @@ for k in range(cohorts):
             for u, (a, b) in enumerate(zip(tim, fail)):
                 outcome[f'timely_c{u % 3}'] += a
                 outcome[f'failed_c{u % 3}'] += b
+        if t % 10 == 9:
+            save_partial(k, t)
     if world.net.olla is not None:
         olla = world.net.olla
         olla_stats.append(dict(acks=olla.acks, nacks=olla.nacks,
@@ -170,18 +204,7 @@ summary = dict(
     fidelity=FIDELITY.__dict__,
     power_per_subcarrier_w=world.radio.power, noise_per_subcarrier_w=world.radio.noise,
 )
-# Link quality over time (10-TTI windows), to see whether OLLA converges.
-# Only first transmissions with a valid report: that is what OLLA targets.
-window = defaultdict(list)
-for r in rows:
-    if r['tbler'] is not None and r['pred_db'] > -100 and not r['retx']:
-        window[r['tti'] // 10].append(r)
-summary['by_10tti'] = [dict(ttis=f'{10*k}-{10*k+9}', grants=len(v),
-                            tbler=round(sum(r['tbler'] for r in v) / len(v), 3),
-                            median_mcs=float(torch.tensor([float(r['mcs']) for r in v]).median()),
-                            residual_db_median=round(float(torch.tensor(
-                                [r['pred_db'] - r['olla_db'] - r['act_db'] for r in v]).median()), 2))
-                       for k, v in sorted(window.items())]
+summary['by_10tti'] = link_windows(rows)
 if i_seen:
     inr = torch.cat(i_seen)
     summary['measured_interference_over_noise_db_q05_25_50_75_95'] = q(10 * torch.log10(inr.clamp_min(1e-12)))
@@ -190,4 +213,4 @@ if olla_stats:
     summary['olla'] = dict(acks=sum(s['acks'] for s in olla_stats), nacks=sum(s['nacks'] for s in olla_stats),
                            offset_db_q05_25_50_75_95=q(offs))
 print(json.dumps(summary, indent=1))
-json.dump(dict(summary=summary, rows=rows), open(sys.argv[4] if len(sys.argv) > 4 else 'sim_diag.json', 'w'))
+json.dump(dict(summary=summary, rows=rows), open(OUT, 'w'))
