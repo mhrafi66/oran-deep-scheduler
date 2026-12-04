@@ -18,6 +18,7 @@ Environment switches:
 * ``INJECTION=N``: TTIs with packet arrivals (default 6). Longer runs let OLLA converge.
 * ``REPORT_AGE``, ``REPORT_PERIOD``, ``NMSE_DB``, ``SPEED_KMH``: CSI protocol overrides
   (defaults 2, 2, -20, 30 as in Campaign21).
+* ``USERS``: UEs per cell (default 40; Nokia trains with 20 and evaluates with 10).
 * ``CHANNEL_BATCHING``: ``ue`` (bit-exact per-UE draws, default) or ``cell`` (fast batched).
 """
 import json
@@ -59,6 +60,7 @@ REPORT_PERIOD = int(os.environ.get('REPORT_PERIOD', '2'))
 NMSE_DB = float(os.environ.get('NMSE_DB', '-20'))
 SPEED_KMH = float(os.environ.get('SPEED_KMH', '30'))
 CHANNEL_BATCHING = os.environ.get('CHANNEL_BATCHING', 'ue')
+USERS = int(os.environ.get('USERS', '40'))
 if ORACLE:
     # Upper bound: link adaptation sees the true decode SINR (perfect, non-causal knowledge).
     _finalize = JW.finalize_causal_whole_grant_links
@@ -70,13 +72,14 @@ if ORACLE:
 
 cells = int(sys.argv[2]) if len(sys.argv) > 2 else 21
 cohorts = int(sys.argv[3]) if len(sys.argv) > 3 else 1
-protocol = TemporalProtocol(active_cells=cells, users=40, prbs=18, injection=INJECTION, deadline=DEADLINE, ack_delay=2,
+protocol = TemporalProtocol(active_cells=cells, users=USERS, prbs=18, injection=INJECTION, deadline=DEADLINE, ack_delay=2,
                             report_age=REPORT_AGE, report_period=REPORT_PERIOD, missing=.05,
                             nmse_db=NMSE_DB, speed_kmh=SPEED_KMH,
                             packet_bytes=128, arrival_probability=.35)
 prices = torch.zeros(21, 43, dtype=torch.float64)
 rows, rates_seen, outcome = [], [], defaultdict(float)
 i_seen, olla_stats = [], []
+now = {'tti': 0}
 
 
 def db(x):
@@ -90,7 +93,7 @@ def observer(cid, tx, received, links, retries):
             pred = band.predicted_sinr.index_select(-1, idx)
             act = actual.index_select(-1, idx)
             link = links.get(cand)
-            rows.append(dict(cell=cid, rbg=band.rbg_index, group=len(band.candidate_positions),
+            rows.append(dict(tti=now['tti'], cell=cid, rbg=band.rbg_index, group=len(band.candidate_positions),
                              layers=int(idx.numel()), pred_db=float(db(pred).mean()), act_db=float(db(act).mean()),
                              mcs=None if link is None else link.mcs_index,
                              tbler=None if link is None else link.tbler))
@@ -103,6 +106,7 @@ for k in range(cohorts):
                           radio_options=dict(channel_batching=CHANNEL_BATCHING))
     world.net.post_decode_observer = observer
     for t in range(protocol.total):
+        now['tti'] = t
         world.radio.publish(t)
         rates_seen.append(world.radio.rates.flatten().cpu())
         if world.radio.interference is not None and t % protocol.report_period == 0:
@@ -148,6 +152,15 @@ summary = dict(
     fidelity=FIDELITY.__dict__,
     power_per_subcarrier_w=world.radio.power, noise_per_subcarrier_w=world.radio.noise,
 )
+# Link quality over time (10-TTI windows), to see whether OLLA converges.
+window = defaultdict(list)
+for r in rows:
+    if r['tbler'] is not None and r['pred_db'] > -100:
+        window[r['tti'] // 10].append(r)
+summary['by_10tti'] = [dict(ttis=f'{10*k}-{10*k+9}', grants=len(v),
+                            tbler=round(sum(r['tbler'] for r in v) / len(v), 3),
+                            median_mcs=float(torch.tensor([float(r['mcs']) for r in v]).median()))
+                       for k, v in sorted(window.items())]
 if i_seen:
     inr = torch.cat(i_seen)
     summary['measured_interference_over_noise_db_q05_25_50_75_95'] = q(10 * torch.log10(inr.clamp_min(1e-12)))

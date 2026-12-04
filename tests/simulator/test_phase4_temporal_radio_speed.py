@@ -42,3 +42,15 @@ def test_cell_batching_slices_one_ue_per_query():
     assert a.shape[1] == 1 and tau.shape[1] == 1
     again, _ = radio._cir(5, 2)
     assert torch.equal(a, again)
+
+
+def test_strongest_cell_association_puts_every_ue_on_its_strongest_cell(tmp_path, monkeypatch):
+    from oran_scheduler.simulator.phase4_radio_fidelity import RadioFidelity
+    monkeypatch.setenv('ORAN_ASSOCIATION_CACHE', str(tmp_path))
+    radio = _radio(fidelity=RadioFidelity(strongest_cell_association=True))
+    assert len(set(radio.ue_identity)) == radio.count
+    for u in range(radio.count):
+        gain = radio._cir(u, 0)[0][0, 0].abs().square().sum((0, 2, 3, 4))
+        assert int(gain.argmax()) == u // radio.p.users
+    cached = _radio(fidelity=RadioFidelity(strongest_cell_association=True))
+    assert cached.ue_identity == radio.ue_identity

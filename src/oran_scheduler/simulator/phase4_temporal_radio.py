@@ -23,6 +23,10 @@ cell, which per-UE sharding drops. It is not bitwise comparable to the
 per-UE mode and must be used for whole experiments, not mixed.
 """
 from collections import OrderedDict
+import hashlib
+import json
+import os
+from pathlib import Path
 from oran_scheduler.utils.physical_rng import isolated_channel_rng, sionna_device, capture_rng, restore_rng
 from dataclasses import replace
 import torch
@@ -74,10 +78,14 @@ class TemporalRadio:
         else:
             self.power = self.fidelity.power_per_subcarrier_w(self.cfg.num_subcarriers)
             self.noise = self.fidelity.noise_per_subcarrier_w(self.cfg.subcarrier_spacing_hz)
+        associate = self.fidelity.strongest_cell_association
+        per_sector = p.users * (self.fidelity.association_pool_factor if associate else 1)
         with isolated_channel_rng(device):
-            self.top = generate_topology(TopologyConfig(num_ut_per_sector=p.users, seed=seed,
+            self.top = generate_topology(TopologyConfig(num_ut_per_sector=per_sector, seed=seed,
                                              ut_speed_kmh=p.speed_kmh, device=device))
             self.runtime = VelocityWindowFrequencyChannelRuntime(config=self.cfg)
+        # Slot u (cell u // users, local UE u % users) -> UE index in self.top.
+        # Identity unless strongest-cell association picks UEs from a pool.
         self.rx = int(self.runtime.ut_array.num_ant)
         self.tx = int(self.runtime.bs_array.num_ant)
         self.cache = OrderedDict()
@@ -110,6 +118,12 @@ class TemporalRadio:
         # Largest publishable rate in bits/RE, used to normalise features:
         # 8 for the legacy proxy, two layers at CQI 15 for the 3GPP table.
         self.rate_scale = 2 * 7.4063 if self.fidelity.cqi_3gpp_table else 8.
+        self.ue_identity = list(range(self.count))
+        self.association = None
+        if associate:
+            if channel_batching != 'ue':
+                raise ValueError('strongest_cell_association needs per-UE channels (channel_batching="ue")')
+            self.ue_identity, self.association = self._strongest_cell_drop()
 
     def _cir(self, u, t, *, dense=False):
         if not (0 <= u < self.count and 0 <= t < self.p.total):
@@ -176,10 +190,68 @@ class TemporalRadio:
         return entry
 
     def _attach_ue(self, model, u):
-        """Seed the UE's channel stream and attach its one-UE topology."""
-        set_channel_seed(event_seed(self.seed,'uma',u) % (2**31-1))
-        sub = subset_topology_ues(topology=self.top, global_ue_indices=torch.tensor([u],device=self.device))
+        """Seed slot ``u``'s channel stream and attach its one-UE topology."""
+        self._attach_identity(model, self.ue_identity[u])
+
+    def _attach_identity(self, model, ident):
+        set_channel_seed(event_seed(self.seed,'uma',ident) % (2**31-1))
+        sub = subset_topology_ues(topology=self.top, global_ue_indices=torch.tensor([ident],device=self.device))
         attach_topology_to_channel(model,sub)
+
+    def _wideband_gain(self, ident):
+        """Large-scale gain of pool UE ``ident`` to every sector at t = 0.
+
+        Sum of path powers over all antenna pairs: path loss, shadowing and
+        antenna pattern, essentially free of fast fading. Uses exactly the
+        random stream the UE's channel will use later.
+        """
+        model = self.runtime.channel_model
+        with isolated_channel_rng(self.device):
+            model.reset_topology()
+            self._attach_identity(model, ident)
+            coeff = model(1, 2, 2000.)[0][..., 0]          # [1, 1, rx, bs, tx, paths]
+        return coeff.abs().square().sum((0, 1, 2, 4, 5)).double().cpu()
+
+    def _strongest_cell_drop(self):
+        """Pick ``users`` pool UEs per active cell whose strongest cell it is."""
+        p, factor = self.p, self.fidelity.association_pool_factor
+        key = json.dumps(dict(seed=self.layout_seed, channel_seed=self.seed, users=p.users, factor=factor,
+                              speed=p.speed_kmh, cells=p.active_cells, carrier=self.cfg.carrier_frequency_hz,
+                              version=1), sort_keys=True)
+        cache_dir = Path(os.environ.get('ORAN_ASSOCIATION_CACHE', Path.home() / '.cache' / 'oran_association'))
+        cache = cache_dir / (hashlib.sha256(key.encode()).hexdigest()[:24] + '.json')
+        if cache.exists():
+            stored = json.loads(cache.read_text())
+            return stored['identity'], stored['stats']
+        pool = int(self.top.ut_loc.shape[1])
+        members = {c: [] for c in range(p.active_cells)}
+        gaps = []
+        # Scan the pool in a seeded random order so no sector's drop area is
+        # preferred when a cell fills up.
+        order = torch.randperm(pool, generator=torch.Generator().manual_seed(
+            event_seed(self.seed, 'association-order') % (2**63-1))).tolist()
+        for ident in order:
+            gain = self._wideband_gain(ident)
+            best = int(gain.argmax())
+            if best in members and len(members[best]) < p.users:
+                members[best].append(ident)
+            # Gap to the cell the UE was dropped in, for the record.
+            dropped = ident // (p.users * factor)
+            gaps.append(float(10 * torch.log10(gain.max() / gain[dropped])))
+            if all(len(v) == p.users for v in members.values()):
+                break
+        short = {c: len(v) for c, v in members.items() if len(v) < p.users}
+        if short:
+            raise RuntimeError(f'Association pool too small for cells {short}; raise association_pool_factor')
+        identity = [ident for c in range(p.active_cells) for ident in members[c]]
+        gaps_t = torch.tensor(gaps, dtype=torch.float64)
+        stats = dict(pool_ues_measured=len(gaps), pool_size=pool,
+                     dropped_sector_not_strongest=round(float((gaps_t > 0).double().mean()), 4),
+                     dropped_sector_gap_db_q50_90=[round(float(x), 2) for x in
+                                                   torch.quantile(gaps_t, torch.tensor([.5, .9], dtype=torch.float64))])
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache.write_text(json.dumps(dict(key=json.loads(key), identity=identity, stats=stats)))
+        return identity, stats
 
     def _ue_model(self, u):
         """Persistent per-UE UMa instance and the RNG state right after attach.

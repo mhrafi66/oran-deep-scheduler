@@ -63,6 +63,14 @@ class RadioFidelity:
         18-PRB reduced band sees the per-RE power of a real 100 MHz cell.
     noise_figure_db:
         UE receiver noise figure added to thermal noise.
+    strongest_cell_association:
+        Drop a larger pool of UEs and give every cell UEs whose strongest
+        received cell (wideband gain incl. path loss, shadowing and antenna
+        pattern) is that cell, as in 3GPP RSRP-based association. Without it
+        a UE stays with the sector it was dropped in, and about half the UEs
+        then have a stronger interferer than server.
+    association_pool_factor:
+        Pool size per sector as a multiple of the UEs kept per cell.
     data_re_per_prb:
         PDSCH data resource elements per PRB used for transport block size.
         156 = 13 symbols x 12 with no DMRS; 144 leaves room for one control
@@ -76,6 +84,8 @@ class RadioFidelity:
     olla_bler_target: float = 0.10
     olla_offset_limit_db: float = 20.0
     full_carrier_psd: bool = False
+    strongest_cell_association: bool = False
+    association_pool_factor: int = 3
     noise_figure_db: float = 0.0
     data_re_per_prb: int = 156
     gnb_power_dbm: float = 44.0
@@ -92,6 +102,8 @@ class RadioFidelity:
             raise ValueError('Noise figure must lie in [0, 20] dB')
         if self.data_re_per_prb not in (132, 144, 156):
             raise ValueError('data_re_per_prb must be 132, 144 or 156')
+        if type(self.association_pool_factor) is not int or not 2 <= self.association_pool_factor <= 8:
+            raise ValueError('association_pool_factor must be an integer in [2, 8]')
         if type(self.carrier_prbs) is not int or self.carrier_prbs < 1:
             raise ValueError('carrier_prbs must be a positive integer')
 
@@ -104,7 +116,8 @@ class RadioFidelity:
     def realistic(cls) -> 'RadioFidelity':
         """All link-level fixes on (audit step 1)."""
         return cls(interference_aware_csi=True, cqi_3gpp_table=True, olla=True,
-                   full_carrier_psd=True, noise_figure_db=9.0, data_re_per_prb=144)
+                   full_carrier_psd=True, noise_figure_db=9.0, data_re_per_prb=144,
+                   strongest_cell_association=True)
 
     @property
     def is_legacy(self) -> bool:
