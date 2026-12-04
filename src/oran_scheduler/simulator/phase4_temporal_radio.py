@@ -118,6 +118,10 @@ class TemporalRadio:
         # Measured inter-cell interference per (UE, RBG), W per subcarrier and
         # receive antenna. Zero unless fidelity.interference_aware_csi is on.
         self.interference = None
+        self._interference_avg = None
+        # What every cell transmitted per TTI (beams and per-stream power), for
+        # CSI-IM style measurement of the interference neighbours really caused.
+        self.tx_log = OrderedDict()
         # Largest publishable rate in bits/RE, used to normalise features:
         # 8 for the legacy proxy, two layers at CQI 15 for the 3GPP table.
         self.rate_scale = 2 * 7.4063 if self.fidelity.cqi_3gpp_table else 8.
@@ -327,7 +331,7 @@ class TemporalRadio:
                     # [batch, rx, rx_ant, bs, tx_ant, time, freq] -> [RBG, BS, RX, TX].
                     every = self.frequency(u,key,mids)[0,0,:,:,:,0,:].permute(3,1,0,2)
                     sample = every[:,serving]
-                    interference.append(self._measured_interference(every, serving))
+                    interference.append(self._measured_interference(every, serving, key))
                 else:
                     sample = self.frequency(u,key,mids,serving)[0,0,:,0,:,0,:].permute(2,0,1)
                 g = torch.Generator(device=self.device).manual_seed(event_seed(self.report_seed,'measurement',u,key)%(2**63-1))
@@ -336,7 +340,13 @@ class TemporalRadio:
             received.append(measured)
         h = torch.stack(received)[None]
         if measure_interference:
-            self.interference = torch.stack(interference)
+            latest = torch.stack(interference)
+            a = self.fidelity.interference_filter
+            if a < 1 and self._interference_avg is not None:
+                fresh = torch.tensor(valid, device=self.device)[:, None]
+                latest = torch.where(fresh, a * latest + (1 - a) * self._interference_avg, self._interference_avg)
+            self._interference_avg = latest
+            self.interference = latest
             disturbance = (self.noise + self.interference)[None, :, :, None]
         else:
             self.interference = None
@@ -366,18 +376,50 @@ class TemporalRadio:
         self.rates[~self.valid] = .1
         self.report_key = key
 
-    def _measured_interference(self, every, serving):
-        """CSI-IM style interference estimate for one UE, per RBG.
+    def record_transmissions(self, tti, transmissions):
+        """Keep each cell's beams and per-stream power for TTI ``tti``.
 
-        ``every`` is [RBG, BS, RX, TX]. Every other sector is assumed active
-        and to spread its power evenly over its antenna ports (no knowledge
-        of neighbours' future beams). The result is the mean interference
-        power per receive antenna, which is what a scalar CQI accounts for.
-        The actual decode still uses the neighbours' real scheduled beams.
+        Stored as W [cell, RBG, TX, max layers] (zero-padded) and scale
+        [cell, RBG] = power / layers, the same equal-stream-power model the
+        decoder uses for scheduled interference. Only recent TTIs are kept.
         """
-        gain = every.abs().square().sum((-1, -2))          # [RBG, BS]
-        gain[:, serving] = 0
-        return gain.sum(-1) * self.power / (self.tx * self.rx)
+        layers = [max((b.precoder.shape[1] for b in getattr(tx, 'bands', ())), default=0)
+                  for tx in transmissions.values()]
+        width = max([1] + layers)
+        cells = len(transmissions)
+        W = torch.zeros((cells, 18, self.tx, width), dtype=torch.complex64, device=self.device)
+        scale = torch.zeros((cells, 18), device=self.device)
+        for cid, tx in transmissions.items():
+            for band in getattr(tx, 'bands', ()):
+                L = band.precoder.shape[1]
+                W[cid, band.rbg_index, :, :L] = band.precoder
+                scale[cid, band.rbg_index] = tx.tx_power_w / L
+        self.tx_log[tti] = (W, scale)
+        while len(self.tx_log) > 2 * (self.p.report_age + self.p.report_period) + 2:
+            self.tx_log.popitem(last=False)
+
+    def _measured_interference(self, every, serving, key):
+        """CSI-IM style interference measurement for one UE, per RBG.
+
+        ``every`` is the UE's channel to all sectors at the CSI occasion,
+        [RBG, BS, RX, TX]. With ``interference_measurement='scheduled'`` the
+        UE sees what the other cells really transmitted in TTI ``key``:
+        sum over neighbours j of (P_j / L_j) * ||H_j W_j||^2. Otherwise (or
+        before any transmission was logged) every other sector is treated as
+        fully loaded, spreading its power evenly over its ports. The result
+        is the mean power per receive antenna, as a scalar CQI uses it.
+        """
+        logged = self.tx_log.get(key) if self.fidelity.interference_measurement == 'scheduled' else None
+        if logged is None:
+            gain = every.abs().square().sum((-1, -2))          # [RBG, BS]
+            gain[:, serving] = 0
+            return gain.sum(-1) * self.power / (self.tx * self.rx)
+        W, scale = logged
+        cells = W.shape[0]
+        h = every[:, :cells].permute(1, 0, 2, 3)               # [cell, RBG, RX, TX]
+        received = torch.einsum('crxt,crtl->crxl', h, W).abs().square().sum((-1, -2)) * scale
+        received[serving] = 0
+        return received.sum(0) / self.rx
 
     def public_features(self, cid, public):
         t = public.tti_index

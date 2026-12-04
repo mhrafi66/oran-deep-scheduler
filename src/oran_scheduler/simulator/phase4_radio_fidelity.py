@@ -52,6 +52,15 @@ class RadioFidelity:
         a CSI-IM resource) and both the reported CQI and the gNB's predicted
         SINR use ``signal / (noise + interference)`` instead of
         ``signal / noise``.
+    interference_measurement:
+        How the UE measures interference at its CSI occasion (only used with
+        ``interference_aware_csi``). ``'scheduled'`` = what the neighbour
+        cells actually transmitted in that TTI (their real beams and power),
+        as a CSI-IM resource would see it. ``'isotropic'`` = a fully loaded
+        neighbour spreading power evenly over its ports (a coarse proxy).
+    interference_filter:
+        Weight of the newest interference measurement in a per-UE running
+        average (1.0 = use the latest occasion only).
     cqi_3gpp_table:
         Quantise the reported per-layer spectral efficiency down to the
         3GPP CQI table 2 instead of a uniform 4-bit grid clipped at 8 bits/RE.
@@ -79,6 +88,8 @@ class RadioFidelity:
 
     interference_aware_csi: bool = False
     cqi_3gpp_table: bool = False
+    interference_measurement: str = 'isotropic'
+    interference_filter: float = 1.0
     olla: bool = False
     olla_step_db: float = 1.0
     olla_bler_target: float = 0.10
@@ -98,6 +109,10 @@ class RadioFidelity:
                 raise ValueError(f'{name} must be finite')
         if not 0 < self.olla_bler_target < 1 or self.olla_step_db <= 0:
             raise ValueError('OLLA needs a BLER target in (0, 1) and a positive step')
+        if self.interference_measurement not in ('isotropic', 'scheduled'):
+            raise ValueError("interference_measurement must be 'isotropic' or 'scheduled'")
+        if not 0 < self.interference_filter <= 1:
+            raise ValueError('interference_filter must lie in (0, 1]')
         if not 0 <= self.noise_figure_db <= 20:
             raise ValueError('Noise figure must lie in [0, 20] dB')
         if self.data_re_per_prb not in (132, 144, 156):
@@ -115,7 +130,7 @@ class RadioFidelity:
     @classmethod
     def realistic(cls) -> 'RadioFidelity':
         """All link-level fixes on (audit step 1)."""
-        return cls(interference_aware_csi=True, cqi_3gpp_table=True, olla=True,
+        return cls(interference_aware_csi=True, interference_measurement='scheduled', cqi_3gpp_table=True, olla=True,
                    full_carrier_psd=True, noise_figure_db=9.0, data_re_per_prb=144,
                    strongest_cell_association=True)
 

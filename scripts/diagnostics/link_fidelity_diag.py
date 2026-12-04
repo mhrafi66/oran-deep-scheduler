@@ -42,13 +42,15 @@ from oran_scheduler.simulator.phase4_radio_fidelity import RadioFidelity
 def parse_fidelity(text):
     if text in ('', 'legacy'):
         return RadioFidelity.legacy()
-    if text == 'realistic':
-        return RadioFidelity.realistic()
-    fields = {}
-    for item in text.split(','):
+    items = text.split(',')
+    base = RadioFidelity()
+    if items[0] == 'realistic':          # "realistic,field=value,..." = preset plus overrides
+        base, items = RadioFidelity.realistic(), items[1:]
+    fields = dict(base.__dict__)
+    for item in items:
         name, _, value = item.partition('=')
         default = getattr(RadioFidelity(), name)
-        fields[name] = True if not value else type(default)(value)
+        fields[name] = True if not value else (value if isinstance(default, str) else type(default)(value))
     return RadioFidelity(**fields)
 
 
@@ -91,6 +93,12 @@ def db(x):
     return 10 * torch.log10(x.clamp_min(1e-12))
 
 
+def retry_globals(cid, retries):
+    """Physical UE ids with a pending HARQ retransmission in this cell."""
+    mapping = now['map'][cid]
+    return {mapping[r.ue_index] for r in retries if r.ue_index in mapping}
+
+
 def observer(cid, tx, received, links, retries):
     for band, actual in zip(tx.bands, received.band_sinrs):
         for pos, cand in enumerate(band.candidate_positions):
@@ -98,7 +106,10 @@ def observer(cid, tx, received, links, retries):
             pred = band.predicted_sinr.index_select(-1, idx)
             act = actual.index_select(-1, idx)
             link = links.get(cand)
-            rows.append(dict(tti=now['tti'], cell=cid, rbg=band.rbg_index, group=len(band.candidate_positions),
+            olla_db = getattr(now.get('net'), 'last_olla_offsets', {}).get(cid, {}).get(cand, 0.0)
+            rows.append(dict(tti=now['tti'], cell=cid, rbg=band.rbg_index, olla_db=olla_db,
+                             retx=cand in {k for k in range(len(tx.candidate_ues))
+                                           if tx.candidate_ues[k] in retry_globals(cid, retries)}, group=len(band.candidate_positions),
                              layers=int(idx.numel()), pred_db=float(db(pred).mean()), act_db=float(db(act).mean()),
                              mcs=None if link is None else link.mcs_index,
                              tbler=None if link is None else link.tbler))
@@ -110,6 +121,8 @@ for k in range(cohorts):
                           version=0, device='cuda:0', fidelity=FIDELITY, pf_buffer_aware=PF_BUFFER_AWARE,
                           radio_options=dict(channel_batching=CHANNEL_BATCHING, cache_ttis=CACHE_TTIS))
     world.net.post_decode_observer = observer
+    now['net'] = world.net
+    now['map'] = {c: world.net.cells[c].global_ue_by_local for c in range(cells)}
     for t in range(protocol.total):
         now['tti'] = t
         world.radio.publish(t)
@@ -158,13 +171,16 @@ summary = dict(
     power_per_subcarrier_w=world.radio.power, noise_per_subcarrier_w=world.radio.noise,
 )
 # Link quality over time (10-TTI windows), to see whether OLLA converges.
+# Only first transmissions with a valid report: that is what OLLA targets.
 window = defaultdict(list)
 for r in rows:
-    if r['tbler'] is not None and r['pred_db'] > -100:
+    if r['tbler'] is not None and r['pred_db'] > -100 and not r['retx']:
         window[r['tti'] // 10].append(r)
 summary['by_10tti'] = [dict(ttis=f'{10*k}-{10*k+9}', grants=len(v),
                             tbler=round(sum(r['tbler'] for r in v) / len(v), 3),
-                            median_mcs=float(torch.tensor([float(r['mcs']) for r in v]).median()))
+                            median_mcs=float(torch.tensor([float(r['mcs']) for r in v]).median()),
+                            residual_db_median=round(float(torch.tensor(
+                                [r['pred_db'] - r['olla_db'] - r['act_db'] for r in v]).median()), 2))
                        for k, v in sorted(window.items())]
 if i_seen:
     inr = torch.cat(i_seen)

@@ -62,6 +62,9 @@ class Phase4JointWorld:
         # Optional outer-loop link adaptation (phase4_radio_fidelity.OuterLoopLA).
         # It only sees HARQ feedback after it matures in the public state.
         self.olla = None
+        # Optional callback(tti, transmissions) with every cell's frozen plan,
+        # e.g. so CSI-IM style reports can measure what neighbours really sent.
+        self.transmission_observer = None
         self._prefix_decoder = None
         self.public_grant_observer = None
         if not cells or set(cells) != set(range(len(cells))):
@@ -178,6 +181,8 @@ class Phase4JointWorld:
                         prior = active_owners.setdefault(global_ue, cid)
                         if prior != cid:
                             raise ValueError('A physical UE cannot be scheduled by multiple cells in one TTI')
+        if self.transmission_observer is not None:
+            self.transmission_observer(t, transmissions)
         # The only read of true current H occurs *after* collecting every
         # local actor action and its report-based frozen beam.
         received = (self._prefix_decoder or decode_coupled_frozen_plans)(
@@ -185,6 +190,8 @@ class Phase4JointWorld:
             physical_tti=t,
         )
         links = {}
+        # OLLA offsets used in this TTI, per cell and candidate (for diagnostics).
+        self.last_olla_offsets = {}
         for cid, tx in transmissions.items():
             if isinstance(tx, SilentCell):
                 links[cid] = {}
@@ -200,6 +207,7 @@ class Phase4JointWorld:
             if self.olla is not None:
                 offsets = {k: self.olla.offset(cid, local)
                            for k, local in enumerate(decision.queue_ue_by_candidate) if k not in forced}
+                self.last_olla_offsets[cid] = offsets
             with self.link_rng(cid, t) if self.link_rng is not None else nullcontext():
                 links[cid] = finalize_causal_whole_grant_links(
                     plan=tx, outcome=received[cid],

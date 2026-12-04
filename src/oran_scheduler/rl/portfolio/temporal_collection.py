@@ -75,6 +75,8 @@ class TemporalWorld:
                 event_seed(cohort_seed, 'link-abstraction', cell, t) % (2**31-1)))
         if self.fidelity.olla:
             self.net.olla = OuterLoopLA(self.fidelity)
+        if self.fidelity.interference_aware_csi and self.fidelity.interference_measurement == 'scheduled':
+            self.net.transmission_observer = self.radio.record_transmissions
         self.net.reset(initial_arrivals=(p.arrivals(cohort_seed,0) if public_prefix is None else public_prefix.initial_arrivals))
 
     def interference_kwargs(self):
