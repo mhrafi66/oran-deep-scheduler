@@ -162,3 +162,10 @@ def test_olla_cell_prior_starts_new_ues_from_cell_mean():
     assert olla.offset(1, 5) == 0.0                      # other cell: no data
     olla.update([msg(False, 5)])
     assert olla.offset(0, 5) == pytest.approx(6.0)
+
+
+def test_realistic_preset_is_the_validated_step1_setting():
+    from oran_scheduler.simulator.phase4_radio_fidelity import RadioFidelity
+    f = RadioFidelity.realistic()
+    assert f.interference_measurement == 'scheduled' and f.interference_filter == 0.2
+    assert f.olla and f.olla_fast_start_step_db == 3.0 and f.olla_cell_prior

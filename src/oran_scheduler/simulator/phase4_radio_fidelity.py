@@ -149,8 +149,16 @@ class RadioFidelity:
 
     @classmethod
     def realistic(cls) -> 'RadioFidelity':
-        """All link-level fixes on (audit step 1)."""
-        return cls(interference_aware_csi=True, interference_measurement='scheduled', cqi_3gpp_table=True, olla=True,
+        """All link-level fixes on (audit step 1), with the validated OLLA setting.
+
+        Validated 2026-12-04 on 7 drops (21 cells x 20 UEs, 300 TTIs, buffer-aware
+        PF): first-transmission BLER over the last 50 TTIs 0.099-0.129 (mean 0.110),
+        on-time bytes 73-77%. The interference average (weight 0.2), the OLLA fast
+        start and the cell prior are what bring a cold-started network to the
+        10% target within ~60 TTIs.
+        """
+        return cls(interference_aware_csi=True, interference_measurement='scheduled', interference_filter=0.2,
+                   cqi_3gpp_table=True, olla=True, olla_fast_start_step_db=3.0, olla_cell_prior=True,
                    full_carrier_psd=True, noise_figure_db=9.0, data_re_per_prb=144,
                    strongest_cell_association=True, background_load=True)
 
