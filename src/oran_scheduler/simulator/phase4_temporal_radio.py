@@ -80,6 +80,7 @@ class TemporalRadio:
             self.noise = self.fidelity.noise_per_subcarrier_w(self.cfg.subcarrier_spacing_hz)
         associate = self.fidelity.strongest_cell_association
         per_sector = p.users * (self.fidelity.association_pool_factor if associate else 1)
+        self.pool_per_sector = per_sector
         with isolated_channel_rng(device):
             self.top = generate_topology(TopologyConfig(num_ut_per_sector=per_sector, seed=seed,
                                              ut_speed_kmh=p.speed_kmh, device=device))
@@ -105,13 +106,19 @@ class TemporalRadio:
         self.channel_batching = channel_batching
         # UEs per batched Sionna call (a divisor of users per cell). 20 keeps
         # the peak GPU memory near 6 GB so several worlds fit on one GPU.
+        # Batches are cut from each sector's drop (its association pool when
+        # strongest-cell association is on). The batch size is part of the
+        # random-stream definition, so keep it fixed across GPUs and scale to a
+        # bigger GPU by running more worlds in parallel (run_parallel.py).
         self.batch_ues = min(batch_ues, protocol.users)
         if protocol.users % self.batch_ues:
             raise ValueError('batch_ues must divide the number of UEs per cell')
         self._cell_models = {}
+        # (batch, t) -> {position in batch: (coeff, delay)} for UEs in the world.
         self._cell_cache = OrderedDict()
         groups = protocol.active_cells * (protocol.users // self.batch_ues)
         self._cell_cache_limit = max(2, cache_ttis * groups)
+        self._batch_gain = {}
         self.public_override = None
         self.report_key = None
         self.report = self.rates = self.valid = None
@@ -128,9 +135,12 @@ class TemporalRadio:
         self.ue_identity = list(range(self.count))
         self.association = None
         if associate:
-            if channel_batching != 'ue':
-                raise ValueError('strongest_cell_association needs per-UE channels (channel_batching="ue")')
             self.ue_identity, self.association = self._strongest_cell_drop()
+            # Associated UEs come from every pool batch, so allow one cached
+            # entry per pool batch and TTI (entries hold only the kept UEs).
+            self._cell_cache_limit = max(2, cache_ttis * protocol.active_cells * per_sector // self.batch_ues)
+        # Pool UE -> slot, to keep only the world's UEs from a batched draw.
+        self._slot_of_identity = {ident: u for u, ident in enumerate(self.ue_identity)}
 
     def _auto_cache_ttis(self, device):
         """How many TTIs of all-UE channels to keep, from free GPU memory.
@@ -178,32 +188,43 @@ class TemporalRadio:
         return pair
 
     def _cell_cir(self, u, t):
-        """UE ``u``'s CIR sliced from its batch's draw (UEs of one cell)."""
-        group, j = divmod(u, self.batch_ues)
+        """UE ``u``'s CIR sliced from its batch's draw.
+
+        A batch is ``batch_ues`` consecutive UEs of one sector's drop (pool).
+        One Sionna call draws the whole batch; only the slices of UEs that
+        are in the world are kept (cloned, so the batch tensor is freed).
+        """
+        group, j = divmod(self.ue_identity[u], self.batch_ues)
         key = (group, t)
-        pair = self._cell_cache.get(key)
-        if pair is None:
-            with isolated_channel_rng(self.device):
-                model, state = self._cell_model(group)
-                restore_rng(state)
-                coeff, delay = model(1, 2, 2000./max(t,1))[:2]
-            pair = coeff[..., int(t>0):int(t>0)+1].clone(), delay
-            self._cell_cache[key] = pair
+        kept = self._cell_cache.get(key)
+        if kept is None:
+            coeff, delay = self._cell_draw(group, t)
+            first = group * self.batch_ues
+            # Sionna axes: coeff [B, rx(UE), ...], delay [B, rx(UE), tx, P].
+            kept = {i: (coeff[:, i:i+1].clone(), delay[:, i:i+1].clone()) for i in range(self.batch_ues)
+                    if first + i in self._slot_of_identity}
+            self._cell_cache[key] = kept
             if len(self._cell_cache) > self._cell_cache_limit:
                 self._cell_cache.popitem(last=False)
         else:
             self._cell_cache.move_to_end(key)
-        coeff, delay = pair
-        # Sionna axes: coeff [B, rx(UE), ...], delay [B, rx(UE), tx, P].
-        return coeff[:, j:j+1], delay[:, j:j+1]
+        return kept[j]
+
+    def _cell_draw(self, group, t):
+        """One batched draw for pool batch ``group`` at TTI ``t``."""
+        with isolated_channel_rng(self.device):
+            model, state = self._cell_model(group)
+            restore_rng(state)
+            coeff, delay = model(1, 2, 2000./max(t,1))[:2]
+        return coeff[..., int(t>0):int(t>0)+1], delay
 
     def _cell_model(self, group):
-        """Persistent UMa instance for one batch of UEs of the same cell."""
+        """Persistent UMa instance for one batch of UEs dropped in the same sector."""
         entry = self._cell_models.get(group)
         if entry is None:
             rt = self.runtime
             model = create_uma_channel_model(self.cfg, rt.bs_array, rt.ut_array)
-            cell, part = divmod(group * self.batch_ues, self.p.users)
+            cell, part = divmod(group * self.batch_ues, self.pool_per_sector)
             set_channel_seed(event_seed(self.seed,'uma-cell',cell,part) % (2**31-1))
             ues = torch.arange(group*self.batch_ues, (group+1)*self.batch_ues, device=self.device)
             attach_topology_to_channel(model, subset_topology_ues(topology=self.top, global_ue_indices=ues))
@@ -224,8 +245,15 @@ class TemporalRadio:
 
         Sum of path powers over all antenna pairs: path loss, shadowing and
         antenna pattern, essentially free of fast fading. Uses exactly the
-        random stream the UE's channel will use later.
+        random stream the UE's channel will use later (its own stream, or its
+        batch's draw at t = 0 with cell batching).
         """
+        if self.channel_batching == 'cell':
+            group, j = divmod(ident, self.batch_ues)
+            if group not in self._batch_gain:
+                coeff = self._cell_draw(group, 0)[0][..., 0]   # [1, batch, rx, bs, tx, paths]
+                self._batch_gain[group] = coeff.abs().square().sum((0, 2, 4, 5)).double().cpu()
+            return self._batch_gain[group][j]
         model = self.runtime.channel_model
         with isolated_channel_rng(self.device):
             model.reset_topology()
@@ -238,7 +266,8 @@ class TemporalRadio:
         p, factor = self.p, self.fidelity.association_pool_factor
         key = json.dumps(dict(seed=self.layout_seed, channel_seed=self.seed, users=p.users, factor=factor,
                               speed=p.speed_kmh, cells=p.active_cells, carrier=self.cfg.carrier_frequency_hz,
-                              version=1), sort_keys=True)
+                              version=1, **({} if self.channel_batching == 'ue' else
+                                            dict(batching='cell', batch_ues=self.batch_ues))), sort_keys=True)
         cache_dir = Path(os.environ.get('ORAN_ASSOCIATION_CACHE', Path.home() / '.cache' / 'oran_association'))
         cache = cache_dir / (hashlib.sha256(key.encode()).hexdigest()[:24] + '.json')
         if cache.exists():

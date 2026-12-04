@@ -54,3 +54,21 @@ def test_strongest_cell_association_puts_every_ue_on_its_strongest_cell(tmp_path
         assert int(gain.argmax()) == u // radio.p.users
     cached = _radio(fidelity=RadioFidelity(strongest_cell_association=True))
     assert cached.ue_identity == radio.ue_identity
+
+
+def test_strongest_cell_association_with_cell_batching(tmp_path, monkeypatch):
+    """Batched channels and association together: still every UE on its strongest cell."""
+    from oran_scheduler.simulator.phase4_radio_fidelity import RadioFidelity
+    monkeypatch.setenv('ORAN_ASSOCIATION_CACHE', str(tmp_path))
+    fidelity = RadioFidelity(strongest_cell_association=True)
+    radio = _radio(fidelity=fidelity, channel_batching='cell', batch_ues=2)
+    assert len(set(radio.ue_identity)) == radio.count
+    for u in range(radio.count):
+        gain = radio._cir(u, 0)[0][0, 0].abs().square().sum((0, 2, 3, 4))
+        assert int(gain.argmax()) == u // radio.p.users
+    # A later TTI comes from the same per-batch stream and is cached consistently.
+    a = radio._cir(3, 2)[0]
+    assert torch.equal(a, radio._cir(3, 2)[0])
+    # The association cache distinguishes batched and per-UE streams.
+    per_ue = _radio(fidelity=fidelity)
+    assert len(list(tmp_path.iterdir())) == 2 and per_ue.count == radio.count
