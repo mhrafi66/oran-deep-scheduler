@@ -75,6 +75,10 @@ class TemporalWorld:
                 event_seed(cohort_seed, 'link-abstraction', cell, t) % (2**31-1)))
         if self.fidelity.olla:
             self.net.olla = OuterLoopLA(self.fidelity)
+        if not self.fidelity.is_legacy:
+            # Same physics, one batched sum over neighbours instead of a Python
+            # loop (equal to round-off; legacy keeps the loop for bitwise replay).
+            self.net.decoder_options = {'vectorized_interference': True}
         if self.fidelity.interference_aware_csi and self.fidelity.interference_measurement == 'scheduled':
             self.net.transmission_observer = self.radio.record_transmissions
         self.net.reset(initial_arrivals=(p.arrivals(cohort_seed,0) if public_prefix is None else public_prefix.initial_arrivals))

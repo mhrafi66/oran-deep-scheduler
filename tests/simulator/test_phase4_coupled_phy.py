@@ -184,3 +184,35 @@ def test_streamed_chunked_receiver_equals_dense_with_neighbor():
     for i in plans:torch.testing.assert_close(dense[i].band_sinrs[0],chunk[i].band_sinrs[0])
     with pytest.raises(ValueError,match='stale'):
         decode_coupled_frozen_plans(transmissions=plans,current_h_freq=Slice(),physical_tti=1)
+
+
+def test_batched_interference_equals_loop_with_mixed_layers_and_background():
+    """Vectorized neighbour sum = reference loop, incl. silent, background and 1/2-layer beams."""
+    from oran_scheduler.simulator.phase4_coupled_phy import (
+        BackgroundCell, scheduled_interference_covariance_batched)
+    from types import SimpleNamespace
+    g = torch.Generator().manual_seed(11)
+    U, S, F, B, R, T = 3, 1, 4, 5, 2, 6
+    h = torch.randn((U, S, F, B, R, T), dtype=torch.complex64, generator=g)
+
+    # Minimal frozen plans: only the fields the interference sum reads.
+    txs = {0: SilentCell(0, 0), 3: BackgroundCell(3, 0, 1.5), 4: SilentCell(4, 0)}
+    for cell, layers, power in ((1, 1, 2.0), (2, 2, 0.7)):
+        W = torch.randn((T, layers), dtype=torch.complex64, generator=g)
+        p = object.__new__(FrozenTransmitPlan)
+        object.__setattr__(p, 'serving_cell_index', cell)
+        object.__setattr__(p, 'num_rbgs', 18)
+        object.__setattr__(p, 'tx_power_w', power)
+        object.__setattr__(p, 'bands', (SimpleNamespace(rbg_index=2, precoder=W),))
+        txs[cell] = p
+    for serving in range(B):
+        ref = scheduled_interference_covariance(all_bs_channel=h, serving_cell_index=serving, rbg_index=2,
+                                                transmissions=txs)
+        fast = scheduled_interference_covariance_batched(all_bs_channel=h, serving_cell_index=serving,
+                                                         rbg_index=2, transmissions=txs)
+        assert torch.allclose(ref, fast, rtol=1e-5, atol=1e-5 * float(ref.abs().max()))
+    # An RBG nobody transmits on: only the background cell remains.
+    quiet = scheduled_interference_covariance_batched(all_bs_channel=h, serving_cell_index=0, rbg_index=5,
+                                                      transmissions=txs)
+    hb = h[:, :, :, 3]
+    assert torch.allclose(quiet, (1.5 / T) * hb @ hb.mH, atol=1e-5)

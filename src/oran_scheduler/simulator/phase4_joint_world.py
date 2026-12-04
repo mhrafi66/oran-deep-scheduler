@@ -65,6 +65,9 @@ class Phase4JointWorld:
         # Optional callback(tti, transmissions) with every cell's frozen plan,
         # e.g. so CSI-IM style reports can measure what neighbours really sent.
         self.transmission_observer = None
+        # Extra keyword arguments for decode_coupled_frozen_plans (e.g. the
+        # vectorized interference sum used by the realistic radio settings).
+        self.decoder_options = {}
         self._prefix_decoder = None
         self.public_grant_observer = None
         if not cells or set(cells) != set(range(len(cells))):
@@ -185,10 +188,12 @@ class Phase4JointWorld:
             self.transmission_observer(t, transmissions)
         # The only read of true current H occurs *after* collecting every
         # local actor action and its report-based frozen beam.
-        received = (self._prefix_decoder or decode_coupled_frozen_plans)(
-            transmissions=transmissions, current_h_freq=current_h_freq,
-            physical_tti=t,
-        )
+        if self._prefix_decoder is not None:
+            received = self._prefix_decoder(transmissions=transmissions, current_h_freq=current_h_freq,
+                                            physical_tti=t)
+        else:
+            received = decode_coupled_frozen_plans(transmissions=transmissions, current_h_freq=current_h_freq,
+                                                   physical_tti=t, **self.decoder_options)
         links = {}
         # OLLA offsets used in this TTI, per cell and candidate (for diagnostics).
         self.last_olla_offsets = {}

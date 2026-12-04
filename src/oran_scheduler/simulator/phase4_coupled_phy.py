@@ -120,9 +120,83 @@ def scheduled_interference_covariance(
 
 
 @torch.no_grad()
+def scheduled_interference_covariance_batched(
+    *, all_bs_channel: torch.Tensor, serving_cell_index: int,
+    rbg_index: int, transmissions: Mapping[int, CellTransmission],
+) -> torch.Tensor:
+    """Same result as :func:`scheduled_interference_covariance`, vectorized.
+
+    All neighbours that transmit on ``rbg_index`` are stacked (beams
+    zero-padded to the largest layer count) and summed in two einsums, and
+    the finiteness checks run once on the stack instead of once per
+    neighbour. Each check forces the CPU to wait for the GPU, so the loop
+    version spends most of its time waiting. Results agree with the loop to
+    float round-off (the summation order differs); the loop stays the
+    reference and is used for legacy replay.
+    """
+    h = all_bs_channel
+    if not isinstance(h, torch.Tensor) or h.ndim != 6 or not torch.is_complex(h):
+        raise TypeError('all_bs_channel must be complex [UE,symbol,SC,BS,RX,TX]')
+    U, S, F, num_bs, R, T = h.shape
+    if num_bs < 1 or not (0 <= serving_cell_index < num_bs):
+        raise ValueError('Invalid serving cell')
+    if set(transmissions) != set(range(num_bs)):
+        raise ValueError('All physical cells must declare a plan or explicit silence')
+    if type(rbg_index) is not int or rbg_index < 0:
+        raise ValueError('Invalid RBG index')
+    beams, powers, background, bg_powers = [], [], [], []
+    for neighbor in range(num_bs):
+        if neighbor == serving_cell_index:
+            continue
+        plan = transmissions[neighbor]
+        if isinstance(plan, SilentCell):
+            if plan.serving_cell_index != neighbor:
+                raise ValueError('Silent cell index mismatch')
+            if isinstance(plan, BackgroundCell) and plan.tx_power_w > 0:
+                background.append(neighbor)
+                bg_powers.append(plan.tx_power_w / T)
+            continue
+        if not isinstance(plan, FrozenTransmitPlan) or plan.serving_cell_index != neighbor:
+            raise ValueError('Missing or invalid scheduled neighbor plan')
+        band = _index_bands(plan).get(rbg_index)
+        if band is None:
+            continue
+        W = band.precoder
+        if (W.ndim != 2 or W.shape[0] != T or W.shape[1] < 1 or W.device != h.device
+                or W.dtype != h.dtype or not (plan.tx_power_w > 0)):
+            raise ValueError('Invalid frozen neighbor beam/power')
+        beams.append((neighbor, W))
+        powers.append(plan.tx_power_w / W.shape[1])
+    cov = h.new_zeros((U, S, F, R, R))
+    real = h.real.dtype
+    if beams:
+        width = max(W.shape[1] for _, W in beams)
+        stack = h.new_zeros((len(beams), T, width))
+        for i, (_, W) in enumerate(beams):
+            stack[i, :, :W.shape[1]] = W
+        checks = [h, stack]
+    else:
+        checks = [h]
+    if not bool(torch.stack([torch.isfinite(x).all() for x in checks]).all()):
+        raise ValueError('Nonfinite physical channel or neighbor beam')
+    if beams:
+        index = torch.tensor([n for n, _ in beams], device=h.device)
+        scale = torch.tensor(powers, device=h.device, dtype=real).sqrt()
+        hw = torch.einsum('usfnrt,ntl->usfnrl', h.index_select(3, index), stack) * scale[:, None, None]
+        cov = cov + torch.einsum('usfnrl,usfnql->usfrq', hw, hw.conj())
+    if background:
+        index = torch.tensor(background, device=h.device)
+        scale = torch.tensor(bg_powers, device=h.device, dtype=real).sqrt()
+        hb = h.index_select(3, index) * scale[:, None, None]
+        cov = cov + torch.einsum('usfnrt,usfnqt->usfrq', hb, hb.conj())
+    return cov
+
+
+@torch.no_grad()
 def decode_coupled_frozen_plans(
     *, transmissions: Mapping[int, CellTransmission],
     current_h_freq: torch.Tensor, physical_tti: int,
+    vectorized_interference: bool = False,
 ) -> dict[int, ActualGrantSINR]:
     """Decode ALL cells from one shared hidden H after ALL local TX freeze.
 
@@ -185,7 +259,9 @@ def decode_coupled_frozen_plans(
                 layer_h = all_bs[:, :, :, bs][band.layer_ue_position].permute(
                     1, 2, 0, 3, 4
                 ).contiguous()
-                cov = scheduled_interference_covariance(
+                interference = (scheduled_interference_covariance_batched if vectorized_interference
+                                else scheduled_interference_covariance)
+                cov = interference(
                     all_bs_channel=all_bs, serving_cell_index=bs,
                     rbg_index=band.rbg_index, transmissions=transmissions,
                 )

@@ -15,6 +15,7 @@ Environment switches:
   RadioFidelity fields to turn on, e.g. ``full_carrier_psd,noise_figure_db=9``.
 * ``ORACLE_LA=1``: pick the MCS from the true decode SINR (upper bound).
 * ``DEADLINE=N``: protocol deadline in TTIs (default 8, as in Campaign21).
+* ``DECODER_LOOP=1``: use the reference per-neighbour interference loop (A/B check).
 * ``DROP=k``: random drop index (layout and traffic seeds), default 0.
 * ``INJECTION=N``: TTIs with packet arrivals (default 6). Longer runs let OLLA converge.
 * ``REPORT_AGE``, ``REPORT_PERIOD``, ``NMSE_DB``, ``SPEED_KMH``: CSI protocol overrides
@@ -157,6 +158,8 @@ for k in range(cohorts):
                           version=0, device='cuda:0', fidelity=FIDELITY, pf_buffer_aware=PF_BUFFER_AWARE,
                           radio_options=dict(channel_batching=CHANNEL_BATCHING, cache_ttis=CACHE_TTIS))
     world.net.post_decode_observer = observer
+    if os.environ.get('DECODER_LOOP') == '1':   # reference per-neighbour loop, for A/B checks
+        world.net.decoder_options = {}
     now['net'] = world.net
     now['map'] = {c: world.net.cells[c].global_ue_by_local for c in range(cells)}
     for t in range(protocol.total):
