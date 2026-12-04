@@ -43,7 +43,7 @@ class PublicTape:
         radio=world.radio
         t=world.net.states[0].tti_index
         self.retries[t]={c:s.retry_reservations for c,s in world.net.states.items()}
-        self.reports.setdefault(t,(radio.report_key,radio.report,radio.rates,radio.valid))
+        self.reports.setdefault(t,(radio.report_key,radio.report,radio.rates,radio.valid,radio.interference))
         self.root_packets={c:s.packets for c,s in world.net.states.items()}
         self.observations={}
         for c in range(world.p.active_cells):

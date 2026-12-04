@@ -89,7 +89,9 @@ def teacher_actions(world, architecture, *, mu=True, shortlist_only=False):
                     reported_csi=replace(world.radio.report,recommended_rank=rank),report_tti=state.tensors.report_tti,
                     decision_tti=state.tti_index,subcarriers_per_rbg=world.radio.geometry.nominal_sc_per_rbg,
                     rbg_subcarrier_spans=world.radio.geometry.sc_spans,serving_cell_index=c,
-                    tx_power_w=world.radio.power,noise_power_w=world.radio.noise,missing_edges=missing)
+                    tx_power_w=world.radio.power,noise_power_w=world.radio.noise,missing_edges=missing,
+                    **({} if world.radio.interference is None
+                       else {'reported_interference_w': world.radio.interference}))
                 b = plan.bands[0]
                 per_layer = torch.log2(1+b.predicted_sinr).mean(0).sum(0)*30000.
                 per_ue = torch.stack([per_layer[b.layer_ue_position==j].sum() for j in range(len(selected))])

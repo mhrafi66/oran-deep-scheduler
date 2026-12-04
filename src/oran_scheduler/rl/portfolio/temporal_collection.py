@@ -12,6 +12,7 @@ from oran_scheduler.simulator.phase4_joint_world import Phase4JointWorld,LocalCe
 from oran_scheduler.simulator.phase4_packet_world import Phase4PacketWorld
 from oran_scheduler.simulator.phase4_training_world import Phase4CohortConfig,Phase4TrainingWorld
 from oran_scheduler.simulator.phase4_temporal_radio import TemporalRadio
+from oran_scheduler.simulator.phase4_radio_fidelity import RadioFidelity, OuterLoopLA
 from oran_scheduler.simulator.service_aware_downlink import DownlinkSchedulingDecision
 from oran_scheduler.simulator.service_aware_nr_grants import NRGrantAssembler,PDSCHDataRegion
 from oran_scheduler.simulator.service_aware_traffic import QoSFlowSpec
@@ -22,14 +23,22 @@ from .physical_returns import completed_cohort_targets,assert_original_packet_re
 
 
 class TemporalWorld:
-    def __init__(self, protocol, *, layout_seed, cohort_seed, prices, version, device, public_prefix=None, channel_seed=None):
+    def __init__(self, protocol, *, layout_seed, cohort_seed, prices, version, device, public_prefix=None,
+                 channel_seed=None, fidelity=None, radio_options=None):
+        """``fidelity`` selects the link-level fixes (default: legacy behaviour).
+
+        ``radio_options`` are passed to :class:`TemporalRadio` (e.g.
+        ``channel_batching='cell'`` for the fast batched channel mode).
+        """
         p = self.p = protocol
+        self.fidelity = RadioFidelity() if fidelity is None else fidelity
         device = sionna_device(device)
         self.seed, self.device = cohort_seed, device
         self.hypothetical = public_prefix is not None
         self.price_identity = (version, prices.detach().cpu().double().tolist())
         self.arrivals=lambda t:p.arrivals(cohort_seed,t)
-        self.radio = TemporalRadio(p, layout_seed, device, channel_seed=channel_seed)
+        self.radio = TemporalRadio(p, layout_seed, device, channel_seed=channel_seed, fidelity=self.fidelity,
+                                   **(radio_options or {}))
         if public_prefix is not None:
             self.radio.public_override = public_prefix.reports
         self.pf = [PublicACKPFHistory(p.users) for _ in range(p.active_cells)]
@@ -43,7 +52,9 @@ class TemporalWorld:
                      for u in users]
             packet = Phase4PacketWorld(num_ues=40,flows=flows,origin_cell_id=c,
                          seed=cohort_seed+c,feedback_delay_ttis=p.ack_delay,max_transmissions=3)
-            grants = NRGrantAssembler(bandwidth=self.radio.geometry.bandwidth,region=PDSCHDataRegion(),
+            region = PDSCHDataRegion() if self.fidelity.data_re_per_prb == 156 else PDSCHDataRegion(
+                num_pdsch_symbols=13, dmrs_re_per_prb={144: 12, 132: 24}[self.fidelity.data_re_per_prb])
+            grants = NRGrantAssembler(bandwidth=self.radio.geometry.bandwidth,region=region,
                                       channel_num_prbs=p.prbs)
             def reject(*args):
                 raise RuntimeError('Links must be supplied by the coupled decoder')
@@ -59,7 +70,14 @@ class TemporalWorld:
         self.net = Phase4JointWorld(cells, align_grant_re=True,
             link_rng=lambda cell, t: isolated_channel_rng(device,
                 event_seed(cohort_seed, 'link-abstraction', cell, t) % (2**31-1)))
+        if self.fidelity.olla:
+            self.net.olla = OuterLoopLA(self.fidelity)
         self.net.reset(initial_arrivals=(p.arrivals(cohort_seed,0) if public_prefix is None else public_prefix.initial_arrivals))
+
+    def interference_kwargs(self):
+        """Measured-interference argument for transmit planning, if enabled."""
+        i = self.radio.interference
+        return {} if i is None else {'reported_interference_w': i}
 
     def policy_inputs(self,c):
         """One common causal SU-PF ranking for every externally shortlisted policy."""
@@ -108,20 +126,23 @@ class TemporalWorld:
                            reported_csi=replace(r.report,recommended_rank=rank),report_tti=state.tensors.report_tti,
                            decision_tti=t,subcarriers_per_rbg=r.geometry.nominal_sc_per_rbg,
                            rbg_subcarrier_spans=r.geometry.sc_spans,serving_cell_index=c,
-                           tx_power_w=r.power,noise_power_w=r.noise,missing_edges=missing)
+                           tx_power_w=r.power,noise_power_w=r.noise,missing_edges=missing,
+                           **self.interference_kwargs())
                 else:
                     extra = {}
                     if arch=='X':
                         full = rates.new_zeros(40,18)
                         full[:self.p.users] = rates
                         extra.update(x_rates=full,x_rate_source='published:temporal-uma-noisy-svd-cqi4',
-                                     x_data_re_per_rbg=rates.new_tensor([(b-a)*13 for a,b in r.geometry.sc_spans]))
+                                     x_data_re_per_rbg=rates.new_tensor([(b-a)*self.fidelity.data_re_per_prb/12
+                                                                         for a,b in r.geometry.sc_spans]))
                     if forced_actions and c in forced_actions:
                         extra['conditional_actions'] = forced_actions[c]
                     step = act_portfolio_world(architecture=arch,actor=actor,state=state,
                          reported_csi=r.report,local_to_global=mapping,serving_cell_index=c,
                          tx_power_w=r.power,noise_power_w=r.noise,subcarriers_per_rbg=r.geometry.nominal_sc_per_rbg,
                          rbg_subcarrier_spans=r.geometry.sc_spans,shortlist=() if arch=='T' else ids,
+                         **self.interference_kwargs(),
                          greedy=greedy, generator=policy_generator(
                              self.seed if policy_seed is None else policy_seed, arch, c, t, self.device), **extra)
                     dec,tx = step.physical_action.physical.decision,step.physical_action.physical.transmission

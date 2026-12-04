@@ -112,7 +112,7 @@ def freeze_transmitter_from_report(
     reported_csi: Any, report_tti: int, decision_tti: int,
     subcarriers_per_rbg: int, serving_cell_index: int,
     tx_power_w: float, noise_power_w: float,
-    reported_interference_w: float = 0.0, batch_index: int = 0,
+    reported_interference_w: float | torch.Tensor = 0.0, batch_index: int = 0,
     tti_duration_s: float = 0.0005, missing_edges=frozenset(),
     rbg_subcarrier_spans: tuple[tuple[int, int], ...] | None = None,
 ) -> FrozenTransmitPlan:
@@ -121,6 +121,12 @@ def freeze_transmitter_from_report(
     reported_csi is the published `IdealSVDCSIData`, not raw live channel H.
     candidate_ues are physical indices in both the CSI and subsequent H arrays
     (handover/index remapping requires a new contract in Round 3).
+
+    reported_interference_w is either one scalar floor (legacy; 0 means the
+    predicted SINR ignores inter-cell interference) or a [physical UE, RBG]
+    tensor of interference the UEs measured at their CSI occasion, in W per
+    subcarrier and receive antenna. The tensor form is a published report
+    quantity, never the current channel.
     """
     if type(report_tti) is not int or type(decision_tti) is not int or not 0 <= report_tti <= decision_tti:
         raise ValueError("CSI report must exist and be no later than decision TTI")
@@ -136,7 +142,15 @@ def freeze_transmitter_from_report(
         raise ValueError("invalid batch_index")
     p = _finite_positive(tx_power_w, "tx_power_w")
     n = _finite_positive(noise_power_w, "noise_power_w")
-    i_floor = _finite_positive(reported_interference_w, "reported_interference_w", allow_zero=True)
+    measured_i = None
+    if isinstance(reported_interference_w, torch.Tensor):
+        measured_i = reported_interference_w
+        if (measured_i.ndim != 2 or measured_i.shape[1] != 18 or torch.is_complex(measured_i)
+                or not bool(torch.isfinite(measured_i).all()) or bool((measured_i < 0).any())):
+            raise ValueError("measured interference must be a finite nonnegative [UE, 18] tensor")
+        i_floor = 0.0
+    else:
+        i_floor = _finite_positive(reported_interference_w, "reported_interference_w", allow_zero=True)
     if not isinstance(allocation, CellAllocation):
         raise TypeError("allocation must be CellAllocation")
     validate_cell_allocation(allocation=allocation, num_candidates=int(candidate_ues.numel()))
@@ -164,6 +178,8 @@ def freeze_transmitter_from_report(
     if batch_index >= snap.shape[0] or (candidate_ues.numel() and
         (bool((candidate_ues < 0).any()) or bool((candidate_ues >= snap.shape[1]).any()))):
         raise ValueError("candidate_ues do not match published CSI identity space")
+    if measured_i is not None and (measured_i.shape[0] != snap.shape[1] or measured_i.device != snap.device):
+        raise ValueError("measured interference must cover the CSI UE identity space on the same device")
     if candidate_ues.device != snap.device or eff.device != snap.device or rank.device != snap.device:
         raise ValueError("Published CSI and candidates must reside on same device")
     if candidate_ues.unique().numel() != candidate_ues.numel():
@@ -194,6 +210,12 @@ def freeze_transmitter_from_report(
         layer_eff = eff[batch_index, physical, r][ue_layer, local_layer]
         missing = torch.tensor([(int(g), r) in missing_edges for g in physical.tolist()],
                                dtype=torch.bool, device=snap.device)
+        if measured_i is None:
+            layer_i = None
+            disturbance = n + i_floor
+        else:
+            layer_i = measured_i[physical[ue_layer], r].to(snap.real.dtype)
+            disturbance = n + float(layer_i.mean())
         public_beams = None
         if bool(missing.any()):
             # Predeclared orthonormal DFT columns, independent of hidden or stale
@@ -202,8 +224,8 @@ def freeze_transmitter_from_report(
             slots = (2 * physical[ue_layer] + local_layer) % num_tx
             phases = 2 * torch.pi * slots[:, None] * antenna[None, :] / num_tx
             public_beams = torch.polar(torch.ones_like(phases), phases).to(snap.dtype) / num_tx**.5
-            layer_eff = torch.where(missing[ue_layer, None], public_beams.conj() * ((n+i_floor)/p)**.5, layer_eff)
-        alpha = float(len(ue_layer)) * (n + i_floor) / p
+            layer_eff = torch.where(missing[ue_layer, None], public_beams.conj() * (disturbance/p)**.5, layer_eff)
+        alpha = float(len(ue_layer)) * disturbance / p
         W = _rzf(layer_eff, alpha)
         if public_beams is not None:
             W = torch.where(missing[ue_layer][None, :], public_beams.T, W)
@@ -221,7 +243,12 @@ def freeze_transmitter_from_report(
             1, band_width, -1, -1, -1,
         )
         estimated_cov = None
-        if i_floor:
+        if layer_i is not None:
+            eye = torch.eye(num_rx, dtype=snap.dtype, device=snap.device)
+            estimated_cov = (layer_i[:, None, None] * eye)[None, None].expand(
+                1, band_width, -1, -1, -1,
+            )
+        elif i_floor:
             eye = torch.eye(num_rx, dtype=snap.dtype, device=snap.device)
             estimated_cov = (i_floor * eye)[None, None, None].expand(
                 1, band_width, len(ue_layer), -1, -1,
@@ -245,7 +272,8 @@ def freeze_transmitter_from_report(
         candidate_ues=tuple(int(v) for v in candidate_ues.tolist()),
         num_rbgs=18, subcarriers_per_rbg=subcarriers_per_rbg,
         serving_cell_index=serving_cell_index, batch_index=batch_index,
-        tx_power_w=p, noise_power_w=n, reported_interference_w=i_floor,
+        tx_power_w=p, noise_power_w=n,
+        reported_interference_w=i_floor if measured_i is None else float(measured_i.mean()),
         num_rx_ant=num_rx, num_tx_ant=num_tx, bands=tuple(bands),
         rbg_subcarrier_spans=rbg_subcarrier_spans,
         conservative_candidates=tuple(i for i,g in enumerate(candidate_ues.tolist()) if any(u == g for u,_ in missing_edges)),
@@ -367,8 +395,12 @@ def finalize_causal_whole_grant_links(
     link_blocks_factory: Callable[[Any], tuple[Any, Any]] | None = None,
     forced_mcs_by_candidate: Mapping[int, int] | None = None,
     grant_data_re_per_prb: int | None = None,
+    sinr_offset_db_by_candidate: Mapping[int, float] | None = None,
 ) -> dict[int, WholeGrantLink]:
     """Run ILLA on *predicted* SINR and PHYAbstraction on *actual* SINR.
+
+    sinr_offset_db_by_candidate holds OLLA offsets (dB, subtracted from the
+    predicted SINR before MCS selection). It never touches the actual SINR.
 
     Test-only factory injection allows deterministic CPU contract testing; the
     production default uses the repository's Sionna LA blocks unchanged.
@@ -377,10 +409,10 @@ def finalize_causal_whole_grant_links(
     if grant_data_re_per_prb is not None:
         # Explicit stationary, normal-slot grant. A varying symbol grid needs
         # the actual DMRS/data-RE mask, not this representative-symbol slice.
-        if (grant_data_re_per_prb != 156 or config.num_slot_ofdm_symbols != 14
+        if (grant_data_re_per_prb not in (132, 144, 156) or config.num_slot_ofdm_symbols != 14
                 or any(b.shape[0] != 1 for b in outcome.band_sinrs)
                 or any(p.shape[1] % 12 for p, _, _ in candidate_data.values())):
-            raise ValueError('Expected stationary 14-symbol grid with 156 data RE/PRB')
+            raise ValueError('Expected stationary 14-symbol grid with 132, 144 or 156 data RE/PRB')
         data_symbols = grant_data_re_per_prb // 12
         candidate_data = {u: (p[:data_symbols], a[:data_symbols], bands)
                           for u, (p, a, bands) in candidate_data.items()}
@@ -394,6 +426,15 @@ def finalize_causal_whole_grant_links(
         raise ValueError('Forced HARQ MCS must map scheduled candidate to NR table-2 MCS 0..27')
     if not candidate_data:
         return {}
+    if sinr_offset_db_by_candidate:
+        from math import isfinite as _isfinite
+        scaled = {}
+        for u, (pred, act, rbgs) in candidate_data.items():
+            off = float(sinr_offset_db_by_candidate.get(u, 0.0))
+            if not _isfinite(off):
+                raise ValueError('OLLA offset must be finite')
+            scaled[u] = (pred * 10 ** (-off / 10) if off else pred, act, rbgs)
+        candidate_data = scaled
     if link_blocks_factory is None:
         from oran_scheduler.phy.link_adaptation import create_link_adaptation_blocks
         link_blocks_factory = create_link_adaptation_blocks

@@ -1,0 +1,159 @@
+"""Link-level sanity check for the Phase IV temporal world.
+
+Runs PF-scheduled cohorts at the Campaign21 protocol and records, for every
+scheduled UE and RBG: the SINR used to pick the MCS, the SINR seen at decode,
+the chosen MCS and the transport-block error rate. It also records the
+published CQI distribution and how many bytes met their deadline.
+
+Usage::
+
+    python link_fidelity_diag.py <repo> <cells> <cohorts> <out.json>
+
+Environment switches:
+
+* ``FIDELITY``: ``legacy`` (default), ``realistic``, or a comma list of
+  RadioFidelity fields to turn on, e.g. ``full_carrier_psd,noise_figure_db=9``.
+* ``ORACLE_LA=1``: pick the MCS from the true decode SINR (upper bound).
+* ``DEADLINE=N``: protocol deadline in TTIs (default 8, as in Campaign21).
+* ``INJECTION=N``: TTIs with packet arrivals (default 6). Longer runs let OLLA converge.
+* ``REPORT_AGE``, ``REPORT_PERIOD``, ``NMSE_DB``, ``SPEED_KMH``: CSI protocol overrides
+  (defaults 2, 2, -20, 30 as in Campaign21).
+* ``CHANNEL_BATCHING``: ``ue`` (bit-exact per-UE draws, default) or ``cell`` (fast batched).
+"""
+import json
+import sys
+import time
+from collections import defaultdict
+
+import torch
+
+sys.path.insert(0, sys.argv[1] + '/src')
+from oran_scheduler.simulator.phase4_temporal_protocol import TemporalProtocol
+from oran_scheduler.rl.portfolio.temporal_collection import TemporalWorld
+import os
+from dataclasses import replace as _replace
+import oran_scheduler.simulator.phase4_joint_world as JW
+from oran_scheduler.simulator.phase4_radio_fidelity import RadioFidelity
+
+
+def parse_fidelity(text):
+    if text in ('', 'legacy'):
+        return RadioFidelity.legacy()
+    if text == 'realistic':
+        return RadioFidelity.realistic()
+    fields = {}
+    for item in text.split(','):
+        name, _, value = item.partition('=')
+        default = getattr(RadioFidelity(), name)
+        fields[name] = True if not value else type(default)(value)
+    return RadioFidelity(**fields)
+
+
+FIDELITY = parse_fidelity(os.environ.get('FIDELITY', 'legacy'))
+
+ORACLE = os.environ.get('ORACLE_LA') == '1'
+DEADLINE = int(os.environ.get('DEADLINE', '8'))
+INJECTION = int(os.environ.get('INJECTION', '6'))
+REPORT_AGE = int(os.environ.get('REPORT_AGE', '2'))
+REPORT_PERIOD = int(os.environ.get('REPORT_PERIOD', '2'))
+NMSE_DB = float(os.environ.get('NMSE_DB', '-20'))
+SPEED_KMH = float(os.environ.get('SPEED_KMH', '30'))
+CHANNEL_BATCHING = os.environ.get('CHANNEL_BATCHING', 'ue')
+if ORACLE:
+    # Upper bound: link adaptation sees the true decode SINR (perfect, non-causal knowledge).
+    _finalize = JW.finalize_causal_whole_grant_links
+
+    def _oracle(*, plan, outcome, **kw):
+        bands = tuple(_replace(b, predicted_sinr=a[:1].clone()) for b, a in zip(plan.bands, outcome.band_sinrs))
+        return _finalize(plan=_replace(plan, bands=bands), outcome=outcome, **kw)
+    JW.finalize_causal_whole_grant_links = _oracle
+
+cells = int(sys.argv[2]) if len(sys.argv) > 2 else 21
+cohorts = int(sys.argv[3]) if len(sys.argv) > 3 else 1
+protocol = TemporalProtocol(active_cells=cells, users=40, prbs=18, injection=INJECTION, deadline=DEADLINE, ack_delay=2,
+                            report_age=REPORT_AGE, report_period=REPORT_PERIOD, missing=.05,
+                            nmse_db=NMSE_DB, speed_kmh=SPEED_KMH,
+                            packet_bytes=128, arrival_probability=.35)
+prices = torch.zeros(21, 43, dtype=torch.float64)
+rows, rates_seen, outcome = [], [], defaultdict(float)
+i_seen, olla_stats = [], []
+
+
+def db(x):
+    return 10 * torch.log10(x.clamp_min(1e-12))
+
+
+def observer(cid, tx, received, links, retries):
+    for band, actual in zip(tx.bands, received.band_sinrs):
+        for pos, cand in enumerate(band.candidate_positions):
+            idx = torch.nonzero(band.layer_ue_position == pos).flatten()
+            pred = band.predicted_sinr.index_select(-1, idx)
+            act = actual.index_select(-1, idx)
+            link = links.get(cand)
+            rows.append(dict(cell=cid, rbg=band.rbg_index, group=len(band.candidate_positions),
+                             layers=int(idx.numel()), pred_db=float(db(pred).mean()), act_db=float(db(act).mean()),
+                             mcs=None if link is None else link.mcs_index,
+                             tbler=None if link is None else link.tbler))
+
+
+t0 = time.time()
+for k in range(cohorts):
+    world = TemporalWorld(protocol, layout_seed=27111901 + k, cohort_seed=91000 + k, prices=prices,
+                          version=0, device='cuda:0', fidelity=FIDELITY,
+                          radio_options=dict(channel_batching=CHANNEL_BATCHING))
+    world.net.post_decode_observer = observer
+    for t in range(protocol.total):
+        world.radio.publish(t)
+        rates_seen.append(world.radio.rates.flatten().cpu())
+        if world.radio.interference is not None and t % protocol.report_period == 0:
+            i_seen.append((world.radio.interference / world.radio.noise).flatten().cpu())
+        tr, _, _ = world.policy_step('PF', None, greedy=True, record=False)
+        for c in range(cells):
+            cell = tr.cells[c]
+            tim, fail = getattr(cell, 'timely_by_ue', ()) or (), getattr(cell, 'failed_by_ue', ()) or ()
+            outcome['timely'] += sum(tim)
+            outcome['failed'] += sum(fail)
+            for u, (a, b) in enumerate(zip(tim, fail)):
+                outcome[f'timely_c{u % 3}'] += a
+                outcome[f'failed_c{u % 3}'] += b
+    if world.net.olla is not None:
+        olla = world.net.olla
+        olla_stats.append(dict(acks=olla.acks, nacks=olla.nacks,
+                               offsets=list(olla.offset_db.values())))
+    print(f'cohort {k} done {time.time() - t0:.0f}s', flush=True)
+
+rates = torch.cat(rates_seen)
+tb = defaultdict(list)
+for r in rows:
+    tb[(r['cell'], r['mcs'])].append(r)
+pred = torch.tensor([r['pred_db'] for r in rows])
+act = torch.tensor([r['act_db'] for r in rows])
+tbler = torch.tensor([r['tbler'] for r in rows if r['tbler'] is not None])
+mcs = torch.tensor([r['mcs'] for r in rows if r['mcs'] is not None])
+group = torch.tensor([r['group'] for r in rows])
+q = lambda x: [round(float(v), 2) for v in torch.quantile(x.float(), torch.tensor([.05, .25, .5, .75, .95]))]
+summary = dict(
+    seconds=round(time.time() - t0), cells=cells, cohorts=cohorts, ue_rbg_grants=len(rows),
+    predicted_sinr_db_q05_25_50_75_95=q(pred), actual_sinr_db_q05_25_50_75_95=q(act),
+    overestimate_db_q05_25_50_75_95=q(pred - act),
+    mcs_q05_25_50_75_95=q(mcs), mcs_hist={int(m): int((mcs == m).sum()) for m in mcs.unique()},
+    tbler_mean=round(float(tbler.mean()), 3), tbler_q05_25_50_75_95=q(tbler),
+    frac_grants_tbler_gt_0p5=round(float((tbler > .5).float().mean()), 3),
+    ues_per_rbg_hist={int(g): int((group == g).sum()) for g in group.unique()},
+    cqi_proxy_bits_per_re_q05_25_50_75_95=q(rates), cqi_frac_at_or_above_8=round(float((rates >= 7.99).float().mean()), 3),
+    timely_bytes=outcome['timely'], failed_bytes=outcome['failed'],
+    oracle_la=ORACLE, deadline_ttis=[protocol.deadline_for(u) for u in range(3)],
+    timely_fraction_by_class=[round(outcome[f'timely_c{k}'] / max(1., outcome[f'timely_c{k}'] + outcome[f'failed_c{k}']), 4) for k in range(3)],
+    timely_fraction_of_resolved=round(outcome['timely'] / max(1., outcome['timely'] + outcome['failed']), 4),
+    fidelity=FIDELITY.__dict__,
+    power_per_subcarrier_w=world.radio.power, noise_per_subcarrier_w=world.radio.noise,
+)
+if i_seen:
+    inr = torch.cat(i_seen)
+    summary['measured_interference_over_noise_db_q05_25_50_75_95'] = q(10 * torch.log10(inr.clamp_min(1e-12)))
+if olla_stats:
+    offs = torch.tensor([o for s in olla_stats for o in s['offsets']] or [0.])
+    summary['olla'] = dict(acks=sum(s['acks'] for s in olla_stats), nacks=sum(s['nacks'] for s in olla_stats),
+                           offset_db_q05_25_50_75_95=q(offs))
+print(json.dumps(summary, indent=1))
+json.dump(dict(summary=summary, rows=rows), open(sys.argv[4] if len(sys.argv) > 4 else 'sim_diag.json', 'w'))

@@ -59,6 +59,9 @@ class Phase4JointWorld:
         self.align_grant_re = align_grant_re
         self.link_rng = link_rng
         self.post_decode_observer = None
+        # Optional outer-loop link adaptation (phase4_radio_fidelity.OuterLoopLA).
+        # It only sees HARQ feedback after it matures in the public state.
+        self.olla = None
         self._prefix_decoder = None
         self.public_grant_observer = None
         if not cells or set(cells) != set(range(len(cells))):
@@ -193,11 +196,16 @@ class Phase4JointWorld:
                 if retry.ue_index in decision.queue_ue_by_candidate:
                     candidate = decision.queue_ue_by_candidate.index(retry.ue_index)
                     forced[candidate] = retry.mcs_index
+            offsets = None
+            if self.olla is not None:
+                offsets = {k: self.olla.offset(cid, local)
+                           for k, local in enumerate(decision.queue_ue_by_candidate) if k not in forced}
             with self.link_rng(cid, t) if self.link_rng is not None else nullcontext():
                 links[cid] = finalize_causal_whole_grant_links(
                     plan=tx, outcome=received[cid],
                     config=self.cells[cid].link_adaptation_config,
                     forced_mcs_by_candidate=forced,
+                    **({} if offsets is None else {'sinr_offset_db_by_candidate': offsets}),
                     **({'grant_data_re_per_prb': self.cells[cid].world.grants.region.data_re_per_prb}
                        if self.align_grant_re else {}),
                 )
@@ -234,6 +242,11 @@ class Phase4JointWorld:
                 self.cells[cid].world.link_provider = original[cid]
         self._clock += 1
         next_public = {cid: output[cid].next_state for cid in cells}
+        if self.olla is not None:
+            for cid in order:
+                state = next_public[cid]
+                if state is not None:
+                    self.olla.update(state.packets.arrived_feedback)
         terminal = all(tr.terminated for tr in output.values())
         if terminal != any(tr.terminated for tr in output.values()):
             self._poisoned = True

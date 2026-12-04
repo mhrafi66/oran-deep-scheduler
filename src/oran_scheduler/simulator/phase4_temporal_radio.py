@@ -6,20 +6,36 @@ the requested frequencies. Each UE sees all 21 sites/sectors' physical links.
 Receiver sharding sacrifices cross-UE shadow-fading correlation. Test the
 absolute-time replay identity against a dense time window on the installed
 Sionna version before interpreting any physical experiment.
+
+Speed: rebuilding a UE's Sionna topology on every query used to dominate the
+run time (large-scale parameter correlation matrices are recomputed each
+time). With ``persistent_channels`` (default) every UE keeps its own Sionna
+UMa instance, built once, together with the random-generator state captured
+right after the topology was attached. Each query restores that state and
+draws exactly the same random numbers as the rebuild path, so the channel is
+bit-for-bit identical (checked in ``tests``), only about 4-5x cheaper.
+
+``channel_batching='cell'`` goes further: one Sionna call draws the channels
+of all UEs served by a cell at once (one random stream per cell instead of
+per UE). This is a different but equally valid 3GPP realization: it keeps
+the spatial correlation of large-scale parameters between UEs of the same
+cell, which per-UE sharding drops. It is not bitwise comparable to the
+per-UE mode and must be used for whole experiments, not mixed.
 """
 from collections import OrderedDict
-from oran_scheduler.utils.physical_rng import isolated_channel_rng, sionna_device
+from oran_scheduler.utils.physical_rng import isolated_channel_rng, sionna_device, capture_rng, restore_rng
 from dataclasses import replace
 import torch
 from sionna.phy.channel import cir_to_ofdm_channel
-from oran_scheduler.phy.csi import compute_ideal_svd_csi
+from oran_scheduler.phy.csi import compute_ideal_svd_csi, top2_svd_via_gram
 from oran_scheduler.utils.event_rng import event_seed, event_uniform
-from .channel import ChannelConfig, attach_topology_to_channel, set_channel_seed
+from .channel import ChannelConfig, attach_topology_to_channel, set_channel_seed, create_uma_channel_model
 from .temporal_channel import VelocityWindowFrequencyChannelRuntime
 from .topology import TopologyConfig, generate_topology, subset_topology_ues
 from .phase4_frequency_geometry import Phase4FrequencyGeometry
 from .service_aware_nr_grants import NRBandwidthPart
 from .phase6_r_report_adapter import svd_report_to_radio
+from .phase4_radio_fidelity import RadioFidelity, quantize_to_cqi_table
 
 
 class ChannelSlice:
@@ -39,8 +55,11 @@ class ChannelSlice:
 
 
 class TemporalRadio:
-    def __init__(self, protocol, seed, device, *, channel_seed=None):
+    def __init__(self, protocol, seed, device, *, channel_seed=None, fidelity=None,
+                 persistent_channels=True, cache_ttis=3, fast_svd=None, channel_batching='ue',
+                 batch_ues=20):
         device = sionna_device(device)
+        self.fidelity = RadioFidelity() if fidelity is None else fidelity
         self.layout_seed=seed
         self.p,self.seed,self.device=protocol,(seed if channel_seed is None else channel_seed),device
         self.report_seed=self.seed
@@ -48,8 +67,13 @@ class TemporalRadio:
         self.count = p.active_cells * p.users
         self.geometry = Phase4FrequencyGeometry(NRBandwidthPart(p.prbs,1 if p.prbs==18 else 16))
         self.cfg = ChannelConfig(num_rbs=p.prbs, antenna_mode='paper',seed=self.seed,device=device)
-        self.power = 10 ** ((44.-30.)/10) / self.cfg.num_subcarriers
-        self.noise = 1.380649e-23 * 294. * self.cfg.subcarrier_spacing_hz
+        if self.fidelity.is_legacy:
+            # Exact legacy floats (44 dBm over the reduced band, no noise figure).
+            self.power = 10 ** ((44.-30.)/10) / self.cfg.num_subcarriers
+            self.noise = 1.380649e-23 * 294. * self.cfg.subcarrier_spacing_hz
+        else:
+            self.power = self.fidelity.power_per_subcarrier_w(self.cfg.num_subcarriers)
+            self.noise = self.fidelity.noise_per_subcarrier_w(self.cfg.subcarrier_spacing_hz)
         with isolated_channel_rng(device):
             self.top = generate_topology(TopologyConfig(num_ut_per_sector=p.users, seed=seed,
                                              ut_speed_kmh=p.speed_kmh, device=device))
@@ -57,35 +81,118 @@ class TemporalRadio:
         self.rx = int(self.runtime.ut_array.num_ant)
         self.tx = int(self.runtime.bs_array.num_ant)
         self.cache = OrderedDict()
+        # Enough CIRs to hold every UE for a few TTIs, so the CSI report at
+        # t reuses channels already drawn for decoding at t - report_age.
+        self.cache_limit = max(12, cache_ttis * self.count)
+        self.persistent_channels = persistent_channels
+        # Gram-matrix SVD (much faster on the GPU, equal to round-off). The
+        # legacy configuration keeps torch.linalg.svd for bitwise replay.
+        self.fast_svd = (not self.fidelity.is_legacy) if fast_svd is None else fast_svd
+        self._ue_models = {}
+        if channel_batching not in ('ue', 'cell'):
+            raise ValueError("channel_batching must be 'ue' or 'cell'")
+        self.channel_batching = channel_batching
+        # UEs per batched Sionna call (a divisor of users per cell). 20 keeps
+        # the peak GPU memory near 6 GB so several worlds fit on one GPU.
+        self.batch_ues = min(batch_ues, protocol.users)
+        if protocol.users % self.batch_ues:
+            raise ValueError('batch_ues must divide the number of UEs per cell')
+        self._cell_models = {}
+        self._cell_cache = OrderedDict()
+        groups = protocol.active_cells * (protocol.users // self.batch_ues)
+        self._cell_cache_limit = max(2, cache_ttis * groups)
         self.public_override = None
         self.report_key = None
         self.report = self.rates = self.valid = None
+        # Measured inter-cell interference per (UE, RBG), W per subcarrier and
+        # receive antenna. Zero unless fidelity.interference_aware_csi is on.
+        self.interference = None
+        # Largest publishable rate in bits/RE, used to normalise features:
+        # 8 for the legacy proxy, two layers at CQI 15 for the 3GPP table.
+        self.rate_scale = 2 * 7.4063 if self.fidelity.cqi_3gpp_table else 8.
 
     def _cir(self, u, t, *, dense=False):
         if not (0 <= u < self.count and 0 <= t < self.p.total):
             raise ValueError('Receiver or TTI outside world')
+        if self.channel_batching == 'cell' and not dense:
+            return self._cell_cir(u, t)
         key = (u,t)
         if not dense and key in self.cache:
             self.cache.move_to_end(key)
             return self.cache[key]
         rt = self.runtime
         with isolated_channel_rng(self.device):
-            rt.channel_model.reset_topology()
-            set_channel_seed(event_seed(self.seed,'uma',u) % (2**31-1))
-            sub = subset_topology_ues(topology=self.top, global_ue_indices=torch.tensor([u],device=self.device))
-            attach_topology_to_channel(rt.channel_model,sub)
+            if self.persistent_channels and not dense:
+                model, state = self._ue_model(u)
+                restore_rng(state)
+            else:
+                model = rt.channel_model
+                model.reset_topology()
+                self._attach_ue(model, u)
             # Avoid a horizon-length time axis. Draw two samples even at t=0
             # so path/angle random draw shapes stay invariant across queries.
             samples = max(2,t+1) if dense else 2
             fs = 2000. if dense else 2000./max(t,1)
-            coeff,delay = rt.channel_model(1,samples,fs)[:2]
+            coeff,delay = model(1,samples,fs)[:2]
             index = t if dense else int(t>0)
             pair = coeff[...,index:index+1].clone(), delay
         if not dense:
             self.cache[key] = pair
-            if len(self.cache)>12:
+            if len(self.cache)>self.cache_limit:
                 self.cache.popitem(last=False)
         return pair
+
+    def _cell_cir(self, u, t):
+        """UE ``u``'s CIR sliced from its batch's draw (UEs of one cell)."""
+        group, j = divmod(u, self.batch_ues)
+        key = (group, t)
+        pair = self._cell_cache.get(key)
+        if pair is None:
+            with isolated_channel_rng(self.device):
+                model, state = self._cell_model(group)
+                restore_rng(state)
+                coeff, delay = model(1, 2, 2000./max(t,1))[:2]
+            pair = coeff[..., int(t>0):int(t>0)+1].clone(), delay
+            self._cell_cache[key] = pair
+            if len(self._cell_cache) > self._cell_cache_limit:
+                self._cell_cache.popitem(last=False)
+        else:
+            self._cell_cache.move_to_end(key)
+        coeff, delay = pair
+        # Sionna axes: coeff [B, rx(UE), ...], delay [B, rx(UE), tx, P].
+        return coeff[:, j:j+1], delay[:, j:j+1]
+
+    def _cell_model(self, group):
+        """Persistent UMa instance for one batch of UEs of the same cell."""
+        entry = self._cell_models.get(group)
+        if entry is None:
+            rt = self.runtime
+            model = create_uma_channel_model(self.cfg, rt.bs_array, rt.ut_array)
+            cell, part = divmod(group * self.batch_ues, self.p.users)
+            set_channel_seed(event_seed(self.seed,'uma-cell',cell,part) % (2**31-1))
+            ues = torch.arange(group*self.batch_ues, (group+1)*self.batch_ues, device=self.device)
+            attach_topology_to_channel(model, subset_topology_ues(topology=self.top, global_ue_indices=ues))
+            entry = self._cell_models[group] = (model, capture_rng())
+        return entry
+
+    def _attach_ue(self, model, u):
+        """Seed the UE's channel stream and attach its one-UE topology."""
+        set_channel_seed(event_seed(self.seed,'uma',u) % (2**31-1))
+        sub = subset_topology_ues(topology=self.top, global_ue_indices=torch.tensor([u],device=self.device))
+        attach_topology_to_channel(model,sub)
+
+    def _ue_model(self, u):
+        """Persistent per-UE UMa instance and the RNG state right after attach.
+
+        Must be called inside ``isolated_channel_rng``.
+        """
+        entry = self._ue_models.get(u)
+        if entry is None:
+            rt = self.runtime
+            model = create_uma_channel_model(self.cfg, rt.bs_array, rt.ut_array)
+            self._attach_ue(model, u)
+            entry = self._ue_models[u] = (model, capture_rng())
+        return entry
 
     def frequency(self, u, t, frequencies, serving=None):
         a,tau = self._cir(u,t)
@@ -106,40 +213,82 @@ class TemporalRadio:
     def publish(self, decision_tti):
         key = self.p.report_time(decision_tti)
         if self.public_override is not None and decision_tti in self.public_override:
-            self.report_key,self.report,self.rates,self.valid = self.public_override[decision_tti]
+            entry = self.public_override[decision_tti]
+            self.report_key,self.report,self.rates,self.valid = entry[:4]
+            self.interference = entry[4] if len(entry) > 4 else None
             return
         if self.report is not None and key == self.report_key:
             return
         centers = [(a+b)//2 for a,b in self.geometry.sc_spans]
         mids = self.runtime.frequencies[centers]
+        measure_interference = self.fidelity.interference_aware_csi
         received = []
         valid = []
+        interference = []
         for u in range(self.count):
             known = key is not None and event_uniform(self.report_seed,'report-delivered',u,key) >= self.p.missing
             valid.append(known)
+            serving = u//self.p.users
             if not known:
                 measured = torch.zeros((18,self.rx,self.tx),dtype=torch.complex64,device=self.device)
+                interference.append(torch.zeros(18,device=self.device))
             else:
-                sample = self.frequency(u,key,mids,u//self.p.users)[0,0,:,0,:,0,:].permute(2,0,1)
+                if measure_interference:
+                    # All 21 sectors at the CSI occasion. Sionna CFR axes are
+                    # [batch, rx, rx_ant, bs, tx_ant, time, freq] -> [RBG, BS, RX, TX].
+                    every = self.frequency(u,key,mids)[0,0,:,:,:,0,:].permute(3,1,0,2)
+                    sample = every[:,serving]
+                    interference.append(self._measured_interference(every, serving))
+                else:
+                    sample = self.frequency(u,key,mids,serving)[0,0,:,0,:,0,:].permute(2,0,1)
                 g = torch.Generator(device=self.device).manual_seed(event_seed(self.report_seed,'measurement',u,key)%(2**63-1))
                 error = torch.randn(sample.shape, generator=g,device=self.device,dtype=sample.dtype)
                 measured = sample + error * (sample.abs().square().mean()*10**(self.p.nmse_db/10)).sqrt()
             received.append(measured)
         h = torch.stack(received)[None]
-        modes = torch.linalg.svdvals(h)[...,:2].square() * self.power/self.noise
+        if measure_interference:
+            self.interference = torch.stack(interference)
+            disturbance = (self.noise + self.interference)[None, :, :, None]
+        else:
+            self.interference = None
+            disturbance = self.noise
+        if self.fast_svd:
+            singular = top2_svd_via_gram(h)[1]
+        else:
+            singular = torch.linalg.svdvals(h)[...,:2]
+        modes = singular.square() * self.power/disturbance
         one = torch.log2(1+modes[...,0])
         two = torch.log2(1+modes/2).sum(-1)
         weights = one.new_tensor([b-a for a,b in self.geometry.sc_spans])
         self.report = replace(
-            compute_ideal_svd_csi(h[:,:,:,None,None],one*weights,two*weights),
+            compute_ideal_svd_csi(h[:,:,:,None,None],one*weights,two*weights,fast_svd=self.fast_svd),
             rbg_subcarrier_spans=self.geometry.sc_spans,
         )
         self.valid = torch.tensor(valid,device=self.device)
-        # Four-bit public solo-SE proxy, bounded to [0,8] bits/RE. A strictly
-        # positive minimum scheduling prior is used only for missing reports.
-        self.rates = (torch.maximum(one,two)[0].clamp(0,8)*15/8).round()*8/15
+        if self.fidelity.cqi_3gpp_table:
+            # One CQI per codeword (TS 38.214 table 2), at the rank the UE prefers.
+            rank_two = two > one
+            best = torch.where(rank_two, two, one)[0]
+            self.rates = quantize_to_cqi_table(best, torch.where(rank_two[0], 2., 1.))
+        else:
+            # Four-bit public solo-SE proxy, bounded to [0,8] bits/RE. A strictly
+            # positive minimum scheduling prior is used only for missing reports.
+            self.rates = (torch.maximum(one,two)[0].clamp(0,8)*15/8).round()*8/15
         self.rates[~self.valid] = .1
         self.report_key = key
+
+    def _measured_interference(self, every, serving):
+        """CSI-IM style interference estimate for one UE, per RBG.
+
+        ``every`` is [RBG, BS, RX, TX]. Every other sector is assumed active
+        and to spread its power evenly over its antenna ports (no knowledge
+        of neighbours' future beams). The result is the mean interference
+        power per receive antenna, which is what a scalar CQI accounts for.
+        The actual decode still uses the neighbours' real scheduled beams.
+        """
+        gain = every.abs().square().sum((-1, -2))          # [RBG, BS]
+        gain[:, serving] = 0
+        return gain.sum(-1) * self.power / (self.tx * self.rx)
 
     def public_features(self, cid, public):
         t = public.tti_index
@@ -153,7 +302,7 @@ class TemporalRadio:
                  rbg_sc_spans=self.geometry.sc_spans)
         edge, ue = f.edge.clone(), f.ue_radio.clone()
         for u,g in local.items():
-            value = self.rates[g].cpu()/8
+            value = self.rates[g].cpu()/self.rate_scale
             edge[u,:,0] = value
             edge[u,:,4] = 4/8
             ue[u,0:2] = value.mean()

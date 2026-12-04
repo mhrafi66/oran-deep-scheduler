@@ -303,6 +303,10 @@ def teacher_actions_fast(world, architecture, *, mu=True, shortlist_only=False):
 
 def _teacher_actions_fast(world, architecture, *, mu=True, shortlist_only=False, graph=False):
     # Verbatim rwt/teacher.teacher_actions control flow; only the MU branch's scorer and SDS loop differ.
+    if getattr(world.radio, 'interference', None) is not None:
+        # The fast scorer hard-codes a zero interference floor; measured
+        # interference (RadioFidelity.interference_aware_csi) uses the reference.
+        raise _Fallback()
     if shortlist_only and architecture != 'T': raise ValueError('PF shortlist control is T-only')
     result, stats = {}, dict(reported_group_evaluations=0)
     for c in range(world.p.active_cells):

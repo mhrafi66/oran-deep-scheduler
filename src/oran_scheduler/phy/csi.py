@@ -125,10 +125,40 @@ class IdealSVDCSIData:
     # dataclasses.replace(..., recommended_rank=...) preserves this tag.
     rbg_subcarrier_spans: tuple[tuple[int, int], ...] | None = None
 
+def top2_svd_via_gram(h: torch.Tensor):
+    """Two dominant singular triplets of short-wide matrices via the Gram matrix.
+
+    For ``h`` of shape [..., R, T] with small R (UE antennas) and large T (gNB
+    ports), ``h h^H`` is only R x R. Its eigen-decomposition gives the left
+    singular vectors and squared singular values; the right singular vectors
+    follow as ``u^H h / sigma``. On the GPU this is about three orders of
+    magnitude faster than ``torch.linalg.svd`` for these shapes (cuSOLVER's
+    batched SVD is very slow for 4 x 192 matrices). The 4 x 4 eigenproblem is
+    solved in double precision on the CPU, so the two dominant modes match the SVD to
+    float32 round-off; the per-mode phase convention may differ, which every
+    consumer here (RZF, MRC, SINR) is invariant to.
+
+    Returns ``(u, s, vh)`` with shapes [..., R, 2], [..., 2], [..., 2, T].
+    """
+    wide = h.to(torch.complex128)
+    # The tiny R x R eigenproblems are solved on the CPU: cuSOLVER's batched
+    # eigh reserves ~7.5 GB of workspace for 15k 4x4 matrices, whereas the
+    # CPU needs ~70 ms and only the Gram matrices (a few MB) cross the bus.
+    eigval, eigvec = torch.linalg.eigh((wide @ wide.mH).cpu())
+    eigval, eigvec = eigval.to(h.device), eigvec.to(h.device)
+    eigval, eigvec = eigval.flip(-1)[..., :2], eigvec.flip(-1)[..., :2]
+    s = eigval.clamp_min(0).sqrt()
+    vh = (eigvec.mH @ wide) / s.clamp_min(1e-300)[..., None]
+    vh = torch.where(s[..., None] > 0, vh, torch.zeros_like(vh))
+    return eigvec.to(h.dtype), s.to(h.real.dtype), vh.to(h.dtype)
+
+
 def compute_ideal_svd_csi(
     h_serving_rbg: torch.Tensor,
     rank1_rbg_score: torch.Tensor,
     rank2_rbg_score: torch.Tensor,
+    *,
+    fast_svd: bool = False,
 ) -> IdealSVDCSIData:
     """
     Build the ideal-SVD CSI surrogate used by the open reproduction.
@@ -167,6 +197,9 @@ def compute_ideal_svd_csi(
 
     This is an explicitly documented reproduction substitution,
     not a literal implementation of 3GPP RI/PMI reporting.
+
+    fast_svd=True computes the two retained modes with
+    :func:`top2_svd_via_gram` instead of a full batched SVD.
     """
 
     if h_serving_rbg.ndim != 7:
@@ -238,10 +271,13 @@ def compute_ideal_svd_csi(
         :,
     ]
 
-    u, singular_values_all, vh = torch.linalg.svd(
-        csi_snapshot,
-        full_matrices=False,
-    )
+    if fast_svd:
+        u, singular_values_all, vh = top2_svd_via_gram(csi_snapshot)
+    else:
+        u, singular_values_all, vh = torch.linalg.svd(
+            csi_snapshot,
+            full_matrices=False,
+        )
 
     singular_values = (
         singular_values_all[..., :2]

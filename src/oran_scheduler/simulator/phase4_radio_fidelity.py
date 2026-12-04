@@ -1,0 +1,181 @@
+"""Link-level realism switches for the Phase IV temporal world.
+
+The 2026-12-03 simulator audit found that the temporal world picked MCS from a SINR estimate that was far too
+optimistic:
+
+* the CSI report and the MCS-selection SINR ignored inter-cell interference,
+* the receiver had no noise figure,
+* the full 44 dBm gNB power was squeezed into the 18-PRB reduced band, and
+* there was no outer-loop link adaptation (OLLA) to correct the bias.
+
+Each fix is an independent switch in :class:`RadioFidelity`. The default
+instance reproduces the legacy behaviour bit for bit, so earlier runs and
+checkpoints stay reproducible. :meth:`RadioFidelity.realistic` turns every
+fix on.
+
+References
+----------
+* 3GPP TS 38.214, Table 5.2.2.1-3 (4-bit CQI table 2, up to 256QAM).
+* 3GPP TR 38.901 / TR 38.802 evaluation assumptions (UE noise figure 9 dB,
+  gNB power spread over the full carrier).
+* OLLA as in Sionna 2.0.1 ``sionna.sys.OuterLoopLinkAdaptation`` and the
+  classic jump algorithm (Pedersen et al., VTC 2007): every NACK lowers the
+  usable SINR by ``step_db``, every ACK raises it by
+  ``step_db * target / (1 - target)``, so the long-run BLER settles at the
+  target.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from math import isfinite
+
+import torch
+
+BOLTZMANN = 1.380649e-23
+
+# TS 38.214 Table 5.2.2.1-3: spectral efficiency (bits/RE per layer) for
+# CQI 0..15. CQI 0 means "out of range".
+CQI_TABLE2_EFFICIENCY = (
+    0.0, 0.1523, 0.3770, 0.8770, 1.4766, 1.9141, 2.4063, 2.7305,
+    3.3223, 3.9023, 4.5234, 5.1152, 5.5547, 6.2266, 6.9141, 7.4063,
+)
+
+
+@dataclass(frozen=True)
+class RadioFidelity:
+    """Which link-level fixes are active.
+
+    Attributes
+    ----------
+    interference_aware_csi:
+        The UE measures inter-cell interference at the CSI occasion (as with
+        a CSI-IM resource) and both the reported CQI and the gNB's predicted
+        SINR use ``signal / (noise + interference)`` instead of
+        ``signal / noise``.
+    cqi_3gpp_table:
+        Quantise the reported per-layer spectral efficiency down to the
+        3GPP CQI table 2 instead of a uniform 4-bit grid clipped at 8 bits/RE.
+    olla:
+        Per-UE outer-loop correction of the MCS-selection SINR driven by
+        first-transmission HARQ ACK/NACK.
+    full_carrier_psd:
+        Spread the 44 dBm gNB power over the full 273-PRB carrier, so the
+        18-PRB reduced band sees the per-RE power of a real 100 MHz cell.
+    noise_figure_db:
+        UE receiver noise figure added to thermal noise.
+    data_re_per_prb:
+        PDSCH data resource elements per PRB used for transport block size.
+        156 = 13 symbols x 12 with no DMRS; 144 leaves room for one control
+        symbol; 132 adds two DMRS symbols.
+    """
+
+    interference_aware_csi: bool = False
+    cqi_3gpp_table: bool = False
+    olla: bool = False
+    olla_step_db: float = 1.0
+    olla_bler_target: float = 0.10
+    olla_offset_limit_db: float = 20.0
+    full_carrier_psd: bool = False
+    noise_figure_db: float = 0.0
+    data_re_per_prb: int = 156
+    gnb_power_dbm: float = 44.0
+    carrier_prbs: int = 273
+    noise_temperature_k: float = 294.0
+
+    def __post_init__(self):
+        for name in ('olla_step_db', 'olla_offset_limit_db', 'gnb_power_dbm', 'noise_temperature_k'):
+            if not isfinite(getattr(self, name)):
+                raise ValueError(f'{name} must be finite')
+        if not 0 < self.olla_bler_target < 1 or self.olla_step_db <= 0:
+            raise ValueError('OLLA needs a BLER target in (0, 1) and a positive step')
+        if not 0 <= self.noise_figure_db <= 20:
+            raise ValueError('Noise figure must lie in [0, 20] dB')
+        if self.data_re_per_prb not in (132, 144, 156):
+            raise ValueError('data_re_per_prb must be 132, 144 or 156')
+        if type(self.carrier_prbs) is not int or self.carrier_prbs < 1:
+            raise ValueError('carrier_prbs must be a positive integer')
+
+    @classmethod
+    def legacy(cls) -> 'RadioFidelity':
+        """Behaviour of every run before the 2026-12 audit."""
+        return cls()
+
+    @classmethod
+    def realistic(cls) -> 'RadioFidelity':
+        """All link-level fixes on (audit step 1)."""
+        return cls(interference_aware_csi=True, cqi_3gpp_table=True, olla=True,
+                   full_carrier_psd=True, noise_figure_db=9.0, data_re_per_prb=144)
+
+    @property
+    def is_legacy(self) -> bool:
+        return self == RadioFidelity()
+
+    def power_per_subcarrier_w(self, band_subcarriers: int) -> float:
+        total = 10 ** ((self.gnb_power_dbm - 30.) / 10)
+        spread = 12 * self.carrier_prbs if self.full_carrier_psd else band_subcarriers
+        return total / spread
+
+    def noise_per_subcarrier_w(self, subcarrier_spacing_hz: float) -> float:
+        thermal = BOLTZMANN * self.noise_temperature_k * subcarrier_spacing_hz
+        if self.noise_figure_db == 0:
+            return thermal  # keeps the legacy float exactly
+        return thermal * 10 ** (self.noise_figure_db / 10)
+
+
+def quantize_to_cqi_table(rate_bits_per_re: torch.Tensor, layers: torch.Tensor | int) -> torch.Tensor:
+    """Round a reported rate down to the nearest 3GPP CQI-table-2 efficiency.
+
+    ``rate_bits_per_re`` is the total over ``layers`` spatial layers. 3GPP
+    reports one CQI per codeword, so the per-layer efficiency is quantised
+    and multiplied back by the layer count.
+    """
+    table = rate_bits_per_re.new_tensor(CQI_TABLE2_EFFICIENCY)
+    layers = torch.as_tensor(layers, dtype=rate_bits_per_re.dtype, device=rate_bits_per_re.device)
+    per_layer = rate_bits_per_re / layers
+    index = torch.searchsorted(table, per_layer.contiguous(), right=True) - 1
+    return table[index.clamp(0, len(table) - 1)] * layers
+
+
+class OuterLoopLA:
+    """Per-UE OLLA offsets, updated only from feedback the gNB has received.
+
+    The offset is in dB and is *subtracted* from the predicted SINR before
+    inner-loop MCS selection (same sign convention as Sionna). Only first
+    transmissions count: HARQ retransmissions reuse the original MCS, so
+    their outcome says nothing about the current link estimate.
+    """
+
+    def __init__(self, fidelity: RadioFidelity):
+        self.step_nack = float(fidelity.olla_step_db)
+        target = float(fidelity.olla_bler_target)
+        self.step_ack = self.step_nack * target / (1 - target)
+        self.limit = float(fidelity.olla_offset_limit_db)
+        self.offset_db: dict[tuple[int, int], float] = {}
+        self.acks = self.nacks = 0
+
+    def offset(self, cell: int, ue: int) -> float:
+        return self.offset_db.get((cell, ue), 0.0)
+
+    def update(self, feedback) -> None:
+        """Consume an iterable of ``ArrivedFeedback`` messages."""
+        for msg in feedback:
+            if msg.attempt != 1:
+                continue
+            key = (msg.cell, msg.ue)
+            value = self.offset_db.get(key, 0.0)
+            if msg.ack:
+                value -= self.step_ack
+                self.acks += 1
+            else:
+                value += self.step_nack
+                self.nacks += 1
+            self.offset_db[key] = min(self.limit, max(-self.limit, value))
+
+
+def db_to_linear_scale(offset_db: float) -> float:
+    """Linear SINR multiplier that applies a ``-offset_db`` correction."""
+    return 10 ** (-offset_db / 10)
+
+
+__all__ = ['RadioFidelity', 'OuterLoopLA', 'quantize_to_cqi_table', 'CQI_TABLE2_EFFICIENCY',
+           'db_to_linear_scale']
