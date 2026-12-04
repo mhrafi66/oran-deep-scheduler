@@ -18,7 +18,9 @@ Environment switches:
 * ``INJECTION=N``: TTIs with packet arrivals (default 6). Longer runs let OLLA converge.
 * ``REPORT_AGE``, ``REPORT_PERIOD``, ``NMSE_DB``, ``SPEED_KMH``: CSI protocol overrides
   (defaults 2, 2, -20, 30 as in Campaign21).
+* ``PF_BUFFER_AWARE=1``: PF gives a UE only the RBGs its queue needs.
 * ``USERS``: UEs per cell (default 40; Nokia trains with 20 and evaluates with 10).
+* ``CACHE_TTIS``: TTIs of all-UE channels kept in GPU memory (default ``auto``: sized from free memory).
 * ``CHANNEL_BATCHING``: ``ue`` (bit-exact per-UE draws, default) or ``cell`` (fast batched).
 """
 import json
@@ -61,6 +63,9 @@ NMSE_DB = float(os.environ.get('NMSE_DB', '-20'))
 SPEED_KMH = float(os.environ.get('SPEED_KMH', '30'))
 CHANNEL_BATCHING = os.environ.get('CHANNEL_BATCHING', 'ue')
 USERS = int(os.environ.get('USERS', '40'))
+PF_BUFFER_AWARE = os.environ.get('PF_BUFFER_AWARE') == '1'
+CACHE_TTIS = os.environ.get('CACHE_TTIS', 'auto')
+CACHE_TTIS = CACHE_TTIS if CACHE_TTIS == 'auto' else int(CACHE_TTIS)
 if ORACLE:
     # Upper bound: link adaptation sees the true decode SINR (perfect, non-causal knowledge).
     _finalize = JW.finalize_causal_whole_grant_links
@@ -102,8 +107,8 @@ def observer(cid, tx, received, links, retries):
 t0 = time.time()
 for k in range(cohorts):
     world = TemporalWorld(protocol, layout_seed=27111901 + k, cohort_seed=91000 + k, prices=prices,
-                          version=0, device='cuda:0', fidelity=FIDELITY,
-                          radio_options=dict(channel_batching=CHANNEL_BATCHING))
+                          version=0, device='cuda:0', fidelity=FIDELITY, pf_buffer_aware=PF_BUFFER_AWARE,
+                          radio_options=dict(channel_batching=CHANNEL_BATCHING, cache_ttis=CACHE_TTIS))
     world.net.post_decode_observer = observer
     for t in range(protocol.total):
         now['tti'] = t

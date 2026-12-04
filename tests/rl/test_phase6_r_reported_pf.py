@@ -81,3 +81,22 @@ def test_invalid_inputs_rejected():
     with pytest.raises(ValueError): decision(p,h,torch.ones(2,17))
     with pytest.raises(ValueError): decision(p,h,torch.ones(2,18)*float('nan'))
     with pytest.raises(ValueError): decision(p,h,retry=(Obj(ue_index=0,rbgs=(1,1)),))
+
+
+def test_buffer_aware_pf_stops_allocating_once_the_queue_fits():
+    from types import SimpleNamespace
+    import torch
+    from oran_scheduler.rl.phase6_r_reported_pf import PublicACKPFHistory, reported_su_pf_allocation
+    # UE0 has the best channel but only 100 bytes; UE1 has a large queue.
+    flows = (SimpleNamespace(ue_index=0, eligible_unsent_bytes=100),
+             SimpleNamespace(ue_index=1, eligible_unsent_bytes=10_000))
+    public = SimpleNamespace(flows=flows, harq=())
+    scores = torch.tensor([[6.0] * 18, [3.0] * 18])
+    kw = dict(public=public, eligible=torch.tensor([True, True]), reported_scores=scores,
+              retry_reservations=(), history=PublicACKPFHistory(num_ues=2))
+    legacy = reported_su_pf_allocation(**kw)
+    aware = reported_su_pf_allocation(**kw, data_re_per_rbg=torch.full((18,), 144.))
+    assert int((legacy[0] == 0).sum()) == 9            # cap only
+    # 100 B * 8 * 1.25 = 1000 bits; one RBG carries 6 * 144 = 864 bits -> two RBGs.
+    assert int((aware[0] == 0).sum()) == 2
+    assert int((aware[0] == 1).sum()) == 9

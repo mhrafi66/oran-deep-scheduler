@@ -24,12 +24,15 @@ from .physical_returns import completed_cohort_targets,assert_original_packet_re
 
 class TemporalWorld:
     def __init__(self, protocol, *, layout_seed, cohort_seed, prices, version, device, public_prefix=None,
-                 channel_seed=None, fidelity=None, radio_options=None):
+                 channel_seed=None, fidelity=None, radio_options=None, pf_buffer_aware=False):
         """``fidelity`` selects the link-level fixes (default: legacy behaviour).
 
         ``radio_options`` are passed to :class:`TemporalRadio` (e.g.
         ``channel_batching='cell'`` for the fast batched channel mode).
+        ``pf_buffer_aware`` makes the PF baseline allocate only the RBGs a
+        UE's queue needs (see ``reported_su_pf_allocation``).
         """
+        self.pf_buffer_aware = pf_buffer_aware
         p = self.p = protocol
         self.fidelity = RadioFidelity() if fidelity is None else fidelity
         device = sionna_device(device)
@@ -109,7 +112,10 @@ class TemporalWorld:
                     if shortlist:allowed[list(shortlist)]=True
                     matrix = reported_su_pf_allocation(public=state.packets,
                        eligible=allowed & state.tensors.eligible[:self.p.users].to(self.device),
-                       reported_scores=rates,history=self.pf[c],retry_reservations=state.retry_reservations)
+                       reported_scores=rates,history=self.pf[c],retry_reservations=state.retry_reservations,
+                       **({'data_re_per_rbg': rates.new_tensor([(b-a)*self.fidelity.data_re_per_prb/12
+                                                                 for a,b in r.geometry.sc_spans])}
+                          if self.pf_buffer_aware else {}))
                     physical_matrix=matrix
                     positions=torch.full((self.p.users+1,),-1,dtype=torch.long,device=self.device)
                     for j,u in enumerate(shortlist):positions[u]=j

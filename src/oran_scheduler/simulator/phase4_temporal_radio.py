@@ -60,7 +60,7 @@ class ChannelSlice:
 
 class TemporalRadio:
     def __init__(self, protocol, seed, device, *, channel_seed=None, fidelity=None,
-                 persistent_channels=True, cache_ttis=3, fast_svd=None, channel_batching='ue',
+                 persistent_channels=True, cache_ttis='auto', fast_svd=None, channel_batching='ue',
                  batch_ues=20):
         device = sionna_device(device)
         self.fidelity = RadioFidelity() if fidelity is None else fidelity
@@ -91,6 +91,9 @@ class TemporalRadio:
         self.cache = OrderedDict()
         # Enough CIRs to hold every UE for a few TTIs, so the CSI report at
         # t reuses channels already drawn for decoding at t - report_age.
+        if cache_ttis == 'auto':
+            cache_ttis = self._auto_cache_ttis(device)
+        self.cache_ttis = cache_ttis
         self.cache_limit = max(12, cache_ttis * self.count)
         self.persistent_channels = persistent_channels
         # Gram-matrix SVD (much faster on the GPU, equal to round-off). The
@@ -124,6 +127,20 @@ class TemporalRadio:
             if channel_batching != 'ue':
                 raise ValueError('strongest_cell_association needs per-UE channels (channel_batching="ue")')
             self.ue_identity, self.association = self._strongest_cell_drop()
+
+    def _auto_cache_ttis(self, device):
+        """How many TTIs of all-UE channels to keep, from free GPU memory.
+
+        One CIR is rx x 21 sectors x tx x ~24 paths complex64 (about 3 MB for
+        the 4 x 192 paper arrays). Use at most a quarter of the free memory,
+        between 1 and 4 TTIs, so the same code fills an 11 GB card or an
+        80 GB one without tuning. CPU worlds keep 2 TTIs.
+        """
+        if not str(device).startswith('cuda') or not torch.cuda.is_available():
+            return 2
+        free, _total = torch.cuda.mem_get_info(torch.device(device))
+        per_ue = self.rx * 21 * self.tx * 24 * 8
+        return int(max(1, min(4, (free // 4) // max(1, per_ue * self.count))))
 
     def _cir(self, u, t, *, dense=False):
         if not (0 <= u < self.count and 0 <= t < self.p.total):

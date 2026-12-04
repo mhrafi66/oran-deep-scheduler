@@ -63,12 +63,21 @@ def reported_su_pf_allocation(
     *, public: Any, eligible: torch.Tensor, reported_scores: torch.Tensor,
     retry_reservations: tuple[Any, ...], history: PublicACKPFHistory,
     max_rbgs_per_new_ue: int = 9,
+    data_re_per_rbg: torch.Tensor | None = None,
+    buffer_margin: float = 1.25,
 ) -> torch.Tensor:
     """Return [8,18] candidate-slot matrix (-1 = unused).
 
     Index u is stable local UE ID; scorer sees only published values. Public
     retransmission reservations have priority, preserving their original RBGs.
     No new TB is allowed for a UE awaiting HARQ feedback or retrying.
+
+    Buffer-aware mode (``data_re_per_rbg`` given, [18] data REs per RBG): a
+    UE stops competing once the RBGs it already won can carry its unsent
+    bytes, estimated from its reported rate (bits/RE) times data REs, with
+    ``buffer_margin`` headroom for link-adaptation backoff. Without it, one
+    UE with a single small packet can take up to ``max_rbgs_per_new_ue`` RBGs
+    while others wait, which is not how a real PF scheduler behaves.
     """
     n = history.num_ues
     if reported_scores.shape != (n,18) or eligible.shape != (n,):
@@ -97,12 +106,23 @@ def reported_su_pf_allocation(
     candidates = [u for u in range(n)
                   if bool(eligible[u]) and u not in blocked]
     used = {u:0 for u in candidates}
+    need_bits = None
+    if data_re_per_rbg is not None:
+        if data_re_per_rbg.shape != (18,) or not buffer_margin >= 1:
+            raise ValueError('data_re_per_rbg must be [18] and buffer_margin >= 1')
+        unsent = {u: 0 for u in candidates}
+        for flow in public.flows:
+            if flow.ue_index in unsent:
+                unsent[flow.ue_index] += int(flow.eligible_unsent_bytes)
+        need_bits = {u: 8 * unsent[u] * buffer_margin for u in candidates}
+        re_per_rbg = data_re_per_rbg.detach().cpu().tolist()
     # Score every RBG independently; PF denominator derives only from ACKs
     # that have already appeared in the *public* observation.
     for r in range(18):
         if r in reserved:
             continue
-        choices = [u for u in candidates if used[u] < max_rbgs_per_new_ue]
+        choices = [u for u in candidates if used[u] < max_rbgs_per_new_ue
+                   and (need_bits is None or need_bits[u] > 0)]
         if not choices:
             continue
         winner = max(choices, key=lambda u: (
@@ -111,4 +131,6 @@ def reported_su_pf_allocation(
             continue
         action[0,r] = winner
         used[winner] += 1
+        if need_bits is not None:
+            need_bits[winner] -= float(reported_scores[winner,r]) * re_per_rbg[r]
     return action
