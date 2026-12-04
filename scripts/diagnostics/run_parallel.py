@@ -6,6 +6,12 @@ the CPU cores this job may use and by GPU memory. Both are read at start,
 which lets the same batch file use a 4-core 11 GB node or a 16-core 80 GB
 node without edits.
 
+Each run also gets an equal share of the CPU threads (OMP/MKL and PyTorch
+intra-op threads = cores // concurrent runs). By default every PyTorch
+process starts one thread per core; with several runs on one node the
+threads fight each other and small CPU tensor ops become ~250x slower
+(measured 2026-12-04 on notch371: 155 ms with 16 threads vs 0.6 ms with 2).
+
 Batch file: JSON list of objects ``{"name": ..., "env": {...}, "args": [...]}``.
 ``args`` defaults to the link diagnostic on 21 cells, one cohort.
 
@@ -51,7 +57,9 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     cores, gpu_runs = node_capacity(opts.gb_per_run)
     width = min(cores, gpu_runs, opts.max_runs or 10**6, len(jobs))
-    print(f'{len(jobs)} runs, {width} at a time (cores {cores}, GPU room for {gpu_runs})', flush=True)
+    threads = max(1, min(4, cores // max(1, width)))
+    print(f'{len(jobs)} runs, {width} at a time (cores {cores}, GPU room for {gpu_runs}), '
+          f'{threads} CPU threads each', flush=True)
 
     pending, running, done = list(jobs), {}, []
     while pending or running:
@@ -62,6 +70,8 @@ def main():
                                        str(out / f'{name}.json')]
             env = dict(os.environ, **{k: str(v) for k, v in job.get('env', {}).items()})
             env.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')
+            for var in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS'):
+                env.setdefault(var, str(threads))
             log = open(out / f'{name}.log', 'w')
             running[name] = (subprocess.Popen([sys.executable, '-W', 'ignore', *args], env=env,
                                               stdout=log, stderr=subprocess.STDOUT, cwd=REPO),
