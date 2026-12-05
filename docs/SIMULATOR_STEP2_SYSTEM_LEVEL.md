@@ -113,3 +113,43 @@ What this shows:
   looked.
 
 From here on, step-2 runs use 8 HARQ processes with Chase combining.
+
+## Handover validation (6 paired drops, 1.5 s each)
+
+Each drop runs twice with the same UEs and traffic: once with mobility only, once with mobility and handover.
+Settings: qos_mix traffic, 8 HARQ processes with Chase combining, mobility updates every 0.5 m.
+
+**How often:** 42 handovers in total, about 0.011 per UE per second. Most UEs are indoors at 3 km/h, and outdoor UEs
+at 30 km/h cross a cell border every 20-30 s, so handovers are rare at this scale. There was no ping-pong (no UE
+went back within 1 s), and no handover had to wait for a free slot.
+
+**Network level:** no measurable change. Handover minus mobility only, mean over drops ± standard error:
+
+| UE 5th pct | UE median | UE geomean | Cell throughput | Deadline flows on time |
+|---|---|---|---|---|
+| +0.004 ± 0.002 Mbps | +0.008 ± 0.005 Mbps | +0.013 ± 0.007 Mbps | +0.05 ± 0.03 Mbps | −0.1 ± 0.2 points |
+
+**The UEs that handed over** (same UEs in both runs):
+- **Typical case:** the change is small (median +0.05 Mbps; 21 UEs better, 21 worse). The 30 ms interruption and
+  the fresh CSI cost a little.
+- **Big gains:** UEs that would otherwise stay on a cell they had moved away from are rescued, for example
+  0.001 → 3.2 Mbps and 0.08 → 0.92 Mbps.
+- **On average:** +0.23 ± 0.10 Mbps.
+
+Mobility without handover is therefore not a realistic setting: when UEs move, handover must be on.
+
+## The step-2 setting
+
+`RadioFidelity.system_level()` = `realistic()` + Chase combining + mobility (0.5 m updates) + A3 handover. Use it
+with `TemporalProtocol(harq_processes=8, report_period=10, report_age=4)`.
+
+Known limits:
+- **Shadowing is frozen during mobility.** Each UE's shadowing is frozen while it moves, because Sionna 2.0.1 has no
+  spatial consistency. Handovers therefore come from geometry and fast fading only, and the handover rate may be
+  underestimated.
+- **The baseline is single-user PF per RBG.** The anchor paper's MU-MIMO comparators are not implemented yet.
+- **Speed:** about 6 s per TTI per run with 12 runs sharing one H100.
+
+Cell-batched channel generation (`channel_batching='cell'`) works with mobility but is not faster on an H100. In a
+side-by-side test it ran 9.3 s per TTI against 5.7 s for per-UE batching, and it needed 4× the GPU memory. Per-UE
+batching stays the default.
