@@ -39,7 +39,7 @@ from .topology import TopologyConfig, generate_topology, subset_topology_ues
 from .phase4_frequency_geometry import Phase4FrequencyGeometry
 from .service_aware_nr_grants import NRBandwidthPart
 from .phase6_r_report_adapter import svd_report_to_radio
-from .phase4_radio_fidelity import RadioFidelity, quantize_to_cqi_table
+from .phase4_radio_fidelity import RadioFidelity, quantize_to_cqi_table, cqi_rank_selection
 
 
 class ChannelSlice:
@@ -85,6 +85,8 @@ class TemporalRadio:
             self.top = generate_topology(TopologyConfig(num_ut_per_sector=per_sector, seed=seed,
                                              ut_speed_kmh=p.speed_kmh, device=device))
             self.runtime = VelocityWindowFrequencyChannelRuntime(config=self.cfg)
+        if self.fidelity.indoor_speed_kmh >= 0:
+            self.top = self._indoor_speed(self.top, self.fidelity.indoor_speed_kmh, p.speed_kmh)
         # Slot u (cell u // users, local UE u % users) -> UE index in self.top.
         # Identity unless strongest-cell association picks UEs from a pool.
         self.rx = int(self.runtime.ut_array.num_ant)
@@ -122,6 +124,13 @@ class TemporalRadio:
         self.public_override = None
         self.report_key = None
         self.report = self.rates = self.valid = None
+        # Last delivered CSI per UE (measured channel and its report TTI), for
+        # fidelity.csi_reuse_last_report. report_tti_by_ue[u] is the TTI of the
+        # report the gNB currently holds for u (-1 = none yet).
+        self._last_measured = {}
+        self.report_tti_by_ue = torch.full((self.count,), -1, dtype=torch.long)
+        # Reported SVD mode SINRs at full power, [UE, RBG, 2] (for rank adaptation).
+        self.mode_sinr = None
         # Measured inter-cell interference per (UE, RBG), W per subcarrier and
         # receive antenna. Zero unless fidelity.interference_aware_csi is on.
         self.interference = None
@@ -141,6 +150,19 @@ class TemporalRadio:
             self._cell_cache_limit = max(2, cache_ttis * protocol.active_cells * per_sector // self.batch_ues)
         # Pool UE -> slot, to keep only the world's UEs from a batched draw.
         self._slot_of_identity = {ident: u for u, ident in enumerate(self.ue_identity)}
+
+    @staticmethod
+    def _indoor_speed(top, indoor_kmh, outdoor_kmh):
+        """Scale indoor UEs' velocity vectors to ``indoor_kmh`` (direction kept).
+
+        Consumes no random numbers, so the drop (positions, indoor flags, LSPs)
+        is the same as with one common speed; only the Doppler changes.
+        """
+        if outdoor_kmh <= 0:
+            raise ValueError('indoor_speed_kmh needs a positive protocol speed (it keeps the directions)')
+        indoor = top.in_state.to(torch.bool)
+        scale = torch.where(indoor, indoor_kmh / outdoor_kmh, 1.0).to(top.ut_velocities.dtype)
+        return replace(top, ut_velocities=top.ut_velocities * scale[..., None])
 
     def _auto_cache_ttis(self, device):
         """How many TTIs of all-UE channels to keep, from free GPU memory.
@@ -267,7 +289,9 @@ class TemporalRadio:
         key = json.dumps(dict(seed=self.layout_seed, channel_seed=self.seed, users=p.users, factor=factor,
                               speed=p.speed_kmh, cells=p.active_cells, carrier=self.cfg.carrier_frequency_hz,
                               version=1, **({} if self.channel_batching == 'ue' else
-                                            dict(batching='cell', batch_ues=self.batch_ues))), sort_keys=True)
+                                            dict(batching='cell', batch_ues=self.batch_ues)),
+                              **({} if self.fidelity.indoor_speed_kmh < 0 else
+                                 dict(indoor_speed=self.fidelity.indoor_speed_kmh))), sort_keys=True)
         cache_dir = Path(os.environ.get('ORAN_ASSOCIATION_CACHE', Path.home() / '.cache' / 'oran_association'))
         cache = cache_dir / (hashlib.sha256(key.encode()).hexdigest()[:24] + '.json')
         if cache.exists():
@@ -346,15 +370,24 @@ class TemporalRadio:
         measure_interference = self.fidelity.interference_aware_csi
         received = []
         valid = []
+        fresh = []
         interference = []
+        reuse = self.fidelity.csi_reuse_last_report
         for u in range(self.count):
             known = key is not None and event_uniform(self.report_seed,'report-delivered',u,key) >= self.p.missing
-            valid.append(known)
+            fresh.append(known)
             serving = u//self.p.users
-            if not known:
+            if not known and reuse and u in self._last_measured:
+                # Lost report: keep the last delivered one (older channel, older interference average).
+                measured = self._last_measured[u]
+                interference.append(torch.zeros(18,device=self.device))
+                valid.append(True)
+            elif not known:
+                valid.append(False)
                 measured = torch.zeros((18,self.rx,self.tx),dtype=torch.complex64,device=self.device)
                 interference.append(torch.zeros(18,device=self.device))
             else:
+                valid.append(True)
                 if measure_interference:
                     # All 21 sectors at the CSI occasion. Sionna CFR axes are
                     # [batch, rx, rx_ant, bs, tx_ant, time, freq] -> [RBG, BS, RX, TX].
@@ -366,14 +399,22 @@ class TemporalRadio:
                 g = torch.Generator(device=self.device).manual_seed(event_seed(self.report_seed,'measurement',u,key)%(2**63-1))
                 error = torch.randn(sample.shape, generator=g,device=self.device,dtype=sample.dtype)
                 measured = sample + error * (sample.abs().square().mean()*10**(self.p.nmse_db/10)).sqrt()
+                if reuse:
+                    self._last_measured[u] = measured
+                self.report_tti_by_ue[u] = key
+            if not valid[-1]:
+                self.report_tti_by_ue[u] = -1
             received.append(measured)
         h = torch.stack(received)[None]
         if measure_interference:
             latest = torch.stack(interference)
             a = self.fidelity.interference_filter
+            new = torch.tensor(fresh, device=self.device)[:, None]
             if a < 1 and self._interference_avg is not None:
-                fresh = torch.tensor(valid, device=self.device)[:, None]
-                latest = torch.where(fresh, a * latest + (1 - a) * self._interference_avg, self._interference_avg)
+                latest = torch.where(new, a * latest + (1 - a) * self._interference_avg, self._interference_avg)
+            elif reuse and self._interference_avg is not None:
+                # A reused report keeps the interference measured with it.
+                latest = torch.where(new, latest, self._interference_avg)
             self._interference_avg = latest
             self.interference = latest
             disturbance = (self.noise + self.interference)[None, :, :, None]
@@ -393,7 +434,16 @@ class TemporalRadio:
             rbg_subcarrier_spans=self.geometry.sc_spans,
         )
         self.valid = torch.tensor(valid,device=self.device)
-        if self.fidelity.cqi_3gpp_table:
+        self.mode_sinr = modes[0]
+        if self.fidelity.rank_adaptation == 'cqi_olla':
+            # UE-side rank indicator from the CQI-table rate, consistent with the published CQI.
+            rank, self.rates = cqi_rank_selection(modes[0], weights)
+            rank = torch.where(self.valid, rank, 1)
+            self.report = replace(self.report, recommended_rank=rank[None])
+        elif self.fidelity.rank_adaptation == 'rank1':
+            self.rates = quantize_to_cqi_table(one[0], 1)
+            self.report = replace(self.report, recommended_rank=torch.ones_like(self.report.recommended_rank))
+        elif self.fidelity.cqi_3gpp_table:
             # One CQI per codeword (TS 38.214 table 2), at the rank the UE prefers.
             rank_two = two > one
             best = torch.where(rank_two, two, one)[0]
@@ -404,6 +454,37 @@ class TemporalRadio:
             self.rates = (torch.maximum(one,two)[0].clamp(0,8)*15/8).round()*8/15
         self.rates[~self.valid] = .1
         self.report_key = key
+
+    def transmit_rank(self, backoff_db):
+        """Rank the gNB transmits per UE, [1, UE], given OLLA back-offs [UE] in dB.
+
+        With ``rank_adaptation='cqi_olla'`` the UE's reported rank is lowered
+        to 1 when, after its OLLA back-off, rank 1 has the larger CQI rate
+        (the gNB may lower the reported rank, never raise it). Otherwise the
+        reported rank is returned unchanged.
+        """
+        reported = self.report.recommended_rank
+        if self.fidelity.rank_adaptation != 'cqi_olla':
+            return reported
+        weights = self.mode_sinr.new_tensor([b - a for a, b in self.geometry.sc_spans])
+        backoff = torch.as_tensor(backoff_db, dtype=self.mode_sinr.dtype, device=self.mode_sinr.device)
+        rank, _ = cqi_rank_selection(self.mode_sinr, weights, backoff)
+        return torch.minimum(rank[None], reported)
+
+    def transmit_rates(self, rank, backoff_db):
+        """Scheduler rate estimate [UE, RBG] in bits/RE after OLLA back-off.
+
+        CQI-table rate of each UE at the rank it will be sent with (``rank``,
+        [1, UE]) with its SINRs lowered by ``backoff_db`` ([UE], dB). UEs
+        without any report keep the 0.1 bits/RE placeholder.
+        """
+        backoff = torch.as_tensor(backoff_db, dtype=self.mode_sinr.dtype, device=self.mode_sinr.device)
+        modes = self.mode_sinr * (10 ** (-backoff / 10))[:, None, None]
+        one = quantize_to_cqi_table(torch.log2(1 + modes[..., 0]), 1)
+        two = quantize_to_cqi_table(torch.log2(1 + modes / 2).sum(-1), 2)
+        rates = torch.where((rank[0] == 2)[:, None], two, one)
+        rates[~self.valid] = .1
+        return rates
 
     def record_transmissions(self, tti, transmissions):
         """Keep each cell's beams and per-stream power for TTI ``tti``.

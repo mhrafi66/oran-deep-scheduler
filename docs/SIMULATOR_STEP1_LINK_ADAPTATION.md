@@ -17,7 +17,8 @@ As a result 84% of transmissions failed and only 0.9% of bytes arrived before th
 ## What changed
 
 All fixes are switches in `simulator/phase4_radio_fidelity.py::RadioFidelity`. `RadioFidelity.legacy()` (the
-default) reproduces the old behaviour bit for bit. `RadioFidelity.realistic()` turns everything on:
+default) reproduces the old behaviour bit for bit. `RadioFidelity.step1()` turns everything below on (until step 1b this
+was called `realistic()`; `realistic()` now also includes step 1b, see `SIMULATOR_STEP1B_CSI_RANK_MOBILITY.md`):
 
 | Switch | Effect |
 |---|---|

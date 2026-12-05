@@ -33,6 +33,7 @@ class TemporalWorld:
         UE's queue needs (see ``reported_su_pf_allocation``).
         """
         self.pf_buffer_aware = pf_buffer_aware
+        self._transmit_report = None
         p = self.p = protocol
         self.fidelity = RadioFidelity() if fidelity is None else fidelity
         device = sionna_device(device)
@@ -88,13 +89,44 @@ class TemporalWorld:
         i = self.radio.interference
         return {} if i is None else {'reported_interference_w': i}
 
+    def transmit_report(self):
+        """The CSI report as the gNB uses it to transmit this TTI.
+
+        Same as the published report, except that with
+        ``rank_adaptation='cqi_olla'`` each UE's rank is the OLLA-adjusted
+        rank (see ``TemporalRadio.transmit_rank``). Cached per TTI.
+        """
+        return self._gnb_view()[0]
+
+    def scheduler_rates(self):
+        """Per-(UE, RBG) rates the scheduler ranks and sizes grants with, [all UEs, 18].
+
+        The published CQI rates, or with ``olla_scheduler_rates`` the
+        OLLA-corrected rates at the transmitted rank. Cached per TTI.
+        """
+        return self._gnb_view()[1]
+
+    def _gnb_view(self):
+        r, olla = self.radio, self.net.olla
+        rank_on = self.fidelity.rank_adaptation == 'cqi_olla'
+        if olla is None or not (rank_on or self.fidelity.olla_scheduler_rates):
+            return r.report, r.rates
+        t = self.net.states[0].tti_index
+        if self._transmit_report is None or self._transmit_report[0] != t:
+            backoff = olla.offsets(r.count // self.p.users, self.p.users)
+            rank = r.transmit_rank(backoff)
+            report = replace(r.report, recommended_rank=rank) if rank_on else r.report
+            rates = r.transmit_rates(rank, backoff) if self.fidelity.olla_scheduler_rates else r.rates
+            self._transmit_report = (t, report, rates)
+        return self._transmit_report[1:]
+
     def policy_inputs(self,c):
         """One common causal SU-PF ranking for every externally shortlisted policy."""
         state = self.net.states[c]
         hist = self.pf[c]
         if hist.last_tti != state.tti_index:
             hist.accept(state.packets)
-        rates = self.radio.rates[c*self.p.users:(c+1)*self.p.users]
+        rates = self.scheduler_rates()[c*self.p.users:(c+1)*self.p.users]
         score = rates.mean(dim=1).cpu().tolist()
         ids = sorted((u for u in range(self.p.users) if state.tensors.eligible[u]),
                      key=lambda u:(-score[u]/max(hist.floor,hist.averages[u]),u))
@@ -129,7 +161,7 @@ class TemporalWorld:
                     matrix=positions[physical_matrix]
                     dec = DownlinkSchedulingDecision(CellAllocation(matrix),shortlist,None)
                     if bool((matrix>=0).any()):
-                        rank = r.report.recommended_rank.clone()
+                        rank = self.transmit_report().recommended_rank.clone()
                         for res in state.retry_reservations:
                             rank[0,mapping[res.ue_index]] = res.num_layers
                         missing = frozenset((mapping[int(u)],band) for band in range(18)
@@ -152,7 +184,7 @@ class TemporalWorld:
                     if forced_actions and c in forced_actions:
                         extra['conditional_actions'] = forced_actions[c]
                     step = act_portfolio_world(architecture=arch,actor=actor,state=state,
-                         reported_csi=r.report,local_to_global=mapping,serving_cell_index=c,
+                         reported_csi=self.transmit_report(),local_to_global=mapping,serving_cell_index=c,
                          tx_power_w=r.power,noise_power_w=r.noise,subcarriers_per_rbg=r.geometry.nominal_sc_per_rbg,
                          rbg_subcarrier_spans=r.geometry.sc_spans,shortlist=() if arch=='T' else ids,
                          **self.interference_kwargs(),

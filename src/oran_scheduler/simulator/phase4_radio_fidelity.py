@@ -26,7 +26,7 @@ References
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import isfinite
 
 import torch
@@ -99,6 +99,34 @@ class RadioFidelity:
         PDSCH data resource elements per PRB used for transport block size.
         156 = 13 symbols x 12 with no DMRS; 144 leaves room for one control
         symbol; 132 adds two DMRS symbols.
+    csi_reuse_last_report:
+        When a UE's CSI report is lost (``protocol.missing``), the gNB keeps
+        using that UE's last delivered report, as a real gNB does, instead of
+        treating the UE as unknown (a 0.1 bits/RE placeholder rate, a blind
+        DFT beam and MCS 2). The placeholder remains only for a UE that has
+        never delivered a report.
+    rank_adaptation:
+        ``'shannon'`` (legacy): the reported rank is whichever of rank 1 / 2
+        has the larger summed Shannon capacity, which picks rank 2 almost
+        always, even at the cell edge. ``'cqi_olla'``: the UE picks the rank
+        whose CQI-table rate is larger (a weak second layer quantises to CQI 0
+        and adds nothing), and the gNB lowers rank 2 to rank 1 when the
+        SINR after the UE's OLLA back-off makes rank 1 the better choice
+        (outer-loop rank adaptation; the gNB never raises the UE's rank).
+        ``'rank1'``: every UE single-layer (diagnostic reference, to measure
+        what rank 2 is worth under imperfect CSI).
+    indoor_speed_kmh:
+        Speed of indoor UEs (the topology marks ~80% of UEs indoor, as 3GPP
+        UMa / dense urban). Outdoor UEs keep the protocol speed. Negative =
+        every UE moves at the protocol speed (legacy). 3GPP TR 38.913 dense
+        urban: indoor 3 km/h, outdoor (in car) 30 km/h.
+    olla_scheduler_rates:
+        The scheduler's per-(UE, RBG) rate estimate (PF metric and the
+        buffer-aware "how many RBGs does this queue need" estimate) uses the
+        CQI rate after the UE's OLLA back-off, at the rank that will really be
+        transmitted, instead of the raw reported CQI. The raw CQI is several
+        dB optimistic until OLLA corrects it, so without this PF gives a UE
+        too few RBGs for its queue and the rest of the packet waits.
     """
 
     interference_aware_csi: bool = False
@@ -120,6 +148,10 @@ class RadioFidelity:
     gnb_power_dbm: float = 44.0
     carrier_prbs: int = 273
     noise_temperature_k: float = 294.0
+    csi_reuse_last_report: bool = False
+    rank_adaptation: str = 'shannon'
+    indoor_speed_kmh: float = -1.0
+    olla_scheduler_rates: bool = False
 
     def __post_init__(self):
         for name in ('olla_step_db', 'olla_offset_limit_db', 'gnb_power_dbm', 'noise_temperature_k'):
@@ -141,6 +173,10 @@ class RadioFidelity:
             raise ValueError('association_pool_factor must be an integer in [2, 8]')
         if type(self.carrier_prbs) is not int or self.carrier_prbs < 1:
             raise ValueError('carrier_prbs must be a positive integer')
+        if self.rank_adaptation not in ('shannon', 'cqi_olla', 'rank1'):
+            raise ValueError("rank_adaptation must be 'shannon', 'cqi_olla' or 'rank1'")
+        if not isfinite(self.indoor_speed_kmh) or self.indoor_speed_kmh > 150:
+            raise ValueError('indoor_speed_kmh must be finite and at most 150 (negative = off)')
 
     @classmethod
     def legacy(cls) -> 'RadioFidelity':
@@ -148,19 +184,35 @@ class RadioFidelity:
         return cls()
 
     @classmethod
-    def realistic(cls) -> 'RadioFidelity':
-        """All link-level fixes on (audit step 1), with the validated OLLA setting.
+    def step1(cls) -> 'RadioFidelity':
+        """Audit step 1 (link adaptation), as validated on 2026-12-04 morning.
 
-        Validated 2026-12-04 on 7 drops (21 cells x 20 UEs, 300 TTIs, buffer-aware
-        PF): first-transmission BLER over the last 50 TTIs 0.099-0.129 (mean 0.110),
-        on-time bytes 73-77%. The interference average (weight 0.2), the OLLA fast
-        start and the cell prior are what bring a cold-started network to the
-        10% target within ~60 TTIs.
+        7 drops (21 cells x 20 UEs, 300 TTIs, buffer-aware PF, all UEs 30 km/h,
+        CSI every 1 ms): first-transmission BLER over the last 50 TTIs
+        0.099-0.129 (mean 0.110), on-time bytes 73-77%. The interference average
+        (weight 0.2), the OLLA fast start and the cell prior bring a cold-started
+        network to the 10% target within ~60 TTIs. This is what ``realistic()``
+        meant before step 1b.
         """
         return cls(interference_aware_csi=True, interference_measurement='scheduled', interference_filter=0.2,
                    cqi_3gpp_table=True, olla=True, olla_fast_start_step_db=3.0, olla_cell_prior=True,
                    full_carrier_psd=True, noise_figure_db=9.0, data_re_per_prb=144,
                    strongest_cell_association=True, background_load=True)
+
+    @classmethod
+    def realistic(cls) -> 'RadioFidelity':
+        """Step 1 plus step 1b: the current realistic setting.
+
+        Adds last-report reuse for lost CSI, CQI-table rank selection with OLLA
+        rank fall-back, indoor UEs at 3 km/h, and OLLA-corrected scheduler rate
+        estimates. Use it with a CSI report period of 10 TTIs (5 ms) and age 4
+        (2 ms) in the protocol. Measured 2026-12-04 evening (300 TTIs, PF): with
+        report reuse no grant lacks CSI (was 22%) on 7 drops; adding the
+        OLLA-corrected rates lifts on-time bytes from 79% to 92% (1 ms class
+        55% -> 87%) on 2 drops. See docs/SIMULATOR_STEP1B_CSI_RANK_MOBILITY.md.
+        """
+        return replace(cls.step1(), csi_reuse_last_report=True, rank_adaptation='cqi_olla',
+                       indoor_speed_kmh=3.0, olla_scheduler_rates=True)
 
     @property
     def is_legacy(self) -> bool:
@@ -190,6 +242,33 @@ def quantize_to_cqi_table(rate_bits_per_re: torch.Tensor, layers: torch.Tensor |
     per_layer = rate_bits_per_re / layers
     index = torch.searchsorted(table, per_layer.contiguous(), right=True) - 1
     return table[index.clamp(0, len(table) - 1)] * layers
+
+
+def cqi_rank_selection(mode_sinr: torch.Tensor, rbg_weights: torch.Tensor,
+                       backoff_db: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    """Rank (1 or 2) and per-RBG CQI rate of each UE from its two SVD mode SINRs.
+
+    ``mode_sinr`` is [..., UE, RBG, 2]: the SINR of each eigen-mode if it got
+    the full power. Rank 1 puts all power on mode 0; rank 2 splits it evenly.
+    Each option is scored by its CQI-table-2 rate (one CQI per codeword,
+    :func:`quantize_to_cqi_table`), weighted by RBG width, and the larger one
+    wins. Unlike the Shannon comparison, a second layer that quantises to a
+    low CQI no longer looks free.
+
+    ``backoff_db`` ([..., UE], optional) lowers every SINR first. The gNB uses
+    it with the OLLA offsets, so a UE whose CQI has proven optimistic falls
+    back to rank 1 when that is the better choice after the correction.
+
+    Returns ``rank`` [..., UE] (long) and ``rate`` [..., UE, RBG] in bits/RE at
+    that rank.
+    """
+    if backoff_db is not None:
+        mode_sinr = mode_sinr * (10 ** (-backoff_db / 10))[..., None, None]
+    one = quantize_to_cqi_table(torch.log2(1 + mode_sinr[..., 0]), 1)
+    two = quantize_to_cqi_table(torch.log2(1 + mode_sinr / 2).sum(-1), 2)
+    rank_two = (two * rbg_weights).sum(-1) > (one * rbg_weights).sum(-1)
+    rate = torch.where(rank_two[..., None], two, one)
+    return torch.where(rank_two, 2, 1).to(torch.long), rate
 
 
 class OuterLoopLA:
@@ -222,6 +301,11 @@ class OuterLoopLA:
         value = self.offset_db.get((cell, ue))
         return self._prior(cell) if value is None else value
 
+    def offsets(self, cells: int, users: int) -> list[float]:
+        """Offsets of every (cell, local UE), cell-major, with each cell prior computed once."""
+        prior = [self._prior(c) for c in range(cells)]
+        return [self.offset_db.get((c, u), prior[c]) for c in range(cells) for u in range(users)]
+
     def update(self, feedback) -> None:
         """Consume an iterable of ``ArrivedFeedback`` messages."""
         for msg in feedback:
@@ -245,5 +329,5 @@ def db_to_linear_scale(offset_db: float) -> float:
     return 10 ** (-offset_db / 10)
 
 
-__all__ = ['RadioFidelity', 'OuterLoopLA', 'quantize_to_cqi_table', 'CQI_TABLE2_EFFICIENCY',
-           'db_to_linear_scale']
+__all__ = ['RadioFidelity', 'OuterLoopLA', 'quantize_to_cqi_table', 'cqi_rank_selection',
+           'CQI_TABLE2_EFFICIENCY', 'db_to_linear_scale']

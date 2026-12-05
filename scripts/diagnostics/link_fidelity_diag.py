@@ -112,10 +112,13 @@ def observer(cid, tx, received, links, retries):
             act = actual.index_select(-1, idx)
             link = links.get(cand)
             olla_db = getattr(now.get('net'), 'last_olla_offsets', {}).get(cid, {}).get(cand, 0.0)
+            # CSI age in TTIs of the report this grant used (-1 = no report ever delivered).
+            held = int(now['radio'].report_tti_by_ue[tx.candidate_ues[cand]])
+            age = -1 if held < 0 else now['tti'] - held
             rows.append(dict(tti=now['tti'], cell=cid, rbg=band.rbg_index, olla_db=olla_db,
                              retx=cand in {k for k in range(len(tx.candidate_ues))
                                            if tx.candidate_ues[k] in retry_globals(cid, retries)}, group=len(band.candidate_positions),
-                             layers=int(idx.numel()), pred_db=float(db(pred).mean()), act_db=float(db(act).mean()),
+                             layers=int(idx.numel()), csi_age=age, pred_db=float(db(pred).mean()), act_db=float(db(act).mean()),
                              mcs=None if link is None else link.mcs_index,
                              tbler=None if link is None else link.tbler))
 
@@ -161,6 +164,7 @@ for k in range(cohorts):
     if os.environ.get('DECODER_LOOP') == '1':   # reference per-neighbour loop, for A/B checks
         world.net.decoder_options = {}
     now['net'] = world.net
+    now['radio'] = world.radio
     now['map'] = {c: world.net.cells[c].global_ue_by_local for c in range(cells)}
     for t in range(protocol.total):
         now['tti'] = t

@@ -169,3 +169,63 @@ def test_realistic_preset_is_the_validated_step1_setting():
     f = RadioFidelity.realistic()
     assert f.interference_measurement == 'scheduled' and f.interference_filter == 0.2
     assert f.olla and f.olla_fast_start_step_db == 3.0 and f.olla_cell_prior
+
+
+# --- step 1b: CQI-based rank, OLLA rank fallback, report reuse, speed mix ---
+
+def _modes(first_db, second_db):
+    """[UE=1, RBG=18, 2] mode SINRs (linear) with the given values in dB."""
+    m = torch.tensor([10 ** (first_db / 10), 10 ** (second_db / 10)])
+    return m.expand(1, 18, 2).clone()
+
+
+def test_cqi_rank_picks_rank_one_when_second_layer_is_weak():
+    from oran_scheduler.simulator.phase4_radio_fidelity import cqi_rank_selection
+    w = torch.ones(18)
+    rank, rate = cqi_rank_selection(_modes(5.0, -10.0), w)
+    assert rank.tolist() == [1]
+    assert torch.allclose(rate, quantize_to_cqi_table(torch.log2(torch.tensor(1 + 10 ** 0.5)), 1).expand(1, 18))
+    rank, _ = cqi_rank_selection(_modes(25.0, 22.0), w)
+    assert rank.tolist() == [2]
+
+
+def test_shannon_would_pick_rank_two_where_cqi_rule_picks_rank_one():
+    # Cell-edge style: rank 2 has a slightly larger Shannon sum but quantises worse.
+    from oran_scheduler.simulator.phase4_radio_fidelity import cqi_rank_selection
+    m = _modes(3.0, 0.0)
+    one = torch.log2(1 + m[..., 0]).sum()
+    two = torch.log2(1 + m / 2).sum()
+    assert two > one
+    assert cqi_rank_selection(m, torch.ones(18))[0].tolist() == [1]
+
+
+def test_olla_backoff_lowers_rank():
+    from oran_scheduler.simulator.phase4_radio_fidelity import cqi_rank_selection
+    m, w = _modes(24.0, 20.0), torch.ones(18)
+    assert cqi_rank_selection(m, w)[0].tolist() == [2]
+    assert cqi_rank_selection(m, w, torch.tensor([10.0]))[0].tolist() == [2]   # 14 + 10 dB layers still win
+    assert cqi_rank_selection(m, w, torch.tensor([22.0]))[0].tolist() == [1]
+
+
+def test_olla_offsets_match_single_lookups():
+    olla = OuterLoopLA(RadioFidelity(olla=True, olla_cell_prior=True))
+    olla.offset_db.update({(0, 1): 3.0, (0, 2): 5.0, (1, 0): -1.0})
+    flat = olla.offsets(3, 3)
+    assert flat == [olla.offset(c, u) for c in range(3) for u in range(3)]
+    assert flat[0] == 4.0 and flat[6] == 0.0
+
+
+def test_step1b_switch_validation():
+    with pytest.raises(ValueError):
+        RadioFidelity(rank_adaptation='magic')
+    with pytest.raises(ValueError):
+        RadioFidelity(indoor_speed_kmh=float('nan'))
+    assert RadioFidelity(indoor_speed_kmh=3.0).indoor_speed_kmh == 3.0
+
+
+def test_realistic_preset_is_step1_plus_step1b():
+    from dataclasses import replace
+    f = RadioFidelity.realistic()
+    assert f == replace(RadioFidelity.step1(), csi_reuse_last_report=True, rank_adaptation='cqi_olla',
+                        indoor_speed_kmh=3.0, olla_scheduler_rates=True)
+    assert not RadioFidelity.step1().csi_reuse_last_report

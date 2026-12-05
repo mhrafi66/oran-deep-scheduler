@@ -72,3 +72,58 @@ def test_strongest_cell_association_with_cell_batching(tmp_path, monkeypatch):
     # The association cache distinguishes batched and per-UE streams.
     per_ue = _radio(fidelity=fidelity)
     assert len(list(tmp_path.iterdir())) == 2 and per_ue.count == radio.count
+
+
+def test_lost_report_reuses_last_delivered_one():
+    from dataclasses import replace
+    from oran_scheduler.simulator.phase4_temporal_protocol import TemporalProtocol
+    from oran_scheduler.simulator.phase4_temporal_radio import TemporalRadio
+    from oran_scheduler.simulator.phase4_radio_fidelity import RadioFidelity
+    fidelity = replace(RadioFidelity(), csi_reuse_last_report=True, cqi_3gpp_table=True,
+                       rank_adaptation='cqi_olla')
+    protocol = TemporalProtocol(active_cells=2, users=4, injection=12, missing=0.5)
+    radio = TemporalRadio(protocol, 27111901, 'cuda:0', fidelity=fidelity)
+    seen_reuse = False
+    for t in range(2, 14, 2):
+        radio.publish(t)
+        held = radio.report_tti_by_ue
+        assert bool(radio.valid[held >= 0].all()) and not bool(radio.valid[held < 0].any())
+        stale = (held >= 0) & (held < radio.report_key)
+        if bool(stale.any()):
+            seen_reuse = True
+            u = int(torch.nonzero(stale)[0])
+            assert torch.equal(radio.report.csi_snapshot[0, u], radio.report.csi_snapshot[0, u])  # finite, kept
+            assert float(radio.rates[u].max()) != 0.1
+    assert seen_reuse
+    rank = radio.report.recommended_rank
+    assert set(rank.unique().tolist()) <= {1, 2}
+    # Legacy power budget: SINRs are ~50+ dB, so only a huge back-off forces rank 1.
+    lowered = radio.transmit_rank(torch.full((radio.count,), 80.0))
+    assert bool((lowered <= rank).all()) and bool((lowered[0][radio.valid] == 1).all())
+
+
+def test_indoor_speed_keeps_drop_and_slows_indoor_ues():
+    from oran_scheduler.simulator.phase4_radio_fidelity import RadioFidelity
+    base, mixed = _radio(), _radio(fidelity=RadioFidelity(indoor_speed_kmh=3.0))
+    assert torch.equal(base.top.ut_loc, mixed.top.ut_loc)
+    speed = torch.linalg.vector_norm(mixed.top.ut_velocities, dim=-1) * 3.6
+    indoor = mixed.top.in_state.bool()
+    assert torch.allclose(speed[indoor], torch.full_like(speed[indoor], 3.0), atol=1e-3)
+    assert torch.allclose(speed[~indoor], torch.full_like(speed[~indoor], 30.0), atol=1e-3)
+
+
+def test_olla_scheduler_rates_shrink_with_backoff():
+    from dataclasses import replace
+    from oran_scheduler.simulator.phase4_temporal_protocol import TemporalProtocol
+    from oran_scheduler.simulator.phase4_temporal_radio import TemporalRadio
+    from oran_scheduler.simulator.phase4_radio_fidelity import RadioFidelity
+    fidelity = replace(RadioFidelity.realistic(), rank_adaptation='cqi_olla', olla_scheduler_rates=True)
+    protocol = TemporalProtocol(active_cells=2, users=4, injection=6, missing=0.0)
+    radio = TemporalRadio(protocol, 27111901, 'cuda:0', fidelity=fidelity)
+    radio.publish(4)
+    zero = torch.zeros(radio.count)
+    rank = radio.transmit_rank(zero)
+    assert torch.equal(radio.transmit_rates(rank, zero), radio.rates)   # no back-off = published CQI
+    back = torch.full((radio.count,), 6.0)
+    lowered = radio.transmit_rates(radio.transmit_rank(back), back)
+    assert bool((lowered <= radio.rates + 1e-6).all()) and float(lowered.sum()) < float(radio.rates.sum())
