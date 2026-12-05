@@ -92,3 +92,24 @@ What this shows:
   20 ms traffic arrives on time. This is the gap a QoS-aware scheduler should close.
 - **Missing comparators.** The PF baseline here is single-user per RBG. The anchor paper's comparators are MU-MIMO
   (Baseline SDS, PF Greedy) and come next.
+
+## HARQ validation (same settings, 8 HARQ processes + Chase combining, 4 drops)
+
+| Traffic | HARQ | BLER, all transmissions | Cell throughput | UE 5th pct | UE median | UE geomean | On time (deadline flows) |
+|---|---|---|---|---|---|---|---|
+| nokia_train | stop and wait | 0.13 | 43.2 Mbps | 1.04 Mbps | 2.09 Mbps | 2.02 Mbps | – |
+| nokia_train | 8 processes + Chase | 0.095 | 44.3 Mbps | 0.99 Mbps | 2.13 Mbps | 2.06 Mbps | – |
+| qos_mix | stop and wait | 0.13 | 39.4 Mbps | 0.92 Mbps | 1.98 Mbps | 1.78 Mbps | 78% (5 ms: 96%, 20 ms: 71%) |
+| qos_mix | 8 processes + Chase | 0.095 | 40.8 Mbps | 0.90 Mbps | 2.04 Mbps | 1.83 Mbps | 75% (5 ms: 94%, 20 ms: 67%) |
+| qos_mix (1 drop) | 8 processes, no combining | 0.129 | 38.8 Mbps | 0.82 Mbps | 1.91 Mbps | 1.74 Mbps | 71% |
+
+What this shows:
+- **Chase combining works.** Retransmissions decode far more often, so the BLER over all transmissions falls from
+  0.13 to 0.095. Without combining, extra processes alone do not help.
+- **More processes, more throughput.** UEs no longer sit idle while a transport block waits for its ACK.
+- **Stop-and-wait flattered PF.** A UE with a block in flight could not be scheduled, which throttled full-buffer
+  UEs and left room for deadline traffic. With realistic HARQ the full-buffer UEs compete every TTI, and on-time
+  delivery of deadline flows drops from 78% to 75%. The QoS gap a smarter scheduler must close is larger than it
+  looked.
+
+From here on, step-2 runs use 8 HARQ processes with Chase combining.
