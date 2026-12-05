@@ -61,7 +61,10 @@ def parse_fidelity(text):
     for item in items:
         name, _, value = item.partition('=')
         default = getattr(RadioFidelity(), name)
-        fields[name] = True if not value else (value if isinstance(default, str) else type(default)(value))
+        if isinstance(default, bool):    # "flag" or "flag=1" turns it on, "flag=0" off
+            fields[name] = value.lower() not in ('0', 'false', 'off')
+        else:
+            fields[name] = value if isinstance(default, str) else type(default)(value)
     return RadioFidelity(**fields)
 
 
@@ -108,7 +111,8 @@ if not 0 <= WARMUP < RUN_TTIS:
 TTI_S = 0.0005
 prices = torch.zeros(21, 43, dtype=torch.float64)
 rows, rates_seen, outcome = [], [], defaultdict(float)
-confirmed = defaultdict(float)   # (cell, local UE) -> ACK-confirmed bytes after warm-up
+confirmed = defaultdict(float)   # global UE -> ACK-confirmed bytes after warm-up (follows the UE across handovers)
+handover_stats = []
 i_seen, olla_stats = [], []
 now = {'tti': 0}
 
@@ -203,15 +207,32 @@ for k in range(cohorts):
                 if events:
                     offers = world.net.cells[c].world.packet_world.event_offers(events)
                     for e in events:
-                        confirmed[(c, offers[e.packet_id].ue_index)] += e.end - e.start
+                        g = world.owner_at(c, offers[e.packet_id].ue_index, t + 1)
+                        confirmed[g] += e.end - e.start
         for c in range(cells):
             cell = tr.cells[c]
             tim, fail = getattr(cell, 'timely_by_ue', ()) or (), getattr(cell, 'failed_by_ue', ()) or ()
             outcome['timely'] += sum(tim)
             outcome['failed'] += sum(fail)
             for u, (a, b) in enumerate(zip(tim, fail)):
-                outcome[f'timely_c{protocol.class_for(u)}'] += a
-                outcome[f'failed_c{protocol.class_for(u)}'] += b
+                outcome[f'timely_c{protocol.class_for(u % USERS)}'] += a
+                outcome[f'failed_c{protocol.class_for(u % USERS)}'] += b
+    if world.handover:
+        log = world.handover_log
+        # Ping-pong: back to the cell it left within 1 s (3GPP TR 36.839 style).
+        back = {}
+        pingpong = 0
+        for h in log:
+            last = back.get(h['ue'])
+            if last is not None and h['target'][0] == last[0] and h['trigger_tti'] - last[1] <= 2000:
+                pingpong += 1
+            back[h['ue']] = (h['source'][0], h['import_tti'])
+        handover_stats.append(dict(
+            completed=len(log), postponed_no_free_slot=world.handover_postponed,
+            in_transit_at_end=len(world.in_transit), pingpong_within_1s=pingpong,
+            per_ue_per_second=round(len(log) / (cells * USERS) / (RUN_TTIS * TTI_S), 4),
+            forwarded_packets_mean=round(sum(h['forwarded_packets'] for h in log) / max(1, len(log)), 2),
+            ues_handed_over=len({h['ue'] for h in log}), log=log))
     if world.net.olla is not None:
         olla = world.net.olla
         olla_stats.append(dict(acks=olla.acks, nacks=olla.nacks,
@@ -270,7 +291,7 @@ def nokia_kpis(mbps):
 
 seconds = (min(RUN_TTIS, protocol.injection) - WARMUP) * TTI_S
 if seconds > 0:
-    per_ue = {(c, u): 8 * confirmed[(c, u)] / seconds / 1e6 for c in range(cells) for u in range(USERS)}
+    per_ue = {(c, u): 8 * confirmed[c * USERS + u] / seconds / 1e6 for c in range(cells) for u in range(USERS)}
     kinds = defaultdict(list)
     for (c, u), v in per_ue.items():
         kind = protocol.flow_type(u)
@@ -279,6 +300,8 @@ if seconds > 0:
     summary['kpi'] = {name: nokia_kpis(v) for name, v in kinds.items()}
     summary['kpi']['cell_throughput_mbps_mean'] = round(sum(per_ue.values()) / cells, 3)
     summary['ue_throughput_mbps'] = {f'{c}:{u}': round(v, 4) for (c, u), v in per_ue.items()}
+if handover_stats:
+    summary['handover'] = handover_stats
 if i_seen:
     inr = torch.cat(i_seen)
     summary['measured_interference_over_noise_db_q05_25_50_75_95'] = q(10 * torch.log10(inr.clamp_min(1e-12)))

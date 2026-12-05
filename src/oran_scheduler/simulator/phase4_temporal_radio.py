@@ -133,6 +133,14 @@ class TemporalRadio:
         # fidelity.csi_reuse_last_report. report_tti_by_ue[u] is the TTI of the
         # report the gNB currently holds for u (-1 = none yet).
         self._last_measured = {}
+        # Serving cell of every UE (fixed at u // users unless handover moves it),
+        # the first CSI occasion each UE may report to its current serving cell
+        # (after a handover), and its layer-3 filtered RSRP of every cell in dB
+        # (NaN until measured; fidelity.handover only).
+        self.serving = [u // p.users for u in range(self.count)]
+        self._csi_from = {}
+        self.rsrp_db = None
+        self.rsrp_updated = -1
         self.report_tti_by_ue = torch.full((self.count,), -1, dtype=torch.long)
         # Reported SVD mode SINRs at full power, [UE, RBG, 2] (for rank adaptation).
         self.mode_sinr = None
@@ -400,10 +408,14 @@ class TemporalRadio:
         fresh = []
         interference = []
         reuse = self.fidelity.csi_reuse_last_report
+        handover = self.fidelity.handover
+        l3 = 1 / 2 ** (self.fidelity.handover_l3_k / 4)
         for u in range(self.count):
             known = key is not None and event_uniform(self.report_seed,'report-delivered',u,key) >= self.p.missing
+            if handover and key is not None and key < self._csi_from.get(u, -1):
+                known = False           # no CSI to the new cell yet
             fresh.append(known)
-            serving = u//self.p.users
+            serving = self.serving[u]
             if not known and reuse and u in self._last_measured:
                 # Lost report: keep the last delivered one (older channel, older interference average).
                 measured = self._last_measured[u]
@@ -421,6 +433,8 @@ class TemporalRadio:
                     every = self.frequency(u,key,mids)[0,0,:,:,:,0,:].permute(3,1,0,2)
                     sample = every[:,serving]
                     interference.append(self._measured_interference(every, serving, key))
+                    if handover:
+                        self._measure_rsrp(u, every, l3, key)
                 else:
                     sample = self.frequency(u,key,mids,serving)[0,0,:,0,:,0,:].permute(2,0,1)
                 g = torch.Generator(device=self.device).manual_seed(event_seed(self.report_seed,'measurement',u,key)%(2**63-1))
@@ -563,12 +577,50 @@ class TemporalRadio:
             total = total + every[:, active:].abs().square().sum((1, 2, 3)) * self.power / self.tx
         return total / self.rx
 
-    def public_features(self, cid, public):
+    def _measure_rsrp(self, u, every, alpha, key):
+        """Layer-3 filtered RSRP of every cell for UE ``u`` (TS 38.331 5.5.3.2, in dB).
+
+        RSRP = average received power per resource element and antenna pair of
+        each cell's reference signal, here the CSI-RS channel ``every``
+        [RBG, BS, RX, TX] measured at the CSI occasion. Only differences
+        between cells matter for the A3 event, so the absolute scale is the
+        per-subcarrier transmit power over one antenna pair.
+        """
+        rsrp = 10 * torch.log10((every.abs().square().mean((0, 2, 3)) * self.power).clamp_min(1e-30))
+        if self.rsrp_db is None:
+            self.rsrp_db = torch.full((self.count, rsrp.numel()), float('nan'), device=self.device)
+        old = self.rsrp_db[u]
+        self.rsrp_db[u] = torch.where(torch.isnan(old), rsrp, (1 - alpha) * old + alpha * rsrp)
+        self.rsrp_updated = key
+
+    def set_serving(self, u, cell, csi_from_tti):
+        """Hand UE ``u`` over to ``cell``: forget its CSI; it reports again from ``csi_from_tti`` on.
+
+        The report the gNB holds now describes the old cell's channel, so the
+        UE counts as "no report" (placeholder rate, rank 1) until its first
+        CSI occasion at or after ``csi_from_tti`` is delivered.
+        """
+        self.serving[u] = cell
+        self._csi_from[u] = csi_from_tti
+        self._last_measured.pop(u, None)
+        if self.report is not None:
+            self.valid[u] = False
+            self.rates[u] = .1
+            self.report_tti_by_ue[u] = -1
+            rank = self.report.recommended_rank.clone()
+            rank[..., u] = 1
+            self.report = replace(self.report, recommended_rank=rank)
+
+    def public_features(self, cid, public, local_to_global=None):
         t = public.tti_index
         self.publish(t)
-        users = range(self.p.users)
+        if local_to_global is None:
+            users = range(self.p.users)
+            local_to_global = {u: cid*self.p.users+u for u in users}
+        else:
+            users = range(40)
         # Never pass unreported UE CSI into public descriptors or pair features.
-        local = {u:cid*self.p.users+u for u in users if self.valid[cid*self.p.users+u]}
+        local = {u: g for u, g in local_to_global.items() if self.valid[g]}
         f = svd_report_to_radio(report=self.report,local_to_global=local,admitted_ues=tuple(users),
                  report_tti=self.report_key or 0,decision_tti=t,
                  power_per_subcarrier_w=self.power,noise_per_subcarrier_w=self.noise,

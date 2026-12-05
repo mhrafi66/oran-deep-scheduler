@@ -137,6 +137,17 @@ class RadioFidelity:
         this many metres since the last update (0 = UEs stay where they were
         dropped; velocity then only causes Doppler). 0.5 m refreshes a
         30 km/h UE every 60 ms and a 3 km/h UE every 600 ms.
+    handover:
+        A3 handover between the simulated cells (``phase4_handover``). Each UE
+        measures the RSRP of every cell at its CSI occasions and filters it
+        (3GPP layer-3 filter, ``handover_l3_k``). When a neighbour is
+        ``handover_hysteresis_db`` stronger than the serving cell for
+        ``handover_ttt_ms`` (time to trigger), the UE is handed over: its
+        unfinished packets are forwarded to the target cell with their
+        original deadlines, it gets no service for ``handover_interruption_ms``
+        (RACH + RRC reconfiguration), and it must send a new CSI report to the
+        target before it gets a measured rate. Needs ``interference_aware_csi``
+        (the RSRP comes from the same all-cell CSI-RS measurement).
     """
 
     interference_aware_csi: bool = False
@@ -164,6 +175,11 @@ class RadioFidelity:
     olla_scheduler_rates: bool = False
     harq_chase_combining: bool = False
     mobility_update_m: float = 0.0
+    handover: bool = False
+    handover_hysteresis_db: float = 3.0
+    handover_ttt_ms: float = 160.0
+    handover_interruption_ms: float = 30.0
+    handover_l3_k: int = 4
 
     def __post_init__(self):
         for name in ('olla_step_db', 'olla_offset_limit_db', 'gnb_power_dbm', 'noise_temperature_k'):
@@ -191,6 +207,14 @@ class RadioFidelity:
             raise ValueError('mobility_update_m must be a finite nonnegative distance')
         if not isfinite(self.indoor_speed_kmh) or self.indoor_speed_kmh > 150:
             raise ValueError('indoor_speed_kmh must be finite and at most 150 (negative = off)')
+        if not (isfinite(self.handover_hysteresis_db) and 0 <= self.handover_hysteresis_db <= 20
+                and isfinite(self.handover_ttt_ms) and 0 <= self.handover_ttt_ms <= 5120
+                and isfinite(self.handover_interruption_ms) and 0.5 <= self.handover_interruption_ms <= 1000):
+            raise ValueError('Handover hysteresis 0-20 dB, TTT 0-5120 ms, interruption 0.5-1000 ms')
+        if type(self.handover_l3_k) is not int or not 0 <= self.handover_l3_k <= 19:
+            raise ValueError('handover_l3_k must be an integer in [0, 19] (TS 38.331 filterCoefficient)')
+        if self.handover and not self.interference_aware_csi:
+            raise ValueError('handover needs interference_aware_csi (all-cell CSI-RS measurement)')
 
     @classmethod
     def legacy(cls) -> 'RadioFidelity':
@@ -319,6 +343,25 @@ class OuterLoopLA:
         """Offsets of every (cell, local UE), cell-major, with each cell prior computed once."""
         prior = [self._prior(c) for c in range(cells)]
         return [self.offset_db.get((c, u), prior[c]) for c in range(cells) for u in range(users)]
+
+    def offsets_at(self, slots) -> list[float]:
+        """Offsets of an explicit list of (cell, local UE) pairs; ``None`` (no cell) gives 0."""
+        prior = {}
+        out = []
+        for slot in slots:
+            if slot is None:
+                out.append(0.0)
+                continue
+            c, u = slot
+            if c not in prior:
+                prior[c] = self._prior(c)
+            out.append(self.offset_db.get((c, u), prior[c]))
+        return out
+
+    def forget(self, cell: int, ue: int) -> None:
+        """Drop a UE's offset when it leaves the cell (handover); a new UE in the slot starts from the prior."""
+        self.offset_db.pop((cell, ue), None)
+        self.had_ack.discard((cell, ue))
 
     def update(self, feedback) -> None:
         """Consume an iterable of ``ArrivedFeedback`` messages."""

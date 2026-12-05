@@ -53,6 +53,8 @@ class ClosedCohort:
     timely_by_ue: tuple[int, ...]
     offered_by_class: tuple[int, int, int]
     failed_by_class: tuple[int, int, int]
+    # Bytes of packets forwarded to another cell at a handover (resolved there).
+    handed_out_bytes: int = 0
 
 
 class Phase4ObjectiveLedger:
@@ -90,6 +92,7 @@ class Phase4ObjectiveLedger:
         self._failed_class = [0] * 3
         self._time_reward_bytes = 0
         self._time_fail_bytes = 0
+        self._handed_out = 0
 
     @property
     def last_tti(self) -> int:
@@ -121,11 +124,12 @@ class Phase4ObjectiveLedger:
         offered_cls = [0] * 3
         failed_cls = [0] * 3
         failed_ue = [0] * self.num_ues
+        handed_out = 0
         for event in events:
             if not isinstance(event, PacketEvent) or event.tti != tti_index:
                 raise ValueError('Invalid event or event TTI')
             if event.kind not in ('offered', 'overflow', 'confirmed_range',
-                                  'timely_completed', 'failed'):
+                                  'timely_completed', 'failed', 'handed_out', 'handed_in'):
                 raise ValueError('Unrecognized public packet event')
             ident = event.packet_id
             offer = offer_lookup.get(ident)
@@ -136,8 +140,11 @@ class Phase4ObjectiveLedger:
                 raise ValueError('Unknown UE or flow class for original offer')
             ue = offer.ue_index
             k = self.class_by_flow[(ue, offer.flow_id)]
-            if event.kind == 'offered':
-                if ident in staged_seen or offer.arrival_tti != tti_index:
+            if event.kind in ('offered', 'handed_in'):
+                # A handed-in packet is new demand for this cell (it arrived
+                # earlier, in another cell, so its arrival TTI is in the past).
+                if ident in staged_seen or (offer.arrival_tti != tti_index if event.kind == 'offered'
+                                            else offer.arrival_tti > tti_index or not offer.admitted):
                     raise ValueError('Duplicate or nonarrival offered event')
                 staged_seen[ident] = offer
                 offered_ue[ue] += offer.size_bytes
@@ -164,6 +171,12 @@ class Phase4ObjectiveLedger:
                     staged_outcome[ident] = 'failed'
                     failed_cls[k] += offer.size_bytes
                     failed_ue[ue] += offer.size_bytes
+                elif event.kind == 'handed_out':
+                    # Forwarded to another cell, unresolved: resolved there, not here.
+                    if ident in staged_outcome:
+                        raise ValueError('Handover of a resolved packet')
+                    staged_outcome[ident] = 'handed_out'
+                    handed_out += offer.size_bytes
                 elif event.kind == 'overflow':
                     if offer.admitted or offer.arrival_tti != tti_index:
                         raise ValueError('Overflow must be a nonadmitted arrival')
@@ -180,6 +193,7 @@ class Phase4ObjectiveLedger:
             self._failed_class[k] += failed_cls[k]
         self._time_reward_bytes += sum(timely_ue)
         self._time_fail_bytes += sum(failed_cls)
+        self._handed_out += handed_out
         costs = [8.0 * (TARGET_Q * offered_ue[i] - timely_ue[i]) / SCALE_BITS
                  for i in range(self.num_ues)]
         costs.extend(8.0 * (failed_cls[k] - CLASS_MISS[k] * offered_cls[k]) / SCALE_BITS
@@ -204,7 +218,8 @@ class Phase4ObjectiveLedger:
         for ident, row in rowmap.items():
             if row.offer != self._seen[ident]:
                 raise AssertionError('Offer metadata changed during cohort')
-            expected = 'timely' if row.timely_completion_ack_tti is not None else 'failed'
+            expected = ('timely' if row.timely_completion_ack_tti is not None else
+                        'handed_out' if getattr(row, 'handed_out_tti', None) is not None else 'failed')
             if expected != self._outcome[ident] or (expected == 'failed'
                     and row.failed_original_tti is None):
                 raise AssertionError('Event ledger and packet state disagree')
@@ -217,8 +232,8 @@ class Phase4ObjectiveLedger:
         offered = sum(self._offered_ue)
         timely = sum(self._timely_ue)
         failed = sum(self._failed_class)
-        if offered != timely + failed:
-            raise AssertionError('Offered != timely + failed original bytes')
+        if offered != timely + failed + self._handed_out:
+            raise AssertionError('Offered != timely + failed (+ handed-out) original bytes')
         cost = [8.0 * (TARGET_Q * self._offered_ue[i] - self._timely_ue[i]) / SCALE_BITS
                 for i in range(self.num_ues)]
         cost += [8.0 * (self._failed_class[k] - CLASS_MISS[k] * self._offered_class[k]) / SCALE_BITS
@@ -232,6 +247,7 @@ class Phase4ObjectiveLedger:
             timely_by_ue=tuple(self._timely_ue),
             offered_by_class=tuple(self._offered_class),
             failed_by_class=tuple(self._failed_class),
+            handed_out_bytes=self._handed_out,
         )
 
 

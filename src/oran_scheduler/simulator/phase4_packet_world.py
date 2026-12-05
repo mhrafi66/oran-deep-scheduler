@@ -60,7 +60,7 @@ class PacketRange:
 class PacketEvent:
     tti: int
     packet_id: int
-    kind: str  # offered, overflow, confirmed_range, timely_completed, failed
+    kind: str  # offered, overflow, confirmed_range, timely_completed, failed, handed_out, handed_in
     original_size_bytes: int
     start: int = 0
     end: int = 0
@@ -197,6 +197,35 @@ class PacketLedgerRow:
     final_decode_tti: int | None
     failed_original_tti: int | None
     late_completion_ack_tti: int | None
+    handed_out_tti: int | None = None
+
+
+@dataclass(frozen=True)
+class HandedPacket:
+    """An unfinished packet forwarded between cells at a handover (original size and deadline kept)."""
+    flow_id: str
+    original_size_bytes: int
+    confirmed_bytes: int
+    arrival_tti: int
+    deadline_tti: int | None
+
+
+class HandoverTransfer:
+    """Packets of one UE in transit from its source cell to its target cell.
+
+    The source cell's packet world fills it (``handover_out``): the queue at
+    the handover, then every packet that arrives for the UE while it is
+    detached (the source keeps receiving downlink data until the path switch
+    and forwards it, as in 3GPP Xn handover). The target cell's packet world
+    empties it at ``import_tti`` (``handover_in``). Nothing is lost: the source
+    ledger closes these packets as ``handed_out`` and the target ledger opens
+    them as ``handed_in`` with the original size, arrival and deadline.
+    """
+
+    def __init__(self, import_tti: int):
+        self.import_tti = import_tti
+        self.packets: list[HandedPacket] = []
+        self.imported = False
 
 
 @dataclass
@@ -209,6 +238,7 @@ class _Packet:
     failed_original_tti: int | None = None
     late_completion_ack_tti: int | None = None
     dropped: bool = False
+    handed_out_tti: int | None = None
 
 
 @dataclass
@@ -283,13 +313,21 @@ class Phase4PacketWorld:
         self._arrived = []
         self._observation: PublicCellObservation | None = None
         self._attempt_count = self._ack_count = self._nack_count = 0
+        # Handover (all empty unless TemporalWorld runs with fidelity.handover):
+        # UE -> transfer to fill at the next boundary / while detached, and
+        # UE -> transfer to import at its import TTI.
+        self._handover_out: dict[int, HandoverTransfer] = {}
+        self._forwarding: dict[int, HandoverTransfer] = {}
+        self._handover_in: dict[int, HandoverTransfer] = {}
+        self.handed_in_bytes = self.handed_out_bytes = 0
 
     def _emit(self, event: PacketEvent):
         self._events.append(event)
         self._new_events.append(event)
 
     def _unresolved(self, p: _Packet) -> bool:
-        return p.timely_completion_ack_tti is None and p.failed_original_tti is None
+        return (p.timely_completion_ack_tti is None and p.failed_original_tti is None
+                and p.handed_out_tti is None)
 
     def _public_backlog(self, p: _Packet) -> int:
         return 0 if p.dropped else p.offer.size_bytes - p.confirmed_end
@@ -443,10 +481,16 @@ class Phase4PacketWorld:
             self._apply_feedback(event, tti_index)
         self._process_due_feedback(tti_index)
         self._expire(tti_index)
+        if self._handover_out or self._forwarding or self._handover_in:
+            self._apply_handovers(tti_index)
         for e in events:
             spec = self._specs[e.key]
             outstanding = sum(self._public_backlog(self._packets[i])
                               for i in self._by_flow[e.key])
+            if e.ue_index in self._forwarding:
+                # Detached UE: its queue is the forwarded backlog.
+                outstanding += sum(h.original_size_bytes - h.confirmed_bytes
+                                   for h in self._forwarding[e.ue_index].packets if h.flow_id == e.flow_id)
             admitted = (spec.max_queue_bytes is None or
                         outstanding + e.size_bytes <= spec.max_queue_bytes)
             ident = self._next_id
@@ -466,9 +510,85 @@ class Phase4PacketWorld:
                 p.dropped = True
                 self._emit(PacketEvent(tti_index, ident, "overflow", e.size_bytes))
                 self._emit(PacketEvent(tti_index, ident, "failed", e.size_bytes))
+            elif e.ue_index in self._forwarding:
+                # The UE is detached (handover in progress): forward to the target.
+                self._hand_out(p, self._forwarding[e.ue_index], tti_index)
         self._active_tti = tti_index
         self._observation = self._build_observation(tti_index)
         return self._observation
+
+    # ----- handover -------------------------------------------------------------
+    def handover_out(self, ue: int, transfer: HandoverTransfer):
+        """Detach ``ue`` at the next boundary: forward its queue, then its new arrivals, into ``transfer``.
+
+        HARQ processes in flight are abandoned and their bytes forwarded
+        unconfirmed (the target resends them; lossless handover with PDCP data
+        forwarding). Feedback already due at that boundary is applied first.
+        """
+        if not 0 <= ue < self.num_ues or ue in self._handover_out or ue in self._forwarding:
+            raise ValueError('Invalid or repeated handover of a UE slot')
+        self._handover_out[ue] = transfer
+
+    def handover_in(self, ue: int, transfer: HandoverTransfer):
+        """Attach ``ue`` at ``transfer.import_tti`` with the packets forwarded to it."""
+        if not 0 <= ue < self.num_ues or ue in self._handover_in:
+            raise ValueError('Invalid or repeated handover into a UE slot')
+        if any(p.offer.ue_index == ue for i in self._unsettled for p in (self._packets[i],)):
+            raise ValueError('Target UE slot still holds unresolved packets')
+        self._handover_in[ue] = transfer
+
+    def _hand_out(self, p: _Packet, transfer: HandoverTransfer, tti: int):
+        o = p.offer
+        transfer.packets.append(HandedPacket(o.flow_id, o.size_bytes, p.confirmed_end, o.arrival_tti, o.deadline_tti))
+        p.handed_out_tti = tti
+        p.reserved_end = p.confirmed_end
+        self._by_flow[(o.ue_index, o.flow_id)].pop(o.packet_id, None)
+        self._unsettled.pop(o.packet_id, None)
+        self.handed_out_bytes += o.size_bytes
+        self._emit(PacketEvent(tti, o.packet_id, "handed_out", o.size_bytes))
+
+    def _apply_handovers(self, tti: int):
+        for ue, transfer in tuple(self._forwarding.items()):
+            if tti >= transfer.import_tti:
+                del self._forwarding[ue]
+        for ue, transfer in sorted(self._handover_out.items()):
+            for key in [k for k in self._pending if k[0] == ue]:
+                self._release(self._pending.pop(key))
+            for key in self._by_flow:
+                if key[0] != ue:
+                    continue
+                for ident in tuple(self._by_flow[key]):
+                    p = self._packets[ident]
+                    if self._unresolved(p) and not p.dropped:
+                        self._hand_out(p, transfer, tti)
+                    else:
+                        self._by_flow[key].pop(ident, None)
+            if tti < transfer.import_tti:
+                self._forwarding[ue] = transfer
+        self._handover_out = {}
+        for ue, transfer in sorted(self._handover_in.items()):
+            if tti < transfer.import_tti:
+                continue
+            if tti != transfer.import_tti or transfer.imported:
+                raise RuntimeError('Handover import missed its TTI')
+            transfer.imported = True
+            del self._handover_in[ue]
+            for h in transfer.packets:
+                key = (ue, h.flow_id)
+                if key not in self._specs:
+                    raise ValueError('Target slot has no flow of the handed-over kind')
+                ident = self._next_id
+                self._next_id += 1
+                offer = PacketOffer(ident, self.origin_cell_id, ue, h.flow_id, self._specs[key].five_qi,
+                                    h.original_size_bytes, h.arrival_tti, h.deadline_tti, True)
+                p = _Packet(offer, confirmed_end=h.confirmed_bytes, reserved_end=h.confirmed_bytes)
+                self._packets[ident] = p
+                self._by_flow[key][ident] = None
+                self._unsettled[ident] = None
+                self.handed_in_bytes += h.original_size_bytes
+                self._emit(PacketEvent(tti, ident, "handed_in", h.original_size_bytes))
+                if h.deadline_tti is not None and tti > h.deadline_tti:
+                    self._fail(p, tti)    # expired while the UE was detached
 
     def _sendable(self, p: _Packet) -> int:
         """Bytes of ``p`` a new TB may take: none while one of its TBs is in flight (multi-process)."""
@@ -620,7 +740,8 @@ class Phase4PacketWorld:
         """Publicly confirmed ledger only; no latent TB success flags."""
         return tuple(PacketLedgerRow(p.offer, p.confirmed_end,
                                      p.timely_completion_ack_tti, p.final_decode_tti,
-                                     p.failed_original_tti, p.late_completion_ack_tti)
+                                     p.failed_original_tti, p.late_completion_ack_tti,
+                                     p.handed_out_tti)
                      for p in self._packets.values())
 
     def events(self) -> tuple[PacketEvent, ...]:
@@ -633,13 +754,15 @@ class Phase4PacketWorld:
                      if r.timely_completion_ack_tti is not None)
         failed = sum(r.offer.size_bytes for r in rows
                      if r.failed_original_tti is not None)
+        handed_out = sum(r.offer.size_bytes for r in rows if r.handed_out_tti is not None)
         unresolved = sum(r.offer.size_bytes for r in rows
                          if r.timely_completion_ack_tti is None
-                         and r.failed_original_tti is None)
-        if offered != timely + failed + unresolved:
+                         and r.failed_original_tti is None and r.handed_out_tti is None)
+        if offered != timely + failed + handed_out + unresolved:
             raise AssertionError("Original demand ledger is not reconciled")
         return dict(offered_original_bytes=offered, timely_original_bytes=timely,
                     failed_original_bytes=failed, unresolved_original_bytes=unresolved,
+                    handed_out_original_bytes=handed_out,
                     acknowledged_unique_bytes=sum(r.confirmed_bytes for r in rows),
                     attempts=self._attempt_count, acks=self._ack_count,
                     nacks=self._nack_count, pending_harq=len(self._pending))

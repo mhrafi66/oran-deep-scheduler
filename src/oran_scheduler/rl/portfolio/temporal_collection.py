@@ -9,7 +9,9 @@ from oran_scheduler.schedulers.allocation import CellAllocation
 from oran_scheduler.simulator.phase4_causal_phy import freeze_transmitter_from_report
 from oran_scheduler.simulator.phase4_coupled_phy import BackgroundCell, SilentCell
 from oran_scheduler.simulator.phase4_joint_world import Phase4JointWorld,LocalCell
-from oran_scheduler.simulator.phase4_packet_world import Phase4PacketWorld
+from oran_scheduler.simulator.phase4_packet_world import Phase4PacketWorld, HandoverTransfer
+from oran_scheduler.simulator.phase4_handover import A3Trigger, TTI_MS
+from oran_scheduler.simulator.service_aware_traffic import FlowPacketArrival
 from oran_scheduler.simulator.phase4_training_world import Phase4CohortConfig,Phase4TrainingWorld
 from oran_scheduler.simulator.phase4_temporal_radio import TemporalRadio
 from oran_scheduler.simulator.phase4_radio_fidelity import RadioFidelity, OuterLoopLA
@@ -40,20 +42,27 @@ class TemporalWorld:
         self.seed, self.device = cohort_seed, device
         self.hypothetical = public_prefix is not None
         self.price_identity = (version, prices.detach().cpu().double().tolist())
-        self.arrivals=lambda t:p.arrivals(cohort_seed,t)
+        # Handover: every cell gets 40 UE slots (UEs come and go); slot s has
+        # the traffic kind of local UE s % users. Without handover the slots
+        # are exactly the protocol's UEs, as before.
+        self.handover = self.fidelity.handover
+        self.slots = 40 if self.handover else p.users
+        kind = lambda s: s % p.users
+        self.arrivals = self._routed_arrivals if self.handover else (lambda t: p.arrivals(cohort_seed, t))
         self.radio = TemporalRadio(p, layout_seed, device, channel_seed=channel_seed, fidelity=self.fidelity,
                                    **(radio_options or {}))
         if public_prefix is not None:
             self.radio.public_override = public_prefix.reports
-        self.pf = [PublicACKPFHistory(p.users) for _ in range(p.active_cells)]
+        self.pf = [PublicACKPFHistory(self.slots) for _ in range(p.active_cells)]
         la = LinkAdaptationConfig(device=device)
         clock = Phase4CohortConfig(p.injection,p.deadline,p.ack_delay)
         cells = {}
-        users = tuple(range(p.users))
+        users = tuple(range(self.slots))
+        self._maps = {}
         for c in range(21):
             active = c < p.active_cells
-            flows = [QoSFlowSpec(u,'service',p.five_qi_for(u),10,pdb_ttis=p.deadline_for(u),
-                                 max_queue_bytes=p.max_queue_for(u))
+            flows = [QoSFlowSpec(u,'service',p.five_qi_for(kind(u)),10,pdb_ttis=p.deadline_for(kind(u)),
+                                 max_queue_bytes=p.max_queue_for(kind(u)))
                      for u in users]
             packet = Phase4PacketWorld(num_ues=40,flows=flows,origin_cell_id=c,
                          seed=cohort_seed+c,feedback_delay_ttis=p.ack_delay,max_transmissions=3,
@@ -67,12 +76,16 @@ class TemporalWorld:
             # Even silent cells retain the configured zero-demand flow identities.
             # The feature builder must admit every UE whose flow exists; an
             # inactive cell remains silent and receives no packet arrivals.
+            # The mapping dict is shared with LocalCell and changed in place at handovers.
+            self._maps[c] = {u: c*p.users+u for u in range(p.users)} if active else {}
+            features = ((lambda obs, c=c: self.radio.public_features(c, obs, self._maps[c])) if self.handover
+                        else (lambda obs, c=c: self.radio.public_features(c, obs)))
             world = Phase4TrainingWorld(packet_world=packet,grants=grants,
-                class_by_flow={(u,'service'):p.class_for(u) for u in users},link_provider=reject,
-                radio_provider=(lambda obs,c=c:self.radio.public_features(c,obs)) if active else None,
+                class_by_flow={(u,'service'):p.class_for(kind(u)) for u in users},link_provider=reject,
+                radio_provider=features if active else None,
                 admitted_ues=users,config=clock,require_radio_for_step=False)
             world.dual.initialize_frozen([prices[c].tolist()],version=version)
-            cells[c] = LocalCell(world,{u:c*p.users+u for u in users} if active else {},la)
+            cells[c] = LocalCell(world,self._maps[c],la)
         self.net = Phase4JointWorld(cells, align_grant_re=True,
             link_rng=lambda cell, t: isolated_channel_rng(device,
                 event_seed(cohort_seed, 'link-abstraction', cell, t) % (2**31-1)))
@@ -86,6 +99,106 @@ class TemporalWorld:
         if self.fidelity.interference_aware_csi and self.fidelity.interference_measurement == 'scheduled':
             self.net.transmission_observer = self.radio.record_transmissions
         self.net.reset(initial_arrivals=(p.arrivals(cohort_seed,0) if public_prefix is None else public_prefix.initial_arrivals))
+        if self.handover:
+            self._init_handover()
+
+    # ----- handover (fidelity.handover) ---------------------------------------------
+    def _init_handover(self):
+        p, f = self.p, self.fidelity
+        count = p.active_cells * p.users
+        # Ledger owner (cell, slot) of every UE: the source cell until the target admits it.
+        self.owner = [(g // p.users, g % p.users) for g in range(count)]
+        self.busy = {c: set(self._maps[c]) for c in range(p.active_cells)}
+        self.slot_history = {(c, s): [(0, g)] for c in range(p.active_cells) for s, g in self._maps[c].items()}
+        self.in_transit = {}
+        self._just_triggered = []
+        self.handover_log = []
+        self.handover_postponed = 0
+        self.interruption_ttis = max(1, round(f.handover_interruption_ms / TTI_MS))
+        self.a3 = A3Trigger(count, p.active_cells, f.handover_hysteresis_db, f.handover_ttt_ms)
+
+    def _kind(self, slot):
+        p = self.p
+        k = slot % p.users
+        return (p.class_for(k), p.five_qi_for(k), p.deadline_for(k), p.max_queue_for(k))
+
+    def owner_at(self, cell, slot, tti):
+        """Global UE that held ``slot`` of ``cell`` at ``tti`` (None if free)."""
+        if not self.handover:
+            return cell * self.p.users + slot if slot < self.p.users else None
+        g = None
+        for start, who in self.slot_history.get((cell, slot), ()):
+            if start > tti:
+                break
+            g = who
+        return g
+
+    def _routed_arrivals(self, t):
+        """Packet arrivals of TTI ``t`` per cell, by the UE slot that owns each UE's queue at ``t``."""
+        p = self.p
+        out = {}
+        for c, offers in p.arrivals(self.seed, t).items():
+            for e in offers:
+                g = c * p.users + e.ue_index
+                h = self.in_transit.get(g)
+                cell, slot = h['target'] if h is not None and t >= h['import_tti'] else self.owner[g]
+                out.setdefault(cell, []).append(FlowPacketArrival(slot, e.flow_id, e.size_bytes))
+        return {c: tuple(v) for c, v in out.items()}
+
+    def _handover_decisions(self, t):
+        """A3 check after the decisions of TTI ``t``; triggered UEs detach at ``t + 1``."""
+        r = self.radio
+        if r.rsrp_db is None:
+            return
+        count = len(self.owner)
+        eligible = torch.tensor([g not in self.in_transit for g in range(count)])
+        for g, target in self.a3.step(t, r.rsrp_db, torch.tensor(r.serving), eligible):
+            source, slot = self.owner[g]
+            want = self._kind(g % self.p.users)
+            free = [s for s in range(40) if s not in self.busy[target] and self._kind(s) == want]
+            if not free:
+                self.handover_postponed += 1
+                continue
+            new = free[0]
+            imp = t + 1 + self.interruption_ttis
+            transfer = HandoverTransfer(imp)
+            self.net.cells[source].world.packet_world.handover_out(slot, transfer)
+            self.net.cells[target].world.packet_world.handover_in(new, transfer)
+            self.busy[target].add(new)
+            r.set_serving(g, target, imp)
+            self.a3.reset_ue(g)
+            h = dict(ue=g, trigger_tti=t, import_tti=imp, source=(source, slot), target=(target, new),
+                     transfer=transfer)
+            self.in_transit[g] = h
+            self._just_triggered.append(h)
+
+    def _handover_commit(self, T):
+        """Bookkeeping after the packet worlds began TTI ``T`` (detach / attach UEs)."""
+        olla = self.net.olla
+        for h in self._just_triggered:
+            # The source forwarded the queue at T: it no longer schedules the UE.
+            c, s = h['source']
+            del self._maps[c][s]
+            self.slot_history[(c, s)].append((T, None))
+            self.pf[c].averages[s] = self.pf[c].floor
+            if olla is not None:
+                olla.forget(c, s)
+        self._just_triggered = []
+        for g, h in tuple(self.in_transit.items()):
+            if T != h['import_tti']:
+                continue
+            (c0, s0), (c, s) = h['source'], h['target']
+            self._maps[c][s] = g
+            self.owner[g] = (c, s)
+            self.busy[c0].discard(s0)
+            self.slot_history.setdefault((c, s), []).append((T, g))
+            self.pf[c].averages[s] = self.pf[c].floor
+            if olla is not None:
+                olla.forget(c, s)
+            self.handover_log.append(dict(ue=g, trigger_tti=h['trigger_tti'], import_tti=T,
+                                          source=list(h['source']), target=list(h['target']),
+                                          forwarded_packets=len(h['transfer'].packets)))
+            del self.in_transit[g]
 
     def interference_kwargs(self):
         """Measured-interference argument for transmit planning, if enabled."""
@@ -116,7 +229,11 @@ class TemporalWorld:
             return r.report, r.rates
         t = self.net.states[0].tti_index
         if self._transmit_report is None or self._transmit_report[0] != t:
-            backoff = olla.offsets(r.count // self.p.users, self.p.users)
+            if self.handover:
+                backoff = olla.offsets_at([None if g in self.in_transit else self.owner[g]
+                                           for g in range(r.count)])
+            else:
+                backoff = olla.offsets(r.count // self.p.users, self.p.users)
             rank = r.transmit_rank(backoff)
             report = replace(r.report, recommended_rank=rank) if rank_on else r.report
             rates = r.transmit_rates(rank, backoff) if self.fidelity.olla_scheduler_rates else r.rates
@@ -129,9 +246,15 @@ class TemporalWorld:
         hist = self.pf[c]
         if hist.last_tti != state.tti_index:
             hist.accept(state.packets)
-        rates = self.scheduler_rates()[c*self.p.users:(c+1)*self.p.users]
+        if self.handover:
+            every, mapping = self.scheduler_rates(), self._maps[c]
+            rates = every.new_zeros(self.slots, every.shape[1])
+            if mapping:
+                rates[list(mapping)] = every[list(mapping.values())]
+        else:
+            rates = self.scheduler_rates()[c*self.p.users:(c+1)*self.p.users]
         score = rates.mean(dim=1).cpu().tolist()
-        ids = sorted((u for u in range(self.p.users) if state.tensors.eligible[u]),
+        ids = sorted((u for u in range(self.slots) if state.tensors.eligible[u]),
                      key=lambda u:(-score[u]/max(hist.floor,hist.averages[u]),u))
         return state, rates, ids
 
@@ -150,16 +273,16 @@ class TemporalWorld:
                 if arch=='PF':
                     from oran_scheduler.simulator.phase6_r_phy_bridge import shortlist_with_required_retries
                     shortlist=shortlist_with_required_retries(state,ids)
-                    allowed=torch.zeros(self.p.users,dtype=torch.bool,device=self.device)
+                    allowed=torch.zeros(self.slots,dtype=torch.bool,device=self.device)
                     if shortlist:allowed[list(shortlist)]=True
                     matrix = reported_su_pf_allocation(public=state.packets,
-                       eligible=allowed & state.tensors.eligible[:self.p.users].to(self.device),
+                       eligible=allowed & state.tensors.eligible[:self.slots].to(self.device),
                        reported_scores=rates,history=self.pf[c],retry_reservations=state.retry_reservations,
                        **({'data_re_per_rbg': rates.new_tensor([(b-a)*self.fidelity.data_re_per_prb/12
                                                                  for a,b in r.geometry.sc_spans])}
                           if self.pf_buffer_aware else {}))
                     physical_matrix=matrix
-                    positions=torch.full((self.p.users+1,),-1,dtype=torch.long,device=self.device)
+                    positions=torch.full((self.slots+1,),-1,dtype=torch.long,device=self.device)
                     for j,u in enumerate(shortlist):positions[u]=j
                     matrix=positions[physical_matrix]
                     dec = DownlinkSchedulingDecision(CellAllocation(matrix),shortlist,None)
@@ -180,7 +303,7 @@ class TemporalWorld:
                     extra = {}
                     if arch=='X':
                         full = rates.new_zeros(40,18)
-                        full[:self.p.users] = rates
+                        full[:rates.shape[0]] = rates
                         extra.update(x_rates=full,x_rate_source='published:temporal-uma-noisy-svd-cqi4',
                                      x_data_re_per_rbg=rates.new_tensor([(b-a)*self.fidelity.data_re_per_prb/12
                                                                          for a,b in r.geometry.sc_spans]))
@@ -198,6 +321,8 @@ class TemporalWorld:
                     if record:
                         records[c] = PortfolioRecordedDecision.capture(state=state,step=step)
             decisions[c],txs[c] = dec,tx
+        if self.handover:
+            self._handover_decisions(t)
         arrivals = self.arrivals(t+1)
         if recorder is not None:
             recorder.capture_start(self)
@@ -207,6 +332,8 @@ class TemporalWorld:
                                next_arrivals=arrivals,prefix_counts=counts)
         finally:
             self.net.public_grant_observer=None
+        if self.handover:
+            self._handover_commit(t+1)
         if recorder is not None:
             recorder.append(tr,decisions,txs,arrivals,self)
         return tr,decisions,records
@@ -255,8 +382,10 @@ def collect_temporal(arch, actor, protocol, *, layout_seed, cohort_seed, prices,
             trace.transition(tr,decisions,world.net.cells)
         assigned += sum(int((d.allocation.candidate_by_user_slot>=0).sum()) for d in decisions.values())
     closed = [world.net.cells[c].world.closed for c in range(21)]
-    offered, timely, failed = [sum(getattr(x,k) for x in closed) for k in ('offered_bytes','timely_bytes','failed_bytes')]
-    if offered != timely+failed or any(len(x.costs)!=43 for x in closed):
+    offered, timely, failed, handed = [sum(getattr(x,k) for x in closed) for k in
+                                       ('offered_bytes','timely_bytes','failed_bytes','handed_out_bytes')]
+    # Each cell: offered (incl. handed-in) = timely + failed + handed out to another cell.
+    if offered != timely+failed+handed or any(len(x.costs)!=43 for x in closed):
         raise RuntimeError('Incomplete original-demand ledger')
     traj = collector.freeze() if collector else None
     if traj:
