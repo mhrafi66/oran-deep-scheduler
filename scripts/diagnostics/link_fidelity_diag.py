@@ -24,6 +24,14 @@ Environment switches:
 * ``USERS``: UEs per cell (default 40; Nokia trains with 20 and evaluates with 10).
 * ``CACHE_TTIS``: TTIs of all-UE channels kept in GPU memory (default ``auto``: sized from free memory).
 * ``CHANNEL_BATCHING``: ``ue`` (bit-exact per-UE draws, default) or ``cell`` (fast batched).
+* ``TRAFFIC``: ``legacy`` (default), ``nokia_train`` or ``qos_mix`` (see ``phase4_temporal_protocol``).
+  Non-legacy profiles default to DEADLINE=512 (the longest best-effort budget).
+* ``WARMUP=N``: count statistics (on-time bytes, per-UE throughput, link summary) only from TTI N on.
+* ``DRAIN=N``: TTIs to run after the last arrival (default: until every deadline has passed).
+
+Per-UE throughput = ACK-confirmed bytes after warm-up / measured time, so full-buffer UEs count too.
+Summary ``kpi`` holds Nokia's KPIs (5th percentile, median, geometric mean with zeros replaced by 1 bit/s)
+over all UEs and per flow type.
 """
 import json
 import sys
@@ -59,7 +67,9 @@ def parse_fidelity(text):
 FIDELITY = parse_fidelity(os.environ.get('FIDELITY', 'legacy'))
 
 ORACLE = os.environ.get('ORACLE_LA') == '1'
-DEADLINE = int(os.environ.get('DEADLINE', '8'))
+TRAFFIC = os.environ.get('TRAFFIC', 'legacy')
+DEADLINE = int(os.environ.get('DEADLINE', '8' if TRAFFIC == 'legacy' else '512'))
+WARMUP = int(os.environ.get('WARMUP', '0'))
 INJECTION = int(os.environ.get('INJECTION', '6'))
 # Which random drop (UE layout + traffic) to run; parallel processes with
 # different DROP values together cover several drops.
@@ -87,9 +97,15 @@ cohorts = int(sys.argv[3]) if len(sys.argv) > 3 else 1
 protocol = TemporalProtocol(active_cells=cells, users=USERS, prbs=18, injection=INJECTION, deadline=DEADLINE, ack_delay=2,
                             report_age=REPORT_AGE, report_period=REPORT_PERIOD, missing=.05,
                             nmse_db=NMSE_DB, speed_kmh=SPEED_KMH,
-                            packet_bytes=128, arrival_probability=.35)
+                            packet_bytes=128, arrival_probability=.35, traffic=TRAFFIC)
+DRAIN = int(os.environ.get('DRAIN', str(protocol.total - protocol.injection)))
+RUN_TTIS = min(protocol.total, protocol.injection + DRAIN)
+if not 0 <= WARMUP < RUN_TTIS:
+    raise SystemExit('WARMUP must lie inside the run')
+TTI_S = 0.0005
 prices = torch.zeros(21, 43, dtype=torch.float64)
 rows, rates_seen, outcome = [], [], defaultdict(float)
+confirmed = defaultdict(float)   # (cell, local UE) -> ACK-confirmed bytes after warm-up
 i_seen, olla_stats = [], []
 now = {'tti': 0}
 
@@ -166,29 +182,41 @@ for k in range(cohorts):
     now['net'] = world.net
     now['radio'] = world.radio
     now['map'] = {c: world.net.cells[c].global_ue_by_local for c in range(cells)}
-    for t in range(protocol.total):
+    for t in range(RUN_TTIS):
         now['tti'] = t
         world.radio.publish(t)
         rates_seen.append(world.radio.rates.flatten().cpu())
         if world.radio.interference is not None and t % protocol.report_period == 0:
             i_seen.append((world.radio.interference / world.radio.noise).flatten().cpu())
         tr, _, _ = world.policy_step('PF', None, greedy=True, record=False)
+        if t % 10 == 9:
+            save_partial(k, t)
+        if t < WARMUP:
+            continue
+        for c in range(cells if t < protocol.injection else 0):   # throughput: traffic window only
+            nxt = tr.next_public[c] if tr.next_public is not None else None
+            if nxt is not None:
+                events = [e for e in nxt.packets.new_public_events if e.kind == 'confirmed_range']
+                if events:
+                    offers = world.net.cells[c].world.packet_world.event_offers(events)
+                    for e in events:
+                        confirmed[(c, offers[e.packet_id].ue_index)] += e.end - e.start
         for c in range(cells):
             cell = tr.cells[c]
             tim, fail = getattr(cell, 'timely_by_ue', ()) or (), getattr(cell, 'failed_by_ue', ()) or ()
             outcome['timely'] += sum(tim)
             outcome['failed'] += sum(fail)
             for u, (a, b) in enumerate(zip(tim, fail)):
-                outcome[f'timely_c{u % 3}'] += a
-                outcome[f'failed_c{u % 3}'] += b
-        if t % 10 == 9:
-            save_partial(k, t)
+                outcome[f'timely_c{protocol.class_for(u)}'] += a
+                outcome[f'failed_c{protocol.class_for(u)}'] += b
     if world.net.olla is not None:
         olla = world.net.olla
         olla_stats.append(dict(acks=olla.acks, nacks=olla.nacks,
                                offsets=list(olla.offset_db.values())))
     print(f'cohort {k} done {time.time() - t0:.0f}s', flush=True)
 
+measured_rows = rows
+rows = [r for r in rows if r['tti'] >= WARMUP]
 rates = torch.cat(rates_seen)
 tb = defaultdict(list)
 for r in rows:
@@ -215,7 +243,39 @@ summary = dict(
     fidelity=FIDELITY.__dict__,
     power_per_subcarrier_w=world.radio.power, noise_per_subcarrier_w=world.radio.noise,
 )
-summary['by_10tti'] = link_windows(rows)
+summary['by_10tti'] = link_windows(measured_rows)
+summary.update(traffic=TRAFFIC, warmup_ttis=WARMUP, run_ttis=RUN_TTIS, injection_ttis=protocol.injection)
+if TRAFFIC != 'legacy':
+    # Best-effort flows (class 2) "fail" mostly by queue overflow of full-buffer chunks, which says nothing
+    # about deadlines. On-time statistics for these profiles use the deadline classes only.
+    deadline_classes = sorted({protocol.class_for(u) for u in range(USERS)
+                               if protocol.deadline_for(u) < 512})
+    timely = sum(outcome[f'timely_c{k}'] for k in deadline_classes)
+    failed = sum(outcome[f'failed_c{k}'] for k in deadline_classes)
+    summary['deadline_classes'] = deadline_classes
+    summary['timely_fraction_deadline_classes'] = round(timely / max(1., timely + failed), 4)
+
+
+def nokia_kpis(mbps):
+    """5th percentile, median and geometric mean (zeros -> 1 bit/s, as in the Nokia paper), Mbit/s."""
+    x = torch.tensor(mbps, dtype=torch.float64)
+    geo = torch.exp(torch.log(x.clamp_min(1e-6)).mean())
+    return dict(ues=len(mbps), q05=round(float(torch.quantile(x, .05)), 4),
+                median=round(float(torch.quantile(x, .5)), 4), geomean=round(float(geo), 4),
+                mean=round(float(x.mean()), 4))
+
+
+seconds = (min(RUN_TTIS, protocol.injection) - WARMUP) * TTI_S
+if seconds > 0:
+    per_ue = {(c, u): 8 * confirmed[(c, u)] / seconds / 1e6 for c in range(cells) for u in range(USERS)}
+    kinds = defaultdict(list)
+    for (c, u), v in per_ue.items():
+        kind = protocol.flow_type(u)
+        kinds['all'].append(v)
+        kinds[kind.name if kind else f'class{u % 3}'].append(v)
+    summary['kpi'] = {name: nokia_kpis(v) for name, v in kinds.items()}
+    summary['kpi']['cell_throughput_mbps_mean'] = round(sum(per_ue.values()) / cells, 3)
+    summary['ue_throughput_mbps'] = {f'{c}:{u}': round(v, 4) for (c, u), v in per_ue.items()}
 if i_seen:
     inr = torch.cat(i_seen)
     summary['measured_interference_over_noise_db_q05_25_50_75_95'] = q(10 * torch.log10(inr.clamp_min(1e-12)))

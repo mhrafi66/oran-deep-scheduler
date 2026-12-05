@@ -52,7 +52,8 @@ class TemporalWorld:
         users = tuple(range(p.users))
         for c in range(21):
             active = c < p.active_cells
-            flows = [QoSFlowSpec(u,'service',(1,2,3)[u%3],10,pdb_ttis=p.deadline_for(u))
+            flows = [QoSFlowSpec(u,'service',p.five_qi_for(u),10,pdb_ttis=p.deadline_for(u),
+                                 max_queue_bytes=p.max_queue_for(u))
                      for u in users]
             packet = Phase4PacketWorld(num_ues=40,flows=flows,origin_cell_id=c,
                          seed=cohort_seed+c,feedback_delay_ttis=p.ack_delay,max_transmissions=3)
@@ -66,7 +67,7 @@ class TemporalWorld:
             # The feature builder must admit every UE whose flow exists; an
             # inactive cell remains silent and receives no packet arrivals.
             world = Phase4TrainingWorld(packet_world=packet,grants=grants,
-                class_by_flow={(u,'service'):u%3 for u in users},link_provider=reject,
+                class_by_flow={(u,'service'):p.class_for(u) for u in users},link_provider=reject,
                 radio_provider=(lambda obs,c=c:self.radio.public_features(c,obs)) if active else None,
                 admitted_ues=users,config=clock,require_radio_for_step=False)
             world.dual.initialize_frozen([prices[c].tolist()],version=version)
