@@ -153,3 +153,12 @@ def test_handover_settings_are_validated():
     f = RadioFidelity(interference_aware_csi=True, handover=True)
     assert f.handover_ttt_ms == 160. and f.handover_hysteresis_db == 3.
     assert RadioFidelity().is_legacy
+
+
+def test_system_level_preset_is_realistic_plus_step2():
+    from dataclasses import replace
+    f = RadioFidelity.system_level()
+    assert f.handover and f.harq_chase_combining and f.mobility_update_m == 0.5
+    # Only the three step-2 switches differ from realistic(); realistic() itself is unchanged.
+    assert replace(f, handover=False, harq_chase_combining=False, mobility_update_m=0.) == RadioFidelity.realistic()
+    assert not RadioFidelity.realistic().handover

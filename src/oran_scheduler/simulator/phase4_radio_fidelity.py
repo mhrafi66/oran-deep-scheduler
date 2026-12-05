@@ -252,6 +252,22 @@ class RadioFidelity:
         return replace(cls.step1(), csi_reuse_last_report=True, rank_adaptation='cqi_olla',
                        indoor_speed_kmh=3.0, olla_scheduler_rates=True)
 
+    @classmethod
+    def system_level(cls) -> 'RadioFidelity':
+        """Step 2: ``realistic()`` plus HARQ soft combining, UE mobility and handover.
+
+        Use it with ``TemporalProtocol(harq_processes=8, report_period=10,
+        report_age=4)``. Validated 2026-12-05 (21 cells x 20 UEs, buffer-aware PF):
+        - 8 HARQ processes with Chase combining vs stop-and-wait, 4 drops: BLER over
+          all transmissions 0.13 -> 0.095, cell throughput +3%;
+        - handover vs mobility alone, 6 paired drops of 1.5 s: no network-level
+          change (every KPI difference within its standard error), no ping-pong,
+          and UEs that would stay attached to a cell they moved away from are
+          rescued (mean +0.23 Mbps for the 42 handed-over UEs).
+        See docs/SIMULATOR_STEP2_SYSTEM_LEVEL.md.
+        """
+        return replace(cls.realistic(), harq_chase_combining=True, mobility_update_m=0.5, handover=True)
+
     @property
     def is_legacy(self) -> bool:
         return self == RadioFidelity()

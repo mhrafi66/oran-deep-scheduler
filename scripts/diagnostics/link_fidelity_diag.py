@@ -56,8 +56,8 @@ def parse_fidelity(text):
         return RadioFidelity.legacy()
     items = text.split(',')
     base = RadioFidelity()
-    if items[0] == 'realistic':          # "realistic,field=value,..." = preset plus overrides
-        base, items = RadioFidelity.realistic(), items[1:]
+    if items[0] in ('realistic', 'system_level'):   # "preset,field=value,..." = preset plus overrides
+        base, items = getattr(RadioFidelity, items[0])(), items[1:]
     fields = dict(base.__dict__)
     for item in items:
         name, _, value = item.partition('=')
