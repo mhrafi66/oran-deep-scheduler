@@ -39,6 +39,7 @@ import sys
 import time
 from collections import defaultdict
 
+import numpy as np
 import torch
 
 sys.path.insert(0, sys.argv[1] + '/src')
@@ -167,15 +168,35 @@ def link_windows(rows):
 OUT = sys.argv[4] if len(sys.argv) > 4 else 'sim_diag.json'
 
 
+ROWS_EVERY = int(os.environ.get('PARTIAL_ROWS_EVERY', 500))   # TTIs between full grant-record dumps
+
+
+def _write_json(path, obj):
+    with open(path + '.tmp', 'w') as fh:
+        json.dump(obj, fh)
+    os.replace(path + '.tmp', path)
+
+
+def save_core(k, t, final=False):
+    """Small crash-safe record of the results that exist only in memory: per-UE confirmed bytes, outcomes by
+    class, handover and OLLA statistics. Enough to rebuild the throughput KPIs if the summary step fails."""
+    _write_json(OUT + '.core.json', dict(cohort=k, tti_done=t, final=final, seconds=round(time.time() - t0),
+                                         confirmed={str(g): v for g, v in confirmed.items()}, outcome=dict(outcome),
+                                         handover=handover_stats, olla=olla_stats,
+                                         live_handover_log=getattr(world, 'handover_log', None)))
+
+
 def save_partial(k, t):
-    """Write what we have so far, so a killed job (preemption) loses at most 10 TTIs."""
-    partial = dict(cohort=k, tti_done=t, seconds=round(time.time() - t0), by_10tti=link_windows(rows),
-                   timely_bytes=outcome['timely'], failed_bytes=outcome['failed'])
-    with open(OUT + '.partial.tmp', 'w') as fh:
-        json.dump(dict(summary=partial, rows=rows), fh)
-    os.replace(OUT + '.partial.tmp', OUT + '.partial.json')
-    last = partial['by_10tti'][-1] if partial['by_10tti'] else {}
-    print(f'cohort {k} tti {t} {partial["seconds"]}s last window {last}', flush=True)
+    """Write what we have so far, so a killed job loses at most 10 TTIs of results. The full grant records
+    grow to hundreds of MB on long runs, so they are rewritten only every ROWS_EVERY TTIs."""
+    save_core(k, t)
+    last_window = link_windows([r for r in rows if r['tti'] > t - 10])
+    if (t + 1) % ROWS_EVERY == 0:
+        partial = dict(cohort=k, tti_done=t, seconds=round(time.time() - t0), by_10tti=link_windows(rows),
+                       timely_bytes=outcome['timely'], failed_bytes=outcome['failed'])
+        _write_json(OUT + '.partial.json', dict(summary=partial, rows=rows))
+    last = last_window[-1] if last_window else {}
+    print(f'cohort {k} tti {t} {round(time.time() - t0)}s last window {last}', flush=True)
 
 
 t0 = time.time()
@@ -239,6 +260,7 @@ for k in range(cohorts):
                                offsets=list(olla.offset_db.values())))
     print(f'cohort {k} done {time.time() - t0:.0f}s', flush=True)
 
+save_core(cohorts - 1, RUN_TTIS - 1, final=True)
 measured_rows = rows
 rows = [r for r in rows if r['tti'] >= WARMUP]
 rates = torch.cat(rates_seen)
@@ -250,7 +272,8 @@ act = torch.tensor([r['act_db'] for r in rows])
 tbler = torch.tensor([r['tbler'] for r in rows if r['tbler'] is not None])
 mcs = torch.tensor([r['mcs'] for r in rows if r['mcs'] is not None])
 group = torch.tensor([r['group'] for r in rows])
-q = lambda x: [round(float(v), 2) for v in torch.quantile(x.float(), torch.tensor([.05, .25, .5, .75, .95]))]
+# numpy: torch.quantile refuses inputs above 2**24 elements (long runs); same linear interpolation.
+q = lambda x: [round(float(v), 2) for v in np.quantile(x.float().cpu().numpy(), [.05, .25, .5, .75, .95])]
 summary = dict(
     seconds=round(time.time() - t0), cells=cells, cohorts=cohorts, ue_rbg_grants=len(rows),
     predicted_sinr_db_q05_25_50_75_95=q(pred), actual_sinr_db_q05_25_50_75_95=q(act),
