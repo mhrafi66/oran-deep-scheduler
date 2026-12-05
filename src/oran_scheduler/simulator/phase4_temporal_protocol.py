@@ -68,11 +68,13 @@ class TemporalProtocol:
     packet_bytes: int = 128
     arrival_probability: float = .35
     traffic: str = 'legacy'
+    # HARQ processes per UE (1 = stop and wait, the Campaign21 setting; NR default 8).
+    harq_processes: int = 1
 
     def __post_init__(self):
         for name, low, high in (('active_cells',1,21),('users',1,40),('injection',1,4096),
                                 ('deadline',1,512),('ack_delay',1,16),('report_age',0,32),
-                                ('report_period',1,32),('packet_bytes',1,1000000)):
+                                ('report_period',1,32),('packet_bytes',1,1000000),('harq_processes',1,16)):
             v = getattr(self,name)
             if type(v) is not int or not low <= v <= high:
                 raise ValueError(f'Invalid {name}')

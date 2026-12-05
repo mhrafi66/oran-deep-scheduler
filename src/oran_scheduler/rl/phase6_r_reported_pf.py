@@ -10,6 +10,8 @@ from typing import Any
 
 import torch
 
+from oran_scheduler.simulator.phase4_packet_world import harq_new_data_blocked
+
 
 @dataclass
 class PublicACKPFHistory:
@@ -102,7 +104,11 @@ def reported_su_pf_allocation(
                 raise ValueError('Unexpected overlapping single-user HARQ RBGs')
             action[0,r] = u
             reserved.add(r)
-    blocked = {int(p.ue_index) for p in public.harq}
+    # No new TB for a UE that is retrying (its retry is reserved above) or has no free HARQ process.
+    if getattr(public, 'harq_processes', 1) == 1:
+        blocked = {int(p.ue_index) for p in public.harq}       # stop and wait: any pending TB blocks
+    else:
+        blocked = {int(p.ue_index) for p in public.harq if harq_new_data_blocked(public, int(p.ue_index))}
     candidates = [u for u in range(n)
                   if bool(eligible[u]) and u not in blocked]
     used = {u:0 for u in candidates}

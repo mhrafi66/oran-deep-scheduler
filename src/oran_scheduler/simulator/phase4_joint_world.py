@@ -34,6 +34,7 @@ from oran_scheduler.simulator.phase4_coupled_phy import (
 from oran_scheduler.simulator.phase4_training_world import (
     Phase4TrainingWorld, Phase4WorldState, Phase4WorldTransition,
 )
+from oran_scheduler.simulator.phase4_packet_world import harq_free_process
 from oran_scheduler.simulator.service_aware_downlink import DownlinkSchedulingDecision
 from oran_scheduler.simulator.service_aware_traffic import FlowPacketArrival
 
@@ -70,6 +71,11 @@ class Phase4JointWorld:
         self.decoder_options = {}
         self._prefix_decoder = None
         self.public_grant_observer = None
+        # HARQ Chase combining: a retransmission is decoded with the sum of the
+        # actual SINRs of all its attempts (same RBGs, rank and MCS by
+        # construction). Keyed by (cell, local UE, HARQ process).
+        self.harq_chase_combining = False
+        self._harq_sinr = {}
         if not cells or set(cells) != set(range(len(cells))):
             raise ValueError('Provide one local scheduler for every contiguous physical cell index')
         for cid, spec in cells.items():
@@ -102,6 +108,7 @@ class Phase4JointWorld:
             )
         self._clock = 0
         self._poisoned = False
+        self._harq_sinr = {}
         return MappingProxyType(states)
 
     @property
@@ -204,10 +211,22 @@ class Phase4JointWorld:
             decision = decisions[cid]
             retries = self.cells[cid].world.state.retry_reservations
             forced = {}
+            process_of = {}
             for retry in retries:
                 if retry.ue_index in decision.queue_ue_by_candidate:
                     candidate = decision.queue_ue_by_candidate.index(retry.ue_index)
                     forced[candidate] = retry.mcs_index
+                    process_of[candidate] = retry.process_id
+            combining = {}
+            if self.harq_chase_combining:
+                public = self.cells[cid].world.state.packets
+                for k, ue in enumerate(decision.queue_ue_by_candidate):
+                    if ue >= 0 and k not in process_of:
+                        process_of[k] = harq_free_process(public, ue)
+                prior = {k: self._harq_sinr.get((cid, decision.queue_ue_by_candidate[k], process_of[k]))
+                         for k in forced}
+                combining = dict(prior_actual_sinr_by_candidate={k: v for k, v in prior.items() if v is not None},
+                                 actual_sinr_out={})
             offsets = None
             if self.olla is not None:
                 offsets = {k: self.olla.offset(cid, local)
@@ -221,7 +240,12 @@ class Phase4JointWorld:
                     **({} if offsets is None else {'sinr_offset_db_by_candidate': offsets}),
                     **({'grant_data_re_per_prb': self.cells[cid].world.grants.region.data_re_per_prb}
                        if self.align_grant_re else {}),
+                    **combining,
                 )
+            if combining:
+                for k, sinr in combining['actual_sinr_out'].items():
+                    if process_of.get(k) is not None:
+                        self._harq_sinr[(cid, decision.queue_ue_by_candidate[k], process_of[k])] = sinr
         if self.post_decode_observer is not None:
             for cid, tx in transmissions.items():
                 if isinstance(tx, FrozenTransmitPlan):

@@ -2,6 +2,7 @@
 from __future__ import annotations
 from typing import Sequence
 from .service_aware_traffic import FlowKey
+from .phase4_packet_world import harq_free_process, harq_retry_process
 
 def edf_flow_packer(public: PublicCellObservation,
                     sized: Sequence[SizedNRGrant]) -> dict[FlowKey, int]:
@@ -13,14 +14,13 @@ def edf_flow_packer(public: PublicCellObservation,
     original flow-plan quantities; this function does not move their ranges.
     """
     result: dict[FlowKey, int] = {}
-    harq = {p.ue_index: p for p in public.harq}
     for item in sized:
         ue = item.plan.ue_index
         cap = item.payload_capacity_bytes
-        proc = harq.get(ue)
+        proc = harq_retry_process(public, ue)
+        if proc is None and harq_free_process(public, ue) is None:
+            raise ValueError('Cannot pack new bytes during hidden HARQ feedback')
         if proc is not None:
-            if proc.state != 'retransmit':
-                raise ValueError('Cannot pack new bytes during hidden HARQ feedback')
             plan = dict(proc.planned_flow_bytes)
             if sum(plan.values()) > cap:
                 raise ValueError('Retry grant cannot preserve original payload')

@@ -396,11 +396,19 @@ def finalize_causal_whole_grant_links(
     forced_mcs_by_candidate: Mapping[int, int] | None = None,
     grant_data_re_per_prb: int | None = None,
     sinr_offset_db_by_candidate: Mapping[int, float] | None = None,
+    prior_actual_sinr_by_candidate: Mapping[int, torch.Tensor] | None = None,
+    actual_sinr_out: dict | None = None,
 ) -> dict[int, WholeGrantLink]:
     """Run ILLA on *predicted* SINR and PHYAbstraction on *actual* SINR.
 
     sinr_offset_db_by_candidate holds OLLA offsets (dB, subtracted from the
     predicted SINR before MCS selection). It never touches the actual SINR.
+
+    HARQ Chase combining: ``prior_actual_sinr_by_candidate`` maps a
+    retransmitting candidate to the summed actual SINR of its earlier attempts
+    (same RE grid); it is added to this attempt's SINR before the BLER lookup.
+    If ``actual_sinr_out`` is a dict it receives every candidate's (combined)
+    actual SINR, for the next attempt.
 
     Test-only factory injection allows deterministic CPU contract testing; the
     production default uses the repository's Sionna LA blocks unchanged.
@@ -426,6 +434,15 @@ def finalize_causal_whole_grant_links(
         raise ValueError('Forced HARQ MCS must map scheduled candidate to NR table-2 MCS 0..27')
     if not candidate_data:
         return {}
+    if prior_actual_sinr_by_candidate:
+        for u, prior in prior_actual_sinr_by_candidate.items():
+            if u in candidate_data:
+                pred, act, rbgs = candidate_data[u]
+                if prior.shape != act.shape:
+                    raise ValueError('HARQ combining needs the same RE grid on every attempt')
+                candidate_data[u] = (pred, act + prior, rbgs)
+    if actual_sinr_out is not None:
+        actual_sinr_out.update({u: act for u, (_p, act, _r) in candidate_data.items()})
     if sinr_offset_db_by_candidate:
         from math import isfinite as _isfinite
         scaled = {}

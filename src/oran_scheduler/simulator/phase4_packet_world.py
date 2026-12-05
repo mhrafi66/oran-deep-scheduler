@@ -3,8 +3,14 @@
 This is a correctness-first alternative to the existing diagnostic queue/HARQ
 path.  It does not modify the original Nokia PPO or diagnostic modules.
 
-One local cell, one outstanding transport block per UE, one attempt outcome per
-TB, no soft combining.  Physical link adaptation is supplied externally.
+One local cell. By default one outstanding transport block per UE (stop and
+wait); with ``harq_processes=N`` a UE may have up to N transport blocks in
+flight, one new or retransmitted TB per UE per TTI, a ready retransmission
+first (see :func:`harq_new_data_blocked`). A packet never has more than one TB
+in flight, so its bytes are still confirmed in order; a UE with several
+packets fills its processes from different packets. One attempt outcome per
+TB; soft combining, if any, is applied by the link layer through the TB error
+rate. Physical link adaptation is supplied externally.
 Private decode results never modify public packet state before the ACK/NACK
 becomes due.  All original packet bytes and ranges have immutable identities.
 
@@ -130,6 +136,8 @@ class PublicHARQ:
     # Manifest is public: the transmitter knows the exact byte ranges it sent.
     # It does NOT include the hidden decode result.
     reserved_ranges: tuple[PacketRange, ...] = ()
+    process_id: int = 0
+    last_attempt_tti: int = -1
 
 
 @dataclass(frozen=True)
@@ -142,6 +150,34 @@ class PublicCellObservation:
     # Public HARQ feedback identifiers, emitted only when feedback matures.
     nack_ues: tuple[int, ...] = ()
     arrived_feedback: tuple[ArrivedFeedback, ...] = ()
+    harq_processes: int = 1
+
+
+def ue_harq(public: PublicCellObservation, ue: int) -> tuple[PublicHARQ, ...]:
+    """The UE's pending HARQ processes, in process order."""
+    return tuple(p for p in public.harq if p.ue_index == ue)
+
+
+def harq_retry_process(public: PublicCellObservation, ue: int) -> PublicHARQ | None:
+    """The process the UE must retransmit this TTI, if any (oldest ready NACK first)."""
+    ready = [p for p in public.harq if p.ue_index == ue and p.state == 'retransmit']
+    return min(ready, key=lambda p: (p.last_attempt_tti, p.process_id)) if ready else None
+
+
+def harq_free_process(public: PublicCellObservation, ue: int) -> int | None:
+    """Lowest free HARQ process id of the UE, or None if all are busy."""
+    used = {p.process_id for p in public.harq if p.ue_index == ue}
+    return next((k for k in range(public.harq_processes) if k not in used), None)
+
+
+def harq_new_data_blocked(public: PublicCellObservation, ue: int) -> bool:
+    """True if the UE cannot receive a NEW transport block this TTI.
+
+    Either it has a retransmission ready (its one TB this TTI is that retry)
+    or all its HARQ processes await feedback. With one process this is the
+    old stop-and-wait rule: any pending process blocks new data.
+    """
+    return harq_retry_process(public, ue) is not None or harq_free_process(public, ue) is None
 
 
 @dataclass(frozen=True)
@@ -197,8 +233,10 @@ class Phase4PacketWorld:
 
     def __init__(self, *, num_ues: int, flows: Sequence[QoSFlowSpec],
                  origin_cell_id: int = 0, seed: int = 0,
-                 feedback_delay_ttis: int = 2, max_transmissions: int = 3):
+                 feedback_delay_ttis: int = 2, max_transmissions: int = 3,
+                 harq_processes: int = 1):
         for name, val, lower in (("num_ues", num_ues, 1),
+                                 ("harq_processes", harq_processes, 1),
                                  ("origin_cell_id", origin_cell_id, 0),
                                  ("seed", seed, 0),
                                  ("feedback_delay_ttis", feedback_delay_ttis, 1),
@@ -219,6 +257,7 @@ class Phase4PacketWorld:
         self.origin_cell_id = origin_cell_id
         self.feedback_delay_ttis = feedback_delay_ttis
         self.max_transmissions = max_transmissions
+        self.harq_processes = harq_processes
         self._seed = seed
         self.reset()
 
@@ -232,7 +271,8 @@ class Phase4PacketWorld:
         self._packets: dict[int, _Packet] = {}
         self._by_flow: dict[FlowKey, dict[int,None]] = {k: {} for k in self._specs}
         self._unsettled = {}
-        self._pending: dict[int, _PendingTB] = {}
+        # (UE, HARQ process id) -> outstanding transport block.
+        self._pending: dict[tuple[int, int], _PendingTB] = {}
         self._next_id = 0
         self._last_executed_tti = -1
         self._active_tti: int | None = None
@@ -303,7 +343,7 @@ class Phase4PacketWorld:
             self._by_flow[(p.offer.ue_index,p.offer.flow_id)].pop(p.offer.packet_id,None)
 
     def _process_due_feedback(self, tti: int):
-        for ue, proc in tuple(sorted(self._pending.items())):
+        for key, proc in tuple(sorted(self._pending.items())):
             if proc.ready_retransmit:
                 # A public NACK already arrived. The actor may skip a retry,
                 # but that must NEVER keep an expired packet unresolved forever.
@@ -315,7 +355,7 @@ class Phase4PacketWorld:
                 )
                 if expiry_now:
                     self._release(proc)
-                    del self._pending[ue]
+                    del self._pending[key]
                 continue
             if tti < proc.feedback_ready_tti:
                 continue
@@ -326,6 +366,11 @@ class Phase4PacketWorld:
                                proc.last_attempt_tti, proc.attempts, proc.manifest,
                                proc.feedback_ready_tti, proc.decoded_private)
 
+    def _pending_key(self, ue, sent_tti):
+        """Key of the UE's process whose last attempt was sent at ``sent_tti`` (one TB per UE per TTI)."""
+        return next((k for k, proc in self._pending.items()
+                     if k[0] == ue and proc.last_attempt_tti == sent_tti), None)
+
     def _check_feedback(self, event, boundary):
         if not isinstance(event, ArrivedFeedback) or type(event.ack) is not bool:
             raise ValueError("Malformed arrived feedback")
@@ -334,7 +379,8 @@ class Phase4PacketWorld:
             if known != event:
                 raise ValueError("Contradictory duplicate HARQ message")
             return False
-        proc = self._pending.get(event.ue)
+        key = self._pending_key(event.ue, event.sent_tti)
+        proc = None if key is None else self._pending[key]
         if (proc is None or proc.ready_retransmit or boundary != event.due_tti
                 or event != self._message(proc)):
             raise ValueError("Unknown, premature or inconsistent HARQ message")
@@ -343,11 +389,12 @@ class Phase4PacketWorld:
     def _apply_feedback(self, event, boundary):
         if not self._check_feedback(event, boundary):
             return
-        proc = self._pending[event.ue]
+        key = self._pending_key(event.ue, event.sent_tti)
+        proc = self._pending[key]
         if event.ack:
             self._confirm(proc, ack_tti=boundary)
             self._ack_count += 1
-            del self._pending[event.ue]
+            del self._pending[key]
         else:
             self._nack_count += 1
             self._new_nack_ues.append(event.ue)
@@ -358,7 +405,7 @@ class Phase4PacketWorld:
                 for s in proc.manifest)
             if proc.attempts >= self.max_transmissions or expired:
                 self._release(proc)
-                del self._pending[event.ue]
+                del self._pending[key]
             else:
                 proc.ready_retransmit = True
         self._seen_feedback[event.identity] = event
@@ -423,6 +470,12 @@ class Phase4PacketWorld:
         self._observation = self._build_observation(tti_index)
         return self._observation
 
+    def _sendable(self, p: _Packet) -> int:
+        """Bytes of ``p`` a new TB may take: none while one of its TBs is in flight (multi-process)."""
+        if self.harq_processes > 1 and p.reserved_end > p.confirmed_end:
+            return 0
+        return p.offer.size_bytes - p.reserved_end
+
     def _build_observation(self, tti: int) -> PublicCellObservation:
         flow_views = []
         for key, spec in self._specs.items():
@@ -433,7 +486,7 @@ class Phase4PacketWorld:
                     continue
                 packets.append(PublicPacket(
                     p.offer.packet_id, p.offer.flow_id, p.offer.size_bytes,
-                    p.confirmed_end, p.offer.size_bytes - p.reserved_end,
+                    p.confirmed_end, self._sendable(p),
                     p.reserved_end - p.confirmed_end,
                     p.offer.arrival_tti, p.offer.deadline_tti,
                     p.failed_original_tti is not None,
@@ -449,13 +502,13 @@ class Phase4PacketWorld:
             PublicHARQ(ue, proc.attempts, self.max_transmissions,
                        proc.feedback_ready_tti,
                        "retransmit" if proc.ready_retransmit else "awaiting_feedback",
-                       proc.capacity, proc.flow_plan, proc.manifest)
-            for ue, proc in sorted(self._pending.items())
+                       proc.capacity, proc.flow_plan, proc.manifest, pid, proc.last_attempt_tti)
+            for (ue, pid), proc in sorted(self._pending.items())
         )
         return PublicCellObservation(
             tti, tuple(flow_views), statuses,
             sum(f.backlog_bytes for f in flow_views), tuple(self._new_events),
-            tuple(self._new_nack_ues), tuple(self._arrived),
+            tuple(self._new_nack_ues), tuple(self._arrived), self.harq_processes,
         )
 
     def _new_manifest(self, key: FlowKey, requested: int) -> tuple[PacketRange, ...]:
@@ -465,7 +518,7 @@ class Phase4PacketWorld:
             p = self._packets[ident]
             if p.dropped or p.confirmed_end == p.offer.size_bytes:
                 continue
-            available = p.offer.size_bytes - p.reserved_end
+            available = self._sendable(p)
             take = min(available, remaining)
             if take:
                 spans.append(PacketRange(ident, p.reserved_end, p.reserved_end + take))
@@ -501,15 +554,24 @@ class Phase4PacketWorld:
             if ue not in by_ue or sum(plan.values()) > by_ue[ue].payload_capacity_bytes:
                 raise ValueError("Planned flow payload exceeds TB capacity")
         new_manifests: dict[int, tuple[PacketRange, ...]] = {}
+        retry_key: dict[int, tuple[int, int]] = {}
+        new_key: dict[int, tuple[int, int]] = {}
         for ue, tb in by_ue.items():
             plan = tuple(sorted(plans.get(ue, {}).items()))
-            proc = self._pending.get(ue)
-            if proc:
-                if not proc.ready_retransmit:
-                    raise ValueError("UE waiting for HARQ feedback")
+            mine = {k: proc for k, proc in self._pending.items() if k[0] == ue}
+            ready = [k for k, proc in mine.items() if proc.ready_retransmit]
+            if ready:
+                # A ready retransmission takes the UE's one TB this TTI (oldest NACK first).
+                key = min(ready, key=lambda k: (mine[k].last_attempt_tti, k[1]))
+                proc = mine[key]
                 if tb.payload_capacity_bytes != proc.capacity or plan != proc.flow_plan:
                     raise ValueError("Retransmission must preserve capacity and exact flow payload")
+                retry_key[ue] = key
             else:
+                free = next((k for k in range(self.harq_processes) if (ue, k) not in mine), None)
+                if free is None:
+                    raise ValueError("UE waiting for HARQ feedback")
+                new_key[ue] = (ue, free)
                 spans = tuple(span for key, amount in plan
                               for span in self._new_manifest(key, amount))
                 new_manifests[ue] = spans
@@ -529,7 +591,7 @@ class Phase4PacketWorld:
             if self._scenario_conditioner is not None:
                 success_private = self._scenario_conditioner(self.origin_cell_id, tb.ue_index, tti,
                                                            tb.tbler, success_private)
-            proc = self._pending.get(tb.ue_index)
+            proc = self._pending.get(retry_key[tb.ue_index]) if tb.ue_index in retry_key else None
             if proc:
                 proc.attempts += 1
                 proc.feedback_ready_tti = tti + self.feedback_delay_ttis
@@ -540,7 +602,7 @@ class Phase4PacketWorld:
             elif new_manifests[tb.ue_index]:
                 manifest = new_manifests[tb.ue_index]
                 original_payload += sum(s.size_bytes for s in manifest)
-                self._pending[tb.ue_index] = _PendingTB(
+                self._pending[new_key[tb.ue_index]] = _PendingTB(
                     tb.ue_index, tb.payload_capacity_bytes, manifest,
                     tuple(sorted(plans.get(tb.ue_index, {}).items())),
                     1, tti + self.feedback_delay_ttis, tti,

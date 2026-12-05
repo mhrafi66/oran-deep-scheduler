@@ -229,3 +229,27 @@ def test_realistic_preset_is_step1_plus_step1b():
     assert f == replace(RadioFidelity.step1(), csi_reuse_last_report=True, rank_adaptation='cqi_olla',
                         indoor_speed_kmh=3.0, olla_scheduler_rates=True)
     assert not RadioFidelity.step1().csi_reuse_last_report
+
+
+def test_chase_combining_adds_prior_sinr_before_bler():
+    """A retransmission's BLER uses prior attempts' SINR + this attempt's (Chase combining)."""
+    allocation, candidates, csi, true = base.setup_two_users()
+    plan = base.make_plan(allocation, candidates, csi)
+    actual = cp.decode_frozen_plan(plan, current_h_freq=true, physical_tti=1)
+    first_out = {}
+    first = cp.finalize_causal_whole_grant_links(
+        plan=plan, outcome=actual, config=base.CFG, link_blocks_factory=base.fake_blocks,
+        actual_sinr_out=first_out)
+    assert set(first_out) == {0, 1}
+    retry_out = {}
+    combined = cp.finalize_causal_whole_grant_links(
+        plan=plan, outcome=actual, config=base.CFG, link_blocks_factory=base.fake_blocks,
+        forced_mcs_by_candidate={0: first[0].mcs_index},
+        prior_actual_sinr_by_candidate={0: first_out[0]}, actual_sinr_out=retry_out)
+    assert torch.allclose(retry_out[0], 2 * first_out[0]) and torch.equal(retry_out[1], first_out[1])
+    assert combined[0].tbler < first[0].tbler            # more SINR at the same MCS -> fewer errors
+    assert combined[1].tbler == first[1].tbler
+    with pytest.raises(ValueError, match='same RE grid'):
+        cp.finalize_causal_whole_grant_links(
+            plan=plan, outcome=actual, config=base.CFG, link_blocks_factory=base.fake_blocks,
+            prior_actual_sinr_by_candidate={0: first_out[0][:, :1]})

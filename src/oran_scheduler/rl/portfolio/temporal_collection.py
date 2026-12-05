@@ -56,7 +56,8 @@ class TemporalWorld:
                                  max_queue_bytes=p.max_queue_for(u))
                      for u in users]
             packet = Phase4PacketWorld(num_ues=40,flows=flows,origin_cell_id=c,
-                         seed=cohort_seed+c,feedback_delay_ttis=p.ack_delay,max_transmissions=3)
+                         seed=cohort_seed+c,feedback_delay_ttis=p.ack_delay,max_transmissions=3,
+                         harq_processes=p.harq_processes)
             region = PDSCHDataRegion() if self.fidelity.data_re_per_prb == 156 else PDSCHDataRegion(
                 num_pdsch_symbols=13, dmrs_re_per_prb={144: 12, 132: 24}[self.fidelity.data_re_per_prb])
             grants = NRGrantAssembler(bandwidth=self.radio.geometry.bandwidth,region=region,
@@ -77,6 +78,7 @@ class TemporalWorld:
                 event_seed(cohort_seed, 'link-abstraction', cell, t) % (2**31-1)))
         if self.fidelity.olla:
             self.net.olla = OuterLoopLA(self.fidelity)
+        self.net.harq_chase_combining = self.fidelity.harq_chase_combining
         if not self.fidelity.is_legacy:
             # Same physics, one batched sum over neighbours instead of a Python
             # loop (equal to round-off; legacy keeps the loop for bitwise replay).

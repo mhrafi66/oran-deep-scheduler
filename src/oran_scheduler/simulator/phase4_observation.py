@@ -17,7 +17,9 @@ from typing import Mapping, Sequence
 
 import torch
 
-from oran_scheduler.simulator.phase4_packet_world import PublicCellObservation
+from oran_scheduler.simulator.phase4_packet_world import (
+    PublicCellObservation, harq_new_data_blocked, ue_harq,
+)
 from oran_scheduler.simulator.phase4_objective import Phase4ObjectiveLedger
 
 
@@ -177,7 +179,6 @@ class Phase4TensorBuilder:
         history = torch.zeros(self.num_ues, 8, 6)
         history_valid = torch.zeros(self.num_ues, 8, dtype=torch.bool)
         eligible = torch.zeros(self.num_ues, dtype=torch.bool)
-        pending = {x.ue_index: x for x in public.harq}
         by_ue: dict[int, list] = {x: [] for x in self.ids}
         for flow in public.flows:
             if flow.ue_index not in by_ue:
@@ -191,7 +192,7 @@ class Phase4TensorBuilder:
             packets = [p for f in flows for p in f.packets]
             packets.sort(key=lambda p: (float('inf') if p.deadline_tti is None else p.deadline_tti,
                                         p.arrival_tti, p.packet_id))
-            waiting = u in pending
+            waiting = harq_new_data_blocked(public, u)
             can_schedule = unsent > 0 and not waiting
             eligible[u] = can_schedule
             # Count *completed prior TTIs* of eligible-but-ungranted service;
@@ -233,11 +234,12 @@ class Phase4TensorBuilder:
                 min(1., float(waiting) / 16.), signed_slack,
                 ue_lambdas[u] / (1 + ue_lambdas[u]),
             ])
-            proc = pending.get(u)
+            # The HARQ process (if any) carrying each packet; one in-flight TB per packet.
+            proc_of_packet = {span.packet_id: x for x in ue_harq(public, u) for span in x.reserved_ranges}
             for j, p in enumerate(packets[:4]):
                 pk_class = ledger.class_by_flow[(u, p.flow_id)]
-                active = (proc is not None and
-                          any(span.packet_id == p.packet_id for span in proc.reserved_ranges))
+                proc = proc_of_packet.get(p.packet_id)
+                active = proc is not None
                 prefix_bytes = sum(x.eligible_unsent_bytes + x.in_flight_unconfirmed_bytes
                                    for x in packets[:j+1])
                 slack = (0 if p.deadline_tti is None else (p.deadline_tti - t) / 512)

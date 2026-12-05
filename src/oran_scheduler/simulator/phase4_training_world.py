@@ -18,6 +18,7 @@ from typing import Callable, Mapping, Sequence
 from oran_scheduler.schedulers.allocation import CellAllocation
 from oran_scheduler.simulator.phase4_packet_world import (
     Phase4PacketWorld, PublicCellObservation, PublicTTIExecution,
+    harq_free_process, harq_retry_process,
 )
 from oran_scheduler.simulator.phase4_objective import (
     Phase4ObjectiveLedger, ObjectiveIncrement, ClosedCohort, Phase4DualController,
@@ -59,6 +60,7 @@ class PublicHARQReservation:
     mcs_index: int
     num_layers: int
     payload_capacity_bytes: int
+    process_id: int = 0
 
 
 @dataclass(frozen=True)
@@ -184,14 +186,19 @@ class Phase4TrainingWorld:
             tti_index=public.tti_index, events=public.new_public_events,
             offer_lookup=offers,
         )
-        public_ues = {p.ue_index for p in public.harq}
-        self._grant_by_ue = {u: g for u, g in self._grant_by_ue.items() if u in public_ues}
-        retry = tuple(self._grant_by_ue[p.ue_index] for p in public.harq
-                      if p.state == 'retransmit' and p.ue_index in self._grant_by_ue)
+        # Grant metadata per pending (UE, HARQ process); at most one retry per UE per TTI.
+        live = {(p.ue_index, p.process_id) for p in public.harq}
+        self._grant_by_ue = {k: g for k, g in self._grant_by_ue.items() if k in live}
+        retry = []
+        for u in sorted({p.ue_index for p in public.harq}):
+            proc = harq_retry_process(public, u)
+            if proc is not None and (u, proc.process_id) in self._grant_by_ue:
+                retry.append(self._grant_by_ue[(u, proc.process_id)])
+        retry = tuple(retry)
         # A pending process without a known original physical grant cannot be
         # silently reinterpreted as a new TB.
         for p in public.harq:
-            if p.ue_index not in self._grant_by_ue:
+            if (p.ue_index, p.process_id) not in self._grant_by_ue:
                 raise RuntimeError('Missing physical grant metadata for pending HARQ process')
         radio = self.radio_provider(public) if self.radio_provider else None
         if radio is not None and retry:
@@ -271,17 +278,19 @@ class Phase4TrainingWorld:
             whole_links=links,
         )
         sized = self.grants.size(planned)
-        new_grants: dict[int, PublicHARQReservation] = {}
-        by_ue = {p.ue_index: p for p in self._public.packets.harq}
+        new_grants: dict[tuple[int, int], PublicHARQReservation] = {}
+        public = self._public.packets
+        retrying = set()
         for sized_grant in sized:
             p = sized_grant.plan
             if p.ue_index >= 40 or not bool(self._public.tensors.ue_valid[p.ue_index]):
                 raise ValueError('Scheduled UE is not in the stable admitted pool')
-            if p.ue_index in by_ue:
-                process = by_ue[p.ue_index]
-                if process.state != 'retransmit':
-                    raise ValueError('Cannot schedule UE awaiting feedback')
-                previous = self._grant_by_ue[p.ue_index]
+            process = harq_retry_process(public, p.ue_index)
+            if process is None and harq_free_process(public, p.ue_index) is None:
+                raise ValueError('Cannot schedule UE awaiting feedback')
+            if process is not None:
+                retrying.add(p.ue_index)
+                previous = self._grant_by_ue[(p.ue_index, process.process_id)]
                 if (p.assigned_rbgs != previous.rbgs or p.num_layers != previous.num_layers
                         or p.mcs_index != previous.mcs_index
                         or sized_grant.payload_capacity_bytes != previous.payload_capacity_bytes):
@@ -289,16 +298,17 @@ class Phase4TrainingWorld:
             else:
                 if not bool(self._public.tensors.eligible[p.ue_index]):
                     raise ValueError('New TB for UE without eligible unsent bytes')
-                new_grants[p.ue_index] = PublicHARQReservation(
+                pid = harq_free_process(public, p.ue_index)
+                new_grants[(p.ue_index, pid)] = PublicHARQReservation(
                     p.ue_index, p.assigned_rbgs, p.mcs_index,
-                    p.num_layers, sized_grant.payload_capacity_bytes,
+                    p.num_layers, sized_grant.payload_capacity_bytes, pid,
                 )
         retry_rbgs = set()
         for reservation in self._public.retry_reservations:
             if reservation.ue_index in [s.plan.ue_index for s in sized]:
                 retry_rbgs.update(reservation.rbgs)
         for sized_grant in sized:
-            if (sized_grant.plan.ue_index not in by_ue
+            if (sized_grant.plan.ue_index not in retrying
                     and retry_rbgs.intersection(sized_grant.plan.assigned_rbgs)):
                 raise ValueError('New data cannot share a retransmission RBG')
         if decision.planned_flow_bytes is None:

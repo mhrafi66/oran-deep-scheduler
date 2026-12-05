@@ -127,6 +127,10 @@ class RadioFidelity:
         transmitted, instead of the raw reported CQI. The raw CQI is several
         dB optimistic until OLLA corrects it, so without this PF gives a UE
         too few RBGs for its queue and the rest of the packet waits.
+    harq_chase_combining:
+        A HARQ retransmission is decoded with the sum of the actual SINRs of
+        all its attempts (Chase combining; same RBGs, rank and MCS), instead
+        of as an independent new attempt.
     """
 
     interference_aware_csi: bool = False
@@ -152,6 +156,7 @@ class RadioFidelity:
     rank_adaptation: str = 'shannon'
     indoor_speed_kmh: float = -1.0
     olla_scheduler_rates: bool = False
+    harq_chase_combining: bool = False
 
     def __post_init__(self):
         for name in ('olla_step_db', 'olla_offset_limit_db', 'gnb_power_dbm', 'noise_temperature_k'):

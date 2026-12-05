@@ -26,6 +26,7 @@ Environment switches:
 * ``CHANNEL_BATCHING``: ``ue`` (bit-exact per-UE draws, default) or ``cell`` (fast batched).
 * ``TRAFFIC``: ``legacy`` (default), ``nokia_train`` or ``qos_mix`` (see ``phase4_temporal_protocol``).
   Non-legacy profiles default to DEADLINE=512 (the longest best-effort budget).
+* ``HARQ_PROCESSES=N``: HARQ processes per UE (default 1 = stop and wait; NR uses 8).
 * ``WARMUP=N``: count statistics (on-time bytes, per-UE throughput, link summary) only from TTI N on.
 * ``DRAIN=N``: TTIs to run after the last arrival (default: until every deadline has passed).
 
@@ -70,6 +71,7 @@ ORACLE = os.environ.get('ORACLE_LA') == '1'
 TRAFFIC = os.environ.get('TRAFFIC', 'legacy')
 DEADLINE = int(os.environ.get('DEADLINE', '8' if TRAFFIC == 'legacy' else '512'))
 WARMUP = int(os.environ.get('WARMUP', '0'))
+HARQ_PROCESSES = int(os.environ.get('HARQ_PROCESSES', '1'))
 INJECTION = int(os.environ.get('INJECTION', '6'))
 # Which random drop (UE layout + traffic) to run; parallel processes with
 # different DROP values together cover several drops.
@@ -97,7 +99,8 @@ cohorts = int(sys.argv[3]) if len(sys.argv) > 3 else 1
 protocol = TemporalProtocol(active_cells=cells, users=USERS, prbs=18, injection=INJECTION, deadline=DEADLINE, ack_delay=2,
                             report_age=REPORT_AGE, report_period=REPORT_PERIOD, missing=.05,
                             nmse_db=NMSE_DB, speed_kmh=SPEED_KMH,
-                            packet_bytes=128, arrival_probability=.35, traffic=TRAFFIC)
+                            packet_bytes=128, arrival_probability=.35, traffic=TRAFFIC,
+                            harq_processes=HARQ_PROCESSES)
 DRAIN = int(os.environ.get('DRAIN', str(protocol.total - protocol.injection)))
 RUN_TTIS = min(protocol.total, protocol.injection + DRAIN)
 if not 0 <= WARMUP < RUN_TTIS:
@@ -244,7 +247,7 @@ summary = dict(
     power_per_subcarrier_w=world.radio.power, noise_per_subcarrier_w=world.radio.noise,
 )
 summary['by_10tti'] = link_windows(measured_rows)
-summary.update(traffic=TRAFFIC, warmup_ttis=WARMUP, run_ttis=RUN_TTIS, injection_ttis=protocol.injection)
+summary.update(harq_processes=HARQ_PROCESSES, traffic=TRAFFIC, warmup_ttis=WARMUP, run_ttis=RUN_TTIS, injection_ttis=protocol.injection)
 if TRAFFIC != 'legacy':
     # Best-effort flows (class 2) "fail" mostly by queue overflow of full-buffer chunks, which says nothing
     # about deadlines. On-time statistics for these profiles use the deadline classes only.

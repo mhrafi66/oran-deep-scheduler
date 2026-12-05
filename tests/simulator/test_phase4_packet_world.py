@@ -290,3 +290,80 @@ def test_randomized_accounting_across_packets_flows_and_retries():
         assert totals['offered_original_bytes'] == sum(r.offer.size_bytes for r in rows)
         assert (totals['timely_original_bytes'] + totals['failed_original_bytes']
                 + totals['unresolved_original_bytes']) == totals['offered_original_bytes']
+
+
+# --- multiple HARQ processes (step 2) ---
+
+from oran_scheduler.simulator.phase4_packet_world import (  # noqa: E402
+    harq_free_process, harq_new_data_blocked, harq_retry_process,
+)
+
+
+def build_multi(processes, *, delay=2):
+    return Phase4PacketWorld(
+        num_ues=1, origin_cell_id=7, seed=11,
+        flows=[QoSFlowSpec(0, 'f', 1, 10, pdb_ttis=50)],
+        feedback_delay_ttis=delay, max_transmissions=3, harq_processes=processes)
+
+
+def send(w, amount, tbler, cap=64):
+    w.execute_tti(transport_blocks=(DownlinkTB(0, cap, tbler),), planned_flow_bytes={(0, 'f'): amount})
+
+
+def two_packets():
+    return (FlowPacketArrival(0, 'f', 40), FlowPacketArrival(0, 'f', 40))
+
+
+def test_stop_and_wait_blocks_new_data_until_feedback():
+    w = build_multi(1)
+    w.begin_tti(tti_index=0, arrivals=two_packets())
+    send(w, 40, 0.)
+    obs = w.begin_tti(tti_index=1)
+    assert harq_new_data_blocked(obs, 0) and harq_free_process(obs, 0) is None
+    with pytest.raises(ValueError):
+        send(w, 40, 0.)
+
+
+def test_second_process_serves_another_packet_while_first_awaits_feedback():
+    w = build_multi(3)
+    obs = w.begin_tti(tti_index=0, arrivals=two_packets())
+    assert obs.harq_processes == 3
+    send(w, 40, 0.)
+    obs = w.begin_tti(tti_index=1)
+    assert not harq_new_data_blocked(obs, 0) and harq_free_process(obs, 0) == 1
+    # The packet in flight offers no bytes to a new TB; the other packet offers all 40.
+    assert sorted(p.eligible_unsent_bytes for p in obs.flows[0].packets) == [0, 40]
+    send(w, 40, 0.)
+    obs = w.begin_tti(tti_index=2)
+    assert [p.process_id for p in obs.harq] == [1]           # process 0 was ACKed at t=2
+    assert sum(e.kind == 'timely_completed' for e in obs.new_public_events) == 1
+
+
+def test_out_of_order_ack_and_retry_priority():
+    w = build_multi(2)
+    w.begin_tti(tti_index=0, arrivals=two_packets())
+    send(w, 40, 1.)                      # process 0: will NACK
+    w.begin_tti(tti_index=1)
+    send(w, 40, 0.)                      # process 1: will ACK
+    obs = w.begin_tti(tti_index=2)       # NACK of process 0 arrives
+    retry = harq_retry_process(obs, 0)
+    assert retry is not None and retry.process_id == 0 and harq_new_data_blocked(obs, 0)
+    with pytest.raises(ValueError):      # the UE's one TB this TTI must be the retransmission
+        send(w, 40, 0., cap=80)
+    send(w, 40, 0.)                      # retransmission, same capacity and payload
+    obs = w.begin_tti(tti_index=3)       # ACK of process 1 arrives before process 0's retry ACK
+    done = [e.packet_id for e in obs.new_public_events if e.kind == 'timely_completed']
+    assert done == [1]
+    w.execute_tti(transport_blocks=(), planned_flow_bytes={})
+    obs = w.begin_tti(tti_index=4)
+    assert [e.packet_id for e in obs.new_public_events if e.kind == 'timely_completed'] == [0]
+    assert obs.harq == ()
+
+
+def test_single_process_observation_is_unchanged_by_multi_process_code():
+    # With one process a packet in flight still reports its remaining bytes as eligible (legacy features).
+    w = build_multi(1)
+    w.begin_tti(tti_index=0, arrivals=(FlowPacketArrival(0, 'f', 100),))
+    send(w, 40, 0.)
+    obs = w.begin_tti(tti_index=1)
+    assert obs.flows[0].packets[0].eligible_unsent_bytes == 60
