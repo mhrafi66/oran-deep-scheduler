@@ -107,8 +107,8 @@ class TemporalRadio:
         if channel_batching not in ('ue', 'cell'):
             raise ValueError("channel_batching must be 'ue' or 'cell'")
         self.channel_batching = channel_batching
-        if self.fidelity.mobility_update_m > 0 and (channel_batching != 'ue' or not persistent_channels):
-            raise ValueError('UE mobility needs per-UE persistent channels')
+        if self.fidelity.mobility_update_m > 0 and channel_batching == 'ue' and not persistent_channels:
+            raise ValueError('UE mobility needs persistent channels')
         # TTI at which each slot's channel model was last moved (mobility).
         self._moved_at = {}
         # UEs per batched Sionna call (a divisor of users per cell). 20 keeps
@@ -251,6 +251,8 @@ class TemporalRadio:
         """One batched draw for pool batch ``group`` at TTI ``t``."""
         with isolated_channel_rng(self.device):
             model, state = self._cell_model(group)
+            if self.fidelity.mobility_update_m > 0:
+                model, state = self._move_group(group, t)
             restore_rng(state)
             coeff, delay = model(1, 2, 2000./max(t,1))[:2]
         return coeff[..., int(t>0):int(t>0)+1], delay
@@ -266,6 +268,30 @@ class TemporalRadio:
             ues = torch.arange(group*self.batch_ues, (group+1)*self.batch_ues, device=self.device)
             attach_topology_to_channel(model, subset_topology_ues(topology=self.top, global_ue_indices=ues))
             entry = self._cell_models[group] = (model, capture_rng())
+        return entry
+
+    def _move_group(self, group, t):
+        """Move a batch's channel model to the UEs' positions at TTI ``t`` (cell batching).
+
+        Same rule as ``_move_ue``, for the whole batch at once: when its fastest
+        UE has travelled ``mobility_update_m`` since the last update, every UE
+        of the batch is re-attached at its current position with the batch's
+        own seed (random large-scale parameters kept, geometry updated).
+        Must be called inside ``isolated_channel_rng``.
+        """
+        entry = self._cell_models[group]
+        key = ('group', group)
+        last = self._moved_at.get(key, 0)
+        ues = torch.arange(group*self.batch_ues, (group+1)*self.batch_ues, device=self.device)
+        speed = float(self.top.ut_velocities[0, ues, :2].norm(dim=-1).max())
+        if speed * (t - last) * TTI_SECONDS < self.fidelity.mobility_update_m:
+            return entry
+        model = entry[0]
+        cell, part = divmod(group * self.batch_ues, self.pool_per_sector)
+        set_channel_seed(event_seed(self.seed,'uma-cell',cell,part) % (2**31-1))
+        attach_topology_to_channel(model, topology_at(self.top, t * TTI_SECONDS, ues))
+        entry = self._cell_models[group] = (model, capture_rng())
+        self._moved_at[key] = t
         return entry
 
     def _attach_ue(self, model, u):

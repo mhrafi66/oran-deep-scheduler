@@ -54,3 +54,19 @@ def test_moving_channel_is_unchanged_until_first_move_then_continuous():
     assert moving._moved_at[0] == 2500 and not torch.equal(a, b)
     pa, pb = a.abs().square().sum(), b.abs().square().sum()
     assert 0.25 < float(pb / pa) < 4.0           # same shadowing; only ~10 m of geometry changed
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='needs CUDA + Sionna')
+def test_cell_batched_channels_move_by_batch():
+    from oran_scheduler.simulator.phase4_temporal_protocol import TemporalProtocol
+    from oran_scheduler.simulator.phase4_temporal_radio import TemporalRadio
+    from oran_scheduler.simulator.phase4_radio_fidelity import RadioFidelity
+    protocol = TemporalProtocol(active_cells=2, users=2, injection=4000, speed_kmh=30.)
+    static = TemporalRadio(protocol, 27111901, 'cuda:0', channel_batching='cell')
+    moving = TemporalRadio(protocol, 27111901, 'cuda:0', channel_batching='cell',
+                           fidelity=RadioFidelity(mobility_update_m=10.0))
+    assert torch.equal(static._cir(0, 100)[0], moving._cir(0, 100)[0])
+    a, b = static._cir(1, 2500)[0], moving._cir(1, 2500)[0]
+    group = moving.ue_identity[1] // moving.batch_ues
+    assert moving._moved_at[('group', group)] == 2500 and not torch.equal(a, b)
+    assert 0.25 < float(b.abs().square().sum() / a.abs().square().sum()) < 4.0

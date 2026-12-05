@@ -25,7 +25,7 @@ Batch file: JSON list of objects ``{"name": ..., "env": {...}, "args": [...]}``.
 
 Usage::
 
-    python run_parallel.py batch.json out_dir [--gb-per-run 5] [--max-runs N] [--mps auto|on|off]
+    python run_parallel.py batch.json out_dir [--gb-per-run 7] [--max-runs N] [--mps auto|on|off]
 """
 import argparse
 import getpass
@@ -88,7 +88,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('batch')
     ap.add_argument('out_dir')
-    ap.add_argument('--gb-per-run', type=float, default=5.0, help='GPU memory budget per run')
+    ap.add_argument('--gb-per-run', type=float, default=7.0,
+                    help='GPU memory budget per run (a 21-cell x 20-UE run peaks near 6.7 GB)')
     ap.add_argument('--max-runs', type=int, default=0, help='upper bound on concurrent runs (0 = node limit)')
     ap.add_argument('--mps', choices=('auto', 'on', 'off'), default='auto',
                     help='NVIDIA MPS for runs sharing the GPU (auto = when more than one run at a time)')
