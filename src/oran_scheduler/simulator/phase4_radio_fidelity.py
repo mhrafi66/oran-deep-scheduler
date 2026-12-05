@@ -131,6 +131,12 @@ class RadioFidelity:
         A HARQ retransmission is decoded with the sum of the actual SINRs of
         all its attempts (Chase combining; same RBGs, rank and MCS), instead
         of as an independent new attempt.
+    mobility_update_m:
+        UEs move at their drop velocity (``phase4_mobility``). A UE's channel
+        model is moved to its current position each time it has travelled
+        this many metres since the last update (0 = UEs stay where they were
+        dropped; velocity then only causes Doppler). 0.5 m refreshes a
+        30 km/h UE every 60 ms and a 3 km/h UE every 600 ms.
     """
 
     interference_aware_csi: bool = False
@@ -157,6 +163,7 @@ class RadioFidelity:
     indoor_speed_kmh: float = -1.0
     olla_scheduler_rates: bool = False
     harq_chase_combining: bool = False
+    mobility_update_m: float = 0.0
 
     def __post_init__(self):
         for name in ('olla_step_db', 'olla_offset_limit_db', 'gnb_power_dbm', 'noise_temperature_k'):
@@ -180,6 +187,8 @@ class RadioFidelity:
             raise ValueError('carrier_prbs must be a positive integer')
         if self.rank_adaptation not in ('shannon', 'cqi_olla', 'rank1'):
             raise ValueError("rank_adaptation must be 'shannon', 'cqi_olla' or 'rank1'")
+        if not isfinite(self.mobility_update_m) or self.mobility_update_m < 0:
+            raise ValueError('mobility_update_m must be a finite nonnegative distance')
         if not isfinite(self.indoor_speed_kmh) or self.indoor_speed_kmh > 150:
             raise ValueError('indoor_speed_kmh must be finite and at most 150 (negative = off)')
 

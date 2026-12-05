@@ -40,6 +40,7 @@ from .phase4_frequency_geometry import Phase4FrequencyGeometry
 from .service_aware_nr_grants import NRBandwidthPart
 from .phase6_r_report_adapter import svd_report_to_radio
 from .phase4_radio_fidelity import RadioFidelity, quantize_to_cqi_table, cqi_rank_selection
+from .phase4_mobility import TTI_SECONDS, displacement_m, topology_at
 
 
 class ChannelSlice:
@@ -106,6 +107,10 @@ class TemporalRadio:
         if channel_batching not in ('ue', 'cell'):
             raise ValueError("channel_batching must be 'ue' or 'cell'")
         self.channel_batching = channel_batching
+        if self.fidelity.mobility_update_m > 0 and (channel_batching != 'ue' or not persistent_channels):
+            raise ValueError('UE mobility needs per-UE persistent channels')
+        # TTI at which each slot's channel model was last moved (mobility).
+        self._moved_at = {}
         # UEs per batched Sionna call (a divisor of users per cell). 20 keeps
         # the peak GPU memory near 6 GB so several worlds fit on one GPU.
         # Batches are cut from each sector's drop (its association pool when
@@ -191,6 +196,8 @@ class TemporalRadio:
         with isolated_channel_rng(self.device):
             if self.persistent_channels and not dense:
                 model, state = self._ue_model(u)
+                if self.fidelity.mobility_update_m > 0:
+                    model, state = self._move_ue(u, t)
                 restore_rng(state)
             else:
                 model = rt.channel_model
@@ -338,6 +345,26 @@ class TemporalRadio:
             model = create_uma_channel_model(self.cfg, rt.bs_array, rt.ut_array)
             self._attach_ue(model, u)
             entry = self._ue_models[u] = (model, capture_rng())
+        return entry
+
+    def _move_ue(self, u, t):
+        """Move slot ``u``'s channel model to its position at TTI ``t`` if it has travelled far enough.
+
+        Re-attaching with the UE's own seed replays the same random draws, so the
+        UE keeps its shadowing, spreads and LOS draw; only geometry changes.
+        Must be called inside ``isolated_channel_rng``.
+        """
+        entry = self._ue_models[u]
+        ident = self.ue_identity[u]
+        last = self._moved_at.get(u, 0)
+        if displacement_m(self.top, ident, (t - last) * TTI_SECONDS) < self.fidelity.mobility_update_m:
+            return entry
+        model = entry[0]
+        set_channel_seed(event_seed(self.seed, 'uma', ident) % (2**31-1))
+        ues = torch.tensor([ident], device=self.device)
+        attach_topology_to_channel(model, topology_at(self.top, t * TTI_SECONDS, ues))
+        entry = self._ue_models[u] = (model, capture_rng())
+        self._moved_at[u] = t
         return entry
 
     def frequency(self, u, t, frequencies, serving=None):
