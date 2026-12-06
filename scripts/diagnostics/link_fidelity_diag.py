@@ -21,6 +21,7 @@ Environment switches:
 * ``REPORT_AGE``, ``REPORT_PERIOD``, ``NMSE_DB``, ``SPEED_KMH``: CSI protocol overrides
   (defaults 2, 2, -20, 30 as in Campaign21).
 * ``PF_BUFFER_AWARE=1``: PF gives a UE only the RBGs its queue needs.
+* ``SCHEDULER``: ``PF`` (default), ``MU_BASELINE``, ``MU_PF_GREEDY`` or ``LDS1`` (needs ``LDS_CHECKPOINT``).
 * ``USERS``: UEs per cell (default 40; Nokia trains with 20 and evaluates with 10).
 * ``CACHE_TTIS``: TTIs of all-UE channels kept in GPU memory (default ``auto``: sized from free memory).
 * ``CHANNEL_BATCHING``: ``ue`` (bit-exact per-UE draws, default) or ``cell`` (fast batched).
@@ -48,25 +49,7 @@ from oran_scheduler.rl.portfolio.temporal_collection import TemporalWorld
 import os
 from dataclasses import replace as _replace
 import oran_scheduler.simulator.phase4_joint_world as JW
-from oran_scheduler.simulator.phase4_radio_fidelity import RadioFidelity
-
-
-def parse_fidelity(text):
-    if text in ('', 'legacy'):
-        return RadioFidelity.legacy()
-    items = text.split(',')
-    base = RadioFidelity()
-    if items[0] in ('realistic', 'system_level'):   # "preset,field=value,..." = preset plus overrides
-        base, items = getattr(RadioFidelity, items[0])(), items[1:]
-    fields = dict(base.__dict__)
-    for item in items:
-        name, _, value = item.partition('=')
-        default = getattr(RadioFidelity(), name)
-        if isinstance(default, bool):    # "flag" or "flag=1" turns it on, "flag=0" off
-            fields[name] = value.lower() not in ('0', 'false', 'off')
-        else:
-            fields[name] = value if isinstance(default, str) else type(default)(value)
-    return RadioFidelity(**fields)
+from oran_scheduler.simulator.phase4_radio_fidelity import RadioFidelity, parse_fidelity
 
 
 FIDELITY = parse_fidelity(os.environ.get('FIDELITY', 'legacy'))
@@ -88,8 +71,18 @@ CHANNEL_BATCHING = os.environ.get('CHANNEL_BATCHING', 'ue')
 # Baseline scheduler: PF (single-user), MU_BASELINE or MU_PF_GREEDY (the anchor paper's MU-MIMO comparators).
 SCHEDULER = os.environ.get('SCHEDULER', 'PF')
 MU_MAX_UES = int(os.environ.get('MU_MAX_UES', '4'))
-if SCHEDULER not in ('PF', 'MU_BASELINE', 'MU_PF_GREEDY'):
+if SCHEDULER not in ('PF', 'MU_BASELINE', 'MU_PF_GREEDY', 'LDS1'):
     raise ValueError(f'Unknown SCHEDULER {SCHEDULER!r}')
+# LDS1: a trained 1LDS actor (scripts/train_1lds_ppo.py checkpoint), run greedily as in the paper.
+LDS_CHECKPOINT = os.environ.get('LDS_CHECKPOINT', '')
+POLICY = None
+if SCHEDULER == 'LDS1':
+    from oran_scheduler.rl.ppo_actor import OneLDSPPOActor, OneLDSPPOActorConfig
+    from oran_scheduler.schedulers.one_lds_temporal import OneLDSPolicy
+    _actor = OneLDSPPOActor(OneLDSPPOActorConfig()).to('cuda:0')
+    _actor.load_state_dict(torch.load(LDS_CHECKPOINT, map_location='cuda:0')['actor'])
+    _actor.eval()
+    POLICY = OneLDSPolicy(_actor, greedy=True)
 USERS = int(os.environ.get('USERS', '40'))
 PF_BUFFER_AWARE = os.environ.get('PF_BUFFER_AWARE') == '1'
 CACHE_TTIS = os.environ.get('CACHE_TTIS', 'auto')
@@ -221,7 +214,7 @@ for k in range(cohorts):
         rates_seen.append(world.radio.rates.flatten().cpu())
         if world.radio.interference is not None and t % protocol.report_period == 0:
             i_seen.append((world.radio.interference / world.radio.noise).flatten().cpu())
-        tr, _, _ = world.policy_step(SCHEDULER, None, greedy=True, record=False)
+        tr, _, _ = world.policy_step(SCHEDULER, POLICY, greedy=True, record=False)
         if t % 10 == 9:
             save_partial(k, t)
         if t < WARMUP:
@@ -296,7 +289,7 @@ summary = dict(
     power_per_subcarrier_w=world.radio.power, noise_per_subcarrier_w=world.radio.noise,
 )
 summary['by_10tti'] = link_windows(measured_rows)
-summary.update(scheduler=SCHEDULER, mu_max_ues=MU_MAX_UES, harq_processes=HARQ_PROCESSES, traffic=TRAFFIC, warmup_ttis=WARMUP, run_ttis=RUN_TTIS, injection_ttis=protocol.injection)
+summary.update(scheduler=SCHEDULER, lds_checkpoint=LDS_CHECKPOINT, mu_max_ues=MU_MAX_UES, harq_processes=HARQ_PROCESSES, traffic=TRAFFIC, warmup_ttis=WARMUP, run_ttis=RUN_TTIS, injection_ttis=protocol.injection)
 if TRAFFIC != 'legacy':
     # Best-effort flows (class 2) "fail" mostly by queue overflow of full-buffer chunks, which says nothing
     # about deadlines. On-time statistics for these profiles use the deadline classes only.

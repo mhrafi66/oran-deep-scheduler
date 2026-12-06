@@ -11,6 +11,8 @@ from oran_scheduler.simulator.phase4_coupled_phy import BackgroundCell, SilentCe
 from oran_scheduler.simulator.phase4_joint_world import Phase4JointWorld,LocalCell
 from oran_scheduler.simulator.phase4_packet_world import Phase4PacketWorld, HandoverTransfer, harq_new_data_blocked
 from oran_scheduler.schedulers.reported_mu_sds import reported_sds, score_reported_sets
+from oran_scheduler.schedulers.one_lds_temporal import (NUM_CANDIDATES, SE_MAX_BITS_PER_RE, one_lds_schedule,
+                                                        precoder_cross_correlation, static_candidate_features)
 from oran_scheduler.simulator.phase4_handover import A3Trigger, TTI_MS
 from oran_scheduler.simulator.service_aware_traffic import FlowPacketArrival
 from oran_scheduler.simulator.phase4_training_world import Phase4CohortConfig,Phase4TrainingWorld
@@ -284,6 +286,102 @@ class TemporalWorld:
                             average={u: max(hist.floor, hist.averages[u]) for u in local},
                             need_bits=need, score=score, max_ues=self.mu_max_ues)
 
+    def _lds_allocations(self, policy):
+        """1LDS for every active cell at once: {cell: (shortlist, [8, 18] local-UE matrix)}.
+
+        Same pipeline position as the MU comparators: the PF shortlist (retries first), HARQ
+        retransmissions on their reserved RBGs, then the 1LDS layer loop (``one_lds_schedule``) on the
+        other RBGs, with ``mu_max_ues`` layers. Estimates use the transmit report only. ``policy`` is a
+        ``OneLDSPolicy``; its ``last`` attribute receives the layer records and each cell's geometric
+        mean PF average (bytes/TTI, for the PPO reward).
+        """
+        from oran_scheduler.simulator.phase6_r_phy_bridge import shortlist_with_required_retries
+        r, dev, k_n = self.radio, self.device, NUM_CANDIDATES
+        report = self.transmit_report()
+        rank_all = report.recommended_rank[0]
+        snap, eff = report.csi_snapshot[0], report.effective_channels[0]
+        backoff = torch.as_tensor(self.olla_backoff(), dtype=torch.float32, device=dev)
+        data_re = torch.tensor([(b - a) * self.fidelity.data_re_per_prb / 12 for a, b in r.geometry.sc_spans],
+                               device=dev)
+        n_cells = self.p.active_cells
+        phys = torch.full((n_cells, k_n), -1, dtype=torch.long, device=dev)
+        ok = torch.zeros(n_cells, k_n, dtype=torch.bool, device=dev)
+        edge = torch.zeros(n_cells, k_n, 18, dtype=torch.bool, device=dev)
+        reserved = torch.zeros(n_cells, 18, dtype=torch.bool, device=dev)
+        need = torch.full((n_cells, k_n), float('inf'), device=dev)
+        unsent_bits = torch.zeros(n_cells, k_n, device=dev)
+        avg = torch.ones(n_cells, k_n, device=dev)
+        rates_k = torch.zeros(n_cells, k_n, 18, device=dev)
+        geomean = torch.ones(n_cells, device=dev)
+        lists, retry_mats = [], []
+        for c in range(n_cells):
+            state, rates, ids = self.policy_inputs(c)
+            mapping = self.net.cells[c].global_ue_by_local
+            hist = self.pf[c]
+            shortlist = list(shortlist_with_required_retries(state, ids))
+            if len(shortlist) > k_n:
+                raise RuntimeError('PF shortlist longer than the 1LDS candidate slots')
+            public = state.packets
+            retry_mat = reported_su_pf_allocation(
+                public=public, eligible=torch.zeros(self.slots, dtype=torch.bool, device=dev),
+                reported_scores=rates, history=hist, retry_reservations=state.retry_reservations)
+            reserved[c] = (retry_mat >= 0).any(0)
+            retry = {int(res.ue_index) for res in state.retry_reservations}
+            if getattr(public, 'harq_processes', 1) == 1:      # same rule as the SU-PF
+                blocked = {int(h.ue_index) for h in public.harq}
+            else:
+                blocked = {int(h.ue_index) for h in public.harq if harq_new_data_blocked(public, int(h.ue_index))}
+            unsent = {u: 0 for u in shortlist}
+            for flow in public.flows:
+                if flow.ue_index in unsent:
+                    unsent[flow.ue_index] += int(flow.eligible_unsent_bytes)
+            n = len(shortlist)
+            if n:
+                sl = torch.tensor(shortlist, device=dev)
+                phys[c, :n] = torch.tensor([mapping[u] for u in shortlist], device=dev)
+                ok[c, :n] = torch.tensor([bool(state.tensors.eligible[u]) and u not in retry and u not in blocked
+                                          for u in shortlist], device=dev)
+                edge[c, :n] = state.tensors.edge_valid[sl.cpu()].to(dev)
+                bits = torch.tensor([8.0 * unsent[u] for u in shortlist], device=dev)
+                unsent_bits[c, :n] = bits
+                if self.pf_buffer_aware:
+                    need[c, :n] = bits * 1.25                # same headroom as the SU-PF
+                avg[c, :n] = torch.tensor([max(hist.floor, hist.averages[u]) for u in shortlist], device=dev)
+                rates_k[c, :n] = rates[sl]
+            current = [max(hist.floor, hist.averages[u]) for u in mapping]
+            if current:
+                geomean[c] = torch.tensor(current, dtype=torch.float64).log().mean().exp().item()
+            lists.append(shortlist)
+            retry_mats.append(retry_mat)
+        valid = phys >= 0
+        rank_k = torch.where(valid, rank_all[phys.clamp_min(0)].long(), 0)
+        kappa = precoder_cross_correlation(eff[phys.clamp_min(0)], rank_k)
+        static, subband = static_candidate_features(
+            average=avg, rank=rank_k, unsent_bits=unsent_bits, rates=rates_k, valid=valid,
+            buffer_norm_bits=policy.buffer_norm_bits or float(data_re.sum()) * SE_MAX_BITS_PER_RE)
+
+        def score(ues, cells, rbgs):
+            physical = torch.where(ues >= 0, phys[cells[:, None], ues.clamp_min(0)], -1)
+            return score_reported_sets(snapshot=snap, effective=eff, rank=rank_all, interference=r.interference,
+                                       backoff_db=backoff, power=r.power, noise=r.noise, data_re=data_re,
+                                       ues=physical, rbgs=rbgs)
+
+        result = one_lds_schedule(static=static, subband=subband, kappa=kappa, valid=valid, candidate_ok=ok,
+                                  edge_ok=edge, reserved=reserved, need_bits=need, average=avg, score=score,
+                                  policy=policy.act, layers=self.mu_max_ues, with_expert=policy.with_expert)
+        policy.last = dict(result=result, geomean_bytes_per_tti=geomean, valid=valid)
+        out = {}
+        for c in range(n_cells):
+            matrix = retry_mats[c].clone()
+            if lists[c]:
+                sl = torch.tensor(lists[c], device=dev)
+                mem = result.members[c]                                            # [18, layers]
+                local = torch.where(mem >= 0, sl[mem.clamp_min(0)], -1)
+                free = ~reserved[c]
+                matrix[:local.shape[1], free] = local[free].T
+            out[c] = (tuple(lists[c]), matrix)
+        return out
+
     def _gnb_view(self):
         r, olla = self.radio, self.net.olla
         rank_on = self.fidelity.rank_adaptation == 'cqi_olla'
@@ -320,6 +418,7 @@ class TemporalWorld:
         r = self.radio
         t = self.net.states[0].tti_index
         decisions,txs,counts,records = {},{},{},{}
+        lds = self._lds_allocations(actor) if arch == 'LDS1' else None
         for c in range(21):
             matrix = torch.full((8,18),-1,device=self.device,dtype=torch.long)
             dec = DownlinkSchedulingDecision(CellAllocation(matrix),(),None)
@@ -328,19 +427,22 @@ class TemporalWorld:
             if c < self.p.active_cells:
                 state,rates,ids = self.policy_inputs(c)
                 mapping = self.net.cells[c].global_ue_by_local
-                if arch in ('PF','MU_BASELINE','MU_PF_GREEDY'):
-                    from oran_scheduler.simulator.phase6_r_phy_bridge import shortlist_with_required_retries
-                    shortlist=shortlist_with_required_retries(state,ids)
-                    allowed=torch.zeros(self.slots,dtype=torch.bool,device=self.device)
-                    if shortlist:allowed[list(shortlist)]=True
-                    matrix = reported_su_pf_allocation(public=state.packets,
-                       eligible=allowed & state.tensors.eligible[:self.slots].to(self.device),
-                       reported_scores=rates,history=self.pf[c],retry_reservations=state.retry_reservations,
-                       **({'data_re_per_rbg': rates.new_tensor([(b-a)*self.fidelity.data_re_per_prb/12
-                                                                 for a,b in r.geometry.sc_spans])}
-                          if self.pf_buffer_aware else {}))
-                    if arch != 'PF':
-                        matrix = self._mu_sds(arch, c, state, rates, shortlist, matrix)
+                if arch in ('PF','MU_BASELINE','MU_PF_GREEDY','LDS1'):
+                    if arch == 'LDS1':
+                        shortlist, matrix = lds[c]
+                    else:
+                        from oran_scheduler.simulator.phase6_r_phy_bridge import shortlist_with_required_retries
+                        shortlist=shortlist_with_required_retries(state,ids)
+                        allowed=torch.zeros(self.slots,dtype=torch.bool,device=self.device)
+                        if shortlist:allowed[list(shortlist)]=True
+                        matrix = reported_su_pf_allocation(public=state.packets,
+                           eligible=allowed & state.tensors.eligible[:self.slots].to(self.device),
+                           reported_scores=rates,history=self.pf[c],retry_reservations=state.retry_reservations,
+                           **({'data_re_per_rbg': rates.new_tensor([(b-a)*self.fidelity.data_re_per_prb/12
+                                                                     for a,b in r.geometry.sc_spans])}
+                              if self.pf_buffer_aware else {}))
+                        if arch in ('MU_BASELINE','MU_PF_GREEDY'):
+                            matrix = self._mu_sds(arch, c, state, rates, shortlist, matrix)
                     physical_matrix=matrix
                     positions=torch.full((self.slots+1,),-1,dtype=torch.long,device=self.device)
                     for j,u in enumerate(shortlist):positions[u]=j

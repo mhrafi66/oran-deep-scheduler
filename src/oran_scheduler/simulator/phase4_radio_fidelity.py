@@ -284,6 +284,30 @@ class RadioFidelity:
         return thermal * 10 ** (self.noise_figure_db / 10)
 
 
+def parse_fidelity(text: str) -> RadioFidelity:
+    """RadioFidelity from a command-line spec, as the run scripts' ``FIDELITY`` variable gives it.
+
+    ``''`` or ``legacy``: the legacy behaviour. ``realistic`` / ``system_level``: that preset. Then an
+    optional comma list of field overrides, e.g. ``system_level,handover=0`` or
+    ``full_carrier_psd,noise_figure_db=9`` (a bare name turns a flag on).
+    """
+    if text in ('', 'legacy'):
+        return RadioFidelity.legacy()
+    items = text.split(',')
+    base = RadioFidelity()
+    if items[0] in ('realistic', 'system_level'):
+        base, items = getattr(RadioFidelity, items[0])(), items[1:]
+    fields = dict(base.__dict__)
+    for item in items:
+        name, _, value = item.partition('=')
+        default = getattr(RadioFidelity(), name)
+        if isinstance(default, bool):
+            fields[name] = value.lower() not in ('0', 'false', 'off')
+        else:
+            fields[name] = value if isinstance(default, str) else type(default)(value)
+    return RadioFidelity(**fields)
+
+
 def quantize_to_cqi_table(rate_bits_per_re: torch.Tensor, layers: torch.Tensor | int) -> torch.Tensor:
     """Round a reported rate down to the nearest 3GPP CQI-table-2 efficiency.
 
