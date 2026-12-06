@@ -13,13 +13,16 @@ a choice (``layer_rewards``).
 
 Each update alternates (Algorithm 1):
 
-1. One PPO step on the collected on-policy transitions, once at least M = 128 have been gathered.
+1. PPO on the collected on-policy transitions, once at least M = 128 have been gathered: one epoch in
+   mini-batches of 128 RBG decisions (7 layer decisions, 14 with the permuted copies). The mini-batch is
+   counted in the paper's sample unit (1,512 samples per TTI = one per RBG decision), which gives the
+   paper's ~12 gradient steps per TTI. One step per 128 layer decisions gave 24x fewer steps, and in
+   batch P's first attempt the actor had barely moved after 230 TTIs.
    - GAE runs per cell over the sequence (t, layer) with gamma = 0.95 and lambda = 0.9.
    - Advantages are normalized per batch.
    - Each sample gets N_PI candidate-permuted copies (paper's data augmentation).
-2. One critic step on the same batch.
-3. One JSD step on a mini-batch of the PF expert's labels, drawn from a 4,000-entry buffer of
-   (state, mask, expert action).
+2. After every PPO step: one critic step on the same mini-batch, then one JSD step on 128 PF-expert
+   labels drawn from a 4,000-entry buffer of (state, mask, expert action).
 
 Collection starts after the 100-TTI warm-up.
 
@@ -89,6 +92,7 @@ JSD_WEIGHT = float(env('JSD_WEIGHT', '1.0'))
 N_PI = int(env('N_PI', '1'))
 G_MAX_MBPS = float(env('G_MAX_MBPS', '10'))
 UPDATE_SIZE, EXPERT_CAPACITY, EXPERT_BATCH = 128, 4000, int(env('EXPERT_BATCH', '128'))
+MINIBATCH_RBG = int(env('MINIBATCH_RBG', '128'))   # paper mini-batch, counted in RBG decisions
 TTI_S = 0.0005
 DEV = 'cuda:0'
 
@@ -175,32 +179,43 @@ def update(ready):
             parts.append((ps, pm, pa, plp))
         s, m, a, lp = (torch.cat(x) for x in zip(*parts))
         adv, ret = adv.repeat(N_PI + 1), ret.repeat(N_PI + 1)
-    out = compute_ppo_actor_loss(actor=actor, state=s, action_mask=m, actions=a, old_log_prob_by_rbg=lp,
-                                 old_joint_log_prob=lp.sum(-1), advantage=adv, config=loss_cfg)
-    opt_actor.zero_grad()
-    out.loss.backward()
-    torch.nn.utils.clip_grad_norm_(actor.parameters(), 0.5)
-    opt_actor.step()
-    cl = compute_ppo_critic_loss(critic=critic, state=s, target_return=ret)
-    opt_critic.zero_grad()
-    cl.loss.backward()
-    torch.nn.utils.clip_grad_norm_(critic.parameters(), 0.5)
-    opt_critic.step()
-    jl = float('nan')
-    if expert_n >= EXPERT_BATCH:
-        idx = torch.randint(expert_n, (EXPERT_BATCH,), generator=gen).to(DEV)
-        es, em, ea = expert['states'][idx], expert['masks'][idx], expert['actions'][idx]
-        if N_PI:
-            es, em, ea = permute(es, em, ea)
-        jd = compute_ppo_expert_guidance_loss(actor=actor, batch=PPOExpertBatch(states=es, expert_actions=ea,
-                                                                               action_masks=em), config=jsd_cfg)
+    # One epoch over the batch in mini-batches of MINIBATCH_RBG RBG decisions of original data (the paper's
+    # sample unit, so ~12 PPO steps per TTI over 21 cells); each PPO step is followed by a critic step and a
+    # JSD step (Algorithm 1 alternates them).
+    per_step = max(1, round(MINIBATCH_RBG / 18 * (N_PI + 1)))
+    order = torch.randperm(s.shape[0], generator=gen).to(DEV)
+    logs = []
+    for lo in range(0, s.shape[0], per_step):
+        b = order[lo:lo + per_step]
+        out = compute_ppo_actor_loss(actor=actor, state=s[b], action_mask=m[b], actions=a[b],
+                                     old_log_prob_by_rbg=lp[b], old_joint_log_prob=lp[b].sum(-1),
+                                     advantage=adv[b], config=loss_cfg)
         opt_actor.zero_grad()
-        jd.weighted_loss.backward()
+        out.loss.backward()
         torch.nn.utils.clip_grad_norm_(actor.parameters(), 0.5)
         opt_actor.step()
-        jl = float(jd.raw_loss)
-    return dict(actor_loss=float(out.loss), critic_loss=float(cl.loss), jsd=jl,
-                entropy=float(out.entropy_objective), samples=int(s.shape[0]))
+        cl = compute_ppo_critic_loss(critic=critic, state=s[b], target_return=ret[b])
+        opt_critic.zero_grad()
+        cl.loss.backward()
+        torch.nn.utils.clip_grad_norm_(critic.parameters(), 0.5)
+        opt_critic.step()
+        jl = float('nan')
+        if expert_n >= EXPERT_BATCH:
+            idx = torch.randint(expert_n, (EXPERT_BATCH,), generator=gen).to(DEV)
+            es, em, ea = expert['states'][idx], expert['masks'][idx], expert['actions'][idx]
+            if N_PI:
+                es, em, ea = permute(es, em, ea)
+            jd = compute_ppo_expert_guidance_loss(actor=actor, batch=PPOExpertBatch(
+                states=es, expert_actions=ea, action_masks=em), config=jsd_cfg)
+            opt_actor.zero_grad()
+            jd.weighted_loss.backward()
+            torch.nn.utils.clip_grad_norm_(actor.parameters(), 0.5)
+            opt_actor.step()
+            jl = float(jd.raw_loss.detach())
+        logs.append((float(out.loss.detach()), float(cl.loss.detach()), jl, float(out.entropy_objective.detach())))
+    mean = lambda i: sum(x[i] for x in logs) / len(logs)
+    return dict(actor_loss=mean(0), critic_loss=mean(1), jsd=mean(2), entropy=mean(3),
+                samples=int(s.shape[0]), steps=len(logs))
 
 
 def save(tag):
@@ -212,7 +227,8 @@ log = open(os.path.join(OUT, 'train_log.jsonl'), 'a')
 config = dict(traffic=TRAFFIC, users=USERS, fidelity=FIDELITY, harq=HARQ, report_period=REPORT_PERIOD,
               report_age=REPORT_AGE, speed=SPEED, layers=LAYERS, drop=DROP, train_ttis=TRAIN_TTIS,
               collect_from=COLLECT_FROM, seed=SEED, entropy=ENTROPY, gae_lambda=GAE_LAMBDA, jsd_weight=JSD_WEIGHT,
-              n_pi=N_PI, g_max_mbps=G_MAX_MBPS, update_size=UPDATE_SIZE, expert_batch=EXPERT_BATCH)
+              n_pi=N_PI, g_max_mbps=G_MAX_MBPS, update_size=UPDATE_SIZE, expert_batch=EXPERT_BATCH,
+              minibatch_rbg=MINIBATCH_RBG)
 log.write(json.dumps(dict(config=config)) + '\n')
 pending, ready, stats = None, [], []
 t0 = time.time()
