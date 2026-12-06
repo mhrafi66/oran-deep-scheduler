@@ -143,3 +143,15 @@ def test_masked_action_is_rejected():
         return torch.zeros(mask.shape[:2], dtype=torch.long), None
     with pytest.raises(RuntimeError):
         one_lds_schedule(**x, score=additive_score([1.]), policy=bad, layers=1)
+
+
+def test_follow_expert_executes_the_expert():
+    x = toy_inputs()
+
+    def never(state, mask):
+        raise AssertionError('policy must not be called')
+    out = one_lds_schedule(**x, score=additive_score([10., 12., 30., 5.]), policy=never, layers=2,
+                           follow_expert=True)
+    for rec in out.layers:
+        assert torch.equal(rec.actions, rec.expert_actions)
+        assert bool((rec.indicator == 1).all())

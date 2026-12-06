@@ -368,7 +368,8 @@ class TemporalWorld:
 
         result = one_lds_schedule(static=static, subband=subband, kappa=kappa, valid=valid, candidate_ok=ok,
                                   edge_ok=edge, reserved=reserved, need_bits=need, average=avg, score=score,
-                                  policy=policy.act, layers=self.mu_max_ues, with_expert=policy.with_expert)
+                                  policy=policy.act, layers=self.mu_max_ues, with_expert=policy.with_expert,
+                                  follow_expert=getattr(policy, 'follow_expert', False))
         policy.last = dict(result=result, geomean_bytes_per_tti=geomean, valid=valid)
         out = {}
         for c in range(n_cells):

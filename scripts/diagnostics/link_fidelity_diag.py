@@ -79,10 +79,13 @@ POLICY = None
 if SCHEDULER == 'LDS1':
     from oran_scheduler.rl.ppo_actor import OneLDSPPOActor, OneLDSPPOActorConfig
     from oran_scheduler.schedulers.one_lds_temporal import OneLDSPolicy
-    _actor = OneLDSPPOActor(OneLDSPPOActorConfig()).to('cuda:0')
-    _actor.load_state_dict(torch.load(LDS_CHECKPOINT, map_location='cuda:0')['actor'])
-    _actor.eval()
-    POLICY = OneLDSPolicy(_actor, greedy=True)
+    if os.environ.get('LDS_EXPERT') == '1':     # the 1LDS PF expert itself (no actor), as a diagnostic baseline
+        POLICY = OneLDSPolicy(None, greedy=True, with_expert=False, follow_expert=True)
+    else:
+        _actor = OneLDSPPOActor(OneLDSPPOActorConfig()).to('cuda:0')
+        _actor.load_state_dict(torch.load(LDS_CHECKPOINT, map_location='cuda:0')['actor'])
+        _actor.eval()
+        POLICY = OneLDSPolicy(_actor, greedy=True)
 USERS = int(os.environ.get('USERS', '40'))
 PF_BUFFER_AWARE = os.environ.get('PF_BUFFER_AWARE') == '1'
 CACHE_TTIS = os.environ.get('CACHE_TTIS', 'auto')

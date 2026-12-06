@@ -142,15 +142,16 @@ def layer_state(static: torch.Tensor, subband: torch.Tensor, d_count: torch.Tens
 def one_lds_schedule(*, static: torch.Tensor, subband: torch.Tensor, kappa: torch.Tensor,
                      valid: torch.Tensor, candidate_ok: torch.Tensor, edge_ok: torch.Tensor,
                      reserved: torch.Tensor, need_bits: torch.Tensor, average: torch.Tensor,
-                     score: ScoreFn, policy: PolicyFn, layers: int = 4, with_expert: bool = True
-                     ) -> OneLDSResult:
+                     score: ScoreFn, policy: PolicyFn, layers: int = 4, with_expert: bool = True,
+                     follow_expert: bool = False) -> OneLDSResult:
     """Run the 1LDS layer loop for C cells at once.
 
     static [C, K, 4], subband [C, K, 18] from ``static_candidate_features``; kappa [C, 18, K, K];
     valid [C, K] occupied slots; candidate_ok [C, K] may get new data; edge_ok [C, K, 18] valid CSI;
     reserved [C, 18] RBGs held by retransmissions; need_bits [C, K] bits the unsent data needs (inf =
     no limit); average [C, K] PF averages (> 0). ``with_expert=False`` skips the expert and v_m
-    (evaluation runs).
+    (evaluation runs). ``follow_expert=True`` executes the PF expert's actions instead of the policy's,
+    to evaluate the expert as a scheduler.
     """
     c_n, k_n = valid.shape
     device = static.device
@@ -168,10 +169,6 @@ def one_lds_schedule(*, static: torch.Tensor, subband: torch.Tensor, kappa: torc
         can = (valid & candidate_ok & (remaining > 0))[:, None, :]
         mask[..., :k_n] = can & edge_ok.transpose(1, 2) & ~in_set & ~reserved[..., None]
         mask[..., k_n] = True
-        actions, log_prob = policy(state, mask)
-        actions = torch.where(reserved, torch.full_like(actions, k_n), actions)
-        if bool((~mask.gather(2, actions[..., None]).squeeze(2)).any()):
-            raise RuntimeError('Policy chose a masked action')
         # Score every legal option of every RBG: the current set plus candidate j (j = K: nothing added).
         new_bits = torch.zeros(c_n, NUM_RBGS, k_n + 1, device=device)
         pf = torch.full((c_n, NUM_RBGS, k_n + 1), float('-inf'), device=device)
@@ -185,8 +182,7 @@ def one_lds_schedule(*, static: torch.Tensor, subband: torch.Tensor, kappa: torc
         pf_sum = torch.where(sets >= 0, bits / avg, torch.zeros_like(bits)).sum(1)
         pf[idx[:, 0], idx[:, 1], idx[:, 2]] = pf_sum
         new_bits[idx[:, 0], idx[:, 1], idx[:, 2]] = bits[:, -1]
-        agent_pf = pf.gather(2, actions[..., None]).squeeze(2)
-        if with_expert:
+        if with_expert or follow_expert:
             expert = torch.full((c_n, NUM_RBGS), k_n, dtype=torch.long, device=device)
             budget = remaining.clone()
             for m in range(NUM_RBGS):
@@ -198,6 +194,15 @@ def one_lds_schedule(*, static: torch.Tensor, subband: torch.Tensor, kappa: torc
                 spent = new_bits[:, m].gather(1, choice[:, None]).squeeze(1)
                 rows = picked.nonzero().squeeze(1)
                 budget[rows, choice[rows]] -= spent[rows]
+        if follow_expert:                    # the PF expert itself schedules (diagnostic baseline)
+            actions, log_prob = expert.clone(), None
+        else:
+            actions, log_prob = policy(state, mask)
+        actions = torch.where(reserved, torch.full_like(actions, k_n), actions)
+        if bool((~mask.gather(2, actions[..., None]).squeeze(2)).any()):
+            raise RuntimeError('Policy chose a masked action')
+        agent_pf = pf.gather(2, actions[..., None]).squeeze(2)
+        if with_expert or follow_expert:
             expert_pf = pf.gather(2, expert[..., None]).squeeze(2)
             indicator = torch.where(expert_pf > agent_pf * (1 + 1e-6) + 1e-12, -1.0, 1.0)
         else:
@@ -240,8 +245,9 @@ class OneLDSPolicy:
     """
 
     def __init__(self, actor, *, greedy: bool, with_expert: bool | None = None,
-                 buffer_norm_bits: float | None = None):
+                 buffer_norm_bits: float | None = None, follow_expert: bool = False):
         self.actor = actor
+        self.follow_expert = follow_expert      # schedule with the PF expert (actor unused)
         self.greedy = greedy
         self.with_expert = (not greedy) if with_expert is None else with_expert
         self.buffer_norm_bits = buffer_norm_bits
