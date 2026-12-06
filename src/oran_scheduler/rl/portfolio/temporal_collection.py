@@ -9,7 +9,8 @@ from oran_scheduler.schedulers.allocation import CellAllocation
 from oran_scheduler.simulator.phase4_causal_phy import freeze_transmitter_from_report
 from oran_scheduler.simulator.phase4_coupled_phy import BackgroundCell, SilentCell
 from oran_scheduler.simulator.phase4_joint_world import Phase4JointWorld,LocalCell
-from oran_scheduler.simulator.phase4_packet_world import Phase4PacketWorld, HandoverTransfer
+from oran_scheduler.simulator.phase4_packet_world import Phase4PacketWorld, HandoverTransfer, harq_new_data_blocked
+from oran_scheduler.schedulers.reported_mu_sds import reported_sds, score_reported_sets
 from oran_scheduler.simulator.phase4_handover import A3Trigger, TTI_MS
 from oran_scheduler.simulator.service_aware_traffic import FlowPacketArrival
 from oran_scheduler.simulator.phase4_training_world import Phase4CohortConfig,Phase4TrainingWorld
@@ -26,15 +27,21 @@ from .physical_returns import completed_cohort_targets,assert_original_packet_re
 
 class TemporalWorld:
     def __init__(self, protocol, *, layout_seed, cohort_seed, prices, version, device, public_prefix=None,
-                 channel_seed=None, fidelity=None, radio_options=None, pf_buffer_aware=False):
+                 channel_seed=None, fidelity=None, radio_options=None, pf_buffer_aware=False, mu_max_ues=4):
         """``fidelity`` selects the link-level fixes (default: legacy behaviour).
 
         ``radio_options`` are passed to :class:`TemporalRadio` (e.g.
         ``channel_batching='cell'`` for the fast batched channel mode).
         ``pf_buffer_aware`` makes the PF baseline allocate only the RBGs a
         UE's queue needs (see ``reported_su_pf_allocation``).
+        ``mu_max_ues`` caps the UEs per RBG of the MU-MIMO comparators
+        ('MU_BASELINE', 'MU_PF_GREEDY'); 4 is the anchor paper's setting for
+        this 18-PRB band.
         """
         self.pf_buffer_aware = pf_buffer_aware
+        if not 1 <= mu_max_ues <= 8:
+            raise ValueError('mu_max_ues must be between 1 and 8')
+        self.mu_max_ues = mu_max_ues
         self._transmit_report = None
         p = self.p = protocol
         self.fidelity = RadioFidelity() if fidelity is None else fidelity
@@ -222,6 +229,61 @@ class TemporalWorld:
         """
         return self._gnb_view()[1]
 
+    def olla_backoff(self):
+        """OLLA back-off of every UE in dB (its serving cell's entry), [all UEs]; zeros without OLLA."""
+        r, olla = self.radio, self.net.olla
+        if olla is None:
+            return [0.0] * r.count
+        if self.handover:
+            return olla.offsets_at([None if g in self.in_transit else self.owner[g] for g in range(r.count)])
+        return olla.offsets(r.count // self.p.users, self.p.users)
+
+    def _mu_sds(self, arch, c, state, rates, shortlist, first_layer):
+        """Spatial-domain step of the MU-MIMO comparators: co-schedule more UEs on the SU-PF RBGs.
+
+        ``first_layer`` is the [8, 18] local-UE matrix of the buffer-aware SU-PF. Returns the same
+        matrix with UEs added per RBG by ``reported_sds`` ('MU_BASELINE' = first improvement,
+        'MU_PF_GREEDY' = best PF sum metric), scored from the transmit report only.
+        """
+        r = self.radio
+        report = self.transmit_report()
+        mapping = self.net.cells[c].global_ue_by_local
+        rank_all = report.recommended_rank[0]
+        public = state.packets
+        retry = {int(res.ue_index) for res in state.retry_reservations}
+        first = [int(u) for u in first_layer[0].tolist() if u >= 0]
+        local = sorted(set(shortlist) | set(first))
+        lookup = torch.full((self.slots,), -1, dtype=torch.long, device=self.device)
+        lookup[local] = torch.tensor([mapping[u] for u in local], device=self.device)
+        edge = state.tensors.edge_valid[:self.slots].to(self.device)
+        eligible = state.tensors.eligible
+        ok = {u: bool(eligible[u]) and u not in retry and not harq_new_data_blocked(public, u) for u in shortlist}
+        data_re = rates.new_tensor([(b - a) * self.fidelity.data_re_per_prb / 12 for a, b in r.geometry.sc_spans])
+        need = {u: float('inf') for u in shortlist}
+        if self.pf_buffer_aware:
+            unsent = {u: 0 for u in shortlist}
+            for flow in public.flows:
+                if flow.ue_index in unsent:
+                    unsent[flow.ue_index] += int(flow.eligible_unsent_bytes)
+            need = {u: 8 * unsent[u] * 1.25 for u in shortlist}   # same headroom as the SU-PF
+        growable = torch.tensor([int(first_layer[0, b]) >= 0 and int(first_layer[0, b]) not in retry
+                                 and bool(edge[int(first_layer[0, b]), b]) for b in range(18)])
+        hist = self.pf[c]
+        backoff = torch.as_tensor(self.olla_backoff(), dtype=torch.float32, device=self.device)
+        snap, eff = report.csi_snapshot[0], report.effective_channels[0]
+
+        def score(ues, rbgs):
+            physical = torch.where(ues >= 0, lookup[ues.clamp_min(0)], -1)
+            return score_reported_sets(snapshot=snap, effective=eff, rank=rank_all,
+                                       interference=r.interference, backoff_db=backoff, power=r.power,
+                                       noise=r.noise, data_re=data_re, ues=physical, rbgs=rbgs)
+
+        return reported_sds(mode='baseline' if arch == 'MU_BASELINE' else 'pf_greedy', first_layer=first_layer,
+                            candidates=list(shortlist), candidate_ok=ok, edge_ok=edge, growable=growable,
+                            rank={u: int(rank_all[mapping[u]]) for u in local},
+                            average={u: max(hist.floor, hist.averages[u]) for u in local},
+                            need_bits=need, score=score, max_ues=self.mu_max_ues)
+
     def _gnb_view(self):
         r, olla = self.radio, self.net.olla
         rank_on = self.fidelity.rank_adaptation == 'cqi_olla'
@@ -229,11 +291,7 @@ class TemporalWorld:
             return r.report, r.rates
         t = self.net.states[0].tti_index
         if self._transmit_report is None or self._transmit_report[0] != t:
-            if self.handover:
-                backoff = olla.offsets_at([None if g in self.in_transit else self.owner[g]
-                                           for g in range(r.count)])
-            else:
-                backoff = olla.offsets(r.count // self.p.users, self.p.users)
+            backoff = self.olla_backoff()
             rank = r.transmit_rank(backoff)
             report = replace(r.report, recommended_rank=rank) if rank_on else r.report
             rates = r.transmit_rates(rank, backoff) if self.fidelity.olla_scheduler_rates else r.rates
@@ -270,7 +328,7 @@ class TemporalWorld:
             if c < self.p.active_cells:
                 state,rates,ids = self.policy_inputs(c)
                 mapping = self.net.cells[c].global_ue_by_local
-                if arch=='PF':
+                if arch in ('PF','MU_BASELINE','MU_PF_GREEDY'):
                     from oran_scheduler.simulator.phase6_r_phy_bridge import shortlist_with_required_retries
                     shortlist=shortlist_with_required_retries(state,ids)
                     allowed=torch.zeros(self.slots,dtype=torch.bool,device=self.device)
@@ -281,6 +339,8 @@ class TemporalWorld:
                        **({'data_re_per_rbg': rates.new_tensor([(b-a)*self.fidelity.data_re_per_prb/12
                                                                  for a,b in r.geometry.sc_spans])}
                           if self.pf_buffer_aware else {}))
+                    if arch != 'PF':
+                        matrix = self._mu_sds(arch, c, state, rates, shortlist, matrix)
                     physical_matrix=matrix
                     positions=torch.full((self.slots+1,),-1,dtype=torch.long,device=self.device)
                     for j,u in enumerate(shortlist):positions[u]=j

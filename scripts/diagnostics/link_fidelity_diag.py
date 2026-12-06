@@ -85,6 +85,11 @@ REPORT_PERIOD = int(os.environ.get('REPORT_PERIOD', '2'))
 NMSE_DB = float(os.environ.get('NMSE_DB', '-20'))
 SPEED_KMH = float(os.environ.get('SPEED_KMH', '30'))
 CHANNEL_BATCHING = os.environ.get('CHANNEL_BATCHING', 'ue')
+# Baseline scheduler: PF (single-user), MU_BASELINE or MU_PF_GREEDY (the anchor paper's MU-MIMO comparators).
+SCHEDULER = os.environ.get('SCHEDULER', 'PF')
+MU_MAX_UES = int(os.environ.get('MU_MAX_UES', '4'))
+if SCHEDULER not in ('PF', 'MU_BASELINE', 'MU_PF_GREEDY'):
+    raise ValueError(f'Unknown SCHEDULER {SCHEDULER!r}')
 USERS = int(os.environ.get('USERS', '40'))
 PF_BUFFER_AWARE = os.environ.get('PF_BUFFER_AWARE') == '1'
 CACHE_TTIS = os.environ.get('CACHE_TTIS', 'auto')
@@ -202,7 +207,7 @@ def save_partial(k, t):
 t0 = time.time()
 for k in range(cohorts):
     world = TemporalWorld(protocol, layout_seed=27111901 + DROP + k, cohort_seed=91000 + DROP + k, prices=prices,
-                          version=0, device='cuda:0', fidelity=FIDELITY, pf_buffer_aware=PF_BUFFER_AWARE,
+                          version=0, device='cuda:0', fidelity=FIDELITY, pf_buffer_aware=PF_BUFFER_AWARE, mu_max_ues=MU_MAX_UES,
                           radio_options=dict(channel_batching=CHANNEL_BATCHING, cache_ttis=CACHE_TTIS))
     world.net.post_decode_observer = observer
     if os.environ.get('DECODER_LOOP') == '1':   # reference per-neighbour loop, for A/B checks
@@ -216,7 +221,7 @@ for k in range(cohorts):
         rates_seen.append(world.radio.rates.flatten().cpu())
         if world.radio.interference is not None and t % protocol.report_period == 0:
             i_seen.append((world.radio.interference / world.radio.noise).flatten().cpu())
-        tr, _, _ = world.policy_step('PF', None, greedy=True, record=False)
+        tr, _, _ = world.policy_step(SCHEDULER, None, greedy=True, record=False)
         if t % 10 == 9:
             save_partial(k, t)
         if t < WARMUP:
@@ -291,7 +296,7 @@ summary = dict(
     power_per_subcarrier_w=world.radio.power, noise_per_subcarrier_w=world.radio.noise,
 )
 summary['by_10tti'] = link_windows(measured_rows)
-summary.update(harq_processes=HARQ_PROCESSES, traffic=TRAFFIC, warmup_ttis=WARMUP, run_ttis=RUN_TTIS, injection_ttis=protocol.injection)
+summary.update(scheduler=SCHEDULER, mu_max_ues=MU_MAX_UES, harq_processes=HARQ_PROCESSES, traffic=TRAFFIC, warmup_ttis=WARMUP, run_ttis=RUN_TTIS, injection_ttis=protocol.injection)
 if TRAFFIC != 'legacy':
     # Best-effort flows (class 2) "fail" mostly by queue overflow of full-buffer chunks, which says nothing
     # about deadlines. On-time statistics for these profiles use the deadline classes only.

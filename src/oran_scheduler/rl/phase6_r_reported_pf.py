@@ -100,9 +100,14 @@ def reported_su_pf_allocation(
         retransmitting.add(u)
         for r in retry.rbgs:
             r = int(r)
-            if not 0 <= r < 18 or r in reserved:
-                raise ValueError('Unexpected overlapping single-user HARQ RBGs')
-            action[0,r] = u
+            if not 0 <= r < 18:
+                raise ValueError('Invalid HARQ RBG')
+            # MU-MIMO retransmissions of UEs that were co-scheduled share their RBG:
+            # each takes the next free user slot. Single-user grants never overlap.
+            row = int((action[:, r] >= 0).sum())
+            if row >= action.shape[0]:
+                raise ValueError('More than eight HARQ retransmissions on one RBG')
+            action[row,r] = u
             reserved.add(r)
     # No new TB for a UE that is retrying (its retry is reserved above) or has no free HARQ process.
     if getattr(public, 'harq_processes', 1) == 1:
