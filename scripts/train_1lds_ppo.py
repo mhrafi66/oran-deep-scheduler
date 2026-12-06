@@ -93,6 +93,11 @@ N_PI = int(env('N_PI', '1'))
 G_MAX_MBPS = float(env('G_MAX_MBPS', '10'))
 UPDATE_SIZE, EXPERT_CAPACITY, EXPERT_BATCH = 128, 4000, int(env('EXPERT_BATCH', '128'))
 MINIBATCH_RBG = int(env('MINIBATCH_RBG', '128'))   # paper mini-batch, counted in RBG decisions
+# PPO_MODE: 'joint' = one advantage per layer decision (reproduction default), 'rbg' = one reward,
+# value and advantage per RBG decision (the paper's r_{m,l}; critic with 18 outputs), 'off' = JSD only.
+PPO_MODE = env('PPO_MODE', 'joint')
+if PPO_MODE not in ('joint', 'rbg', 'off'):
+    raise ValueError(f'Unknown PPO_MODE {PPO_MODE!r}')
 TTI_S = 0.0005
 DEV = 'cuda:0'
 
@@ -107,7 +112,9 @@ world = TemporalWorld(protocol, layout_seed=27111901 + DROP, cohort_seed=91000 +
                       fidelity=parse_fidelity(FIDELITY), pf_buffer_aware=True, mu_max_ues=LAYERS,
                       radio_options=dict(channel_batching='ue', cache_ttis='auto'))
 actor = OneLDSPPOActor(OneLDSPPOActorConfig()).to(DEV)
-critic = OneLDSPPOCritic(OneLDSPPOCriticConfig()).to(DEV)
+critic = (OneLDSPPOCritic(OneLDSPPOCriticConfig()) if PPO_MODE != 'rbg' else torch.nn.Sequential(
+    torch.nn.Linear(410, 32), torch.nn.ReLU(), torch.nn.Linear(32, 32), torch.nn.ReLU(), torch.nn.Linear(32, 18))
+          ).to(DEV)
 opt_actor = torch.optim.Adam(actor.parameters(), lr=1e-4)
 opt_critic = torch.optim.Adam(critic.parameters(), lr=2e-4)
 policy = OneLDSPolicy(actor, greedy=False)
@@ -157,18 +164,38 @@ def update(ready):
     actions = torch.stack([r['actions'] for r in ready], 1).reshape(c_n, t_n * l_n, 18)
     logp = torch.stack([r['logp'] for r in ready], 1).reshape(c_n, t_n * l_n, 18)
     rewards = torch.stack([r['rewards'] for r in ready], 1).reshape(c_n, t_n * l_n)
+    rbg_rewards = torch.stack([r['rbg_rewards'] for r in ready], 1).reshape(c_n, t_n * l_n, 18)
+    decided = torch.stack([r['decided'] for r in ready], 1).reshape(c_n, t_n * l_n, 18)
     states = states.reshape(c_n, t_n * l_n, -1)
     with torch.no_grad():
-        values = critic(states.reshape(-1, 410)).reshape(c_n, t_n * l_n)
-        boot = critic(ready[-1]['next_state'])
-    adv, ret = [], []
-    for c in range(c_n):
-        g = compute_ppo_gae(rewards=rewards[c], values=values[c], next_value=boot[c],
-                            terminated=torch.zeros(t_n * l_n, dtype=torch.bool, device=DEV), config=gae_cfg)
-        adv.append(g.advantage)
-        ret.append(g.target_return)
-    adv, ret = torch.stack(adv).reshape(-1), torch.stack(ret).reshape(-1)
-    adv = (adv - adv.mean()) / adv.std().clamp_min(1e-8)
+        if PPO_MODE == 'rbg':
+            # GAE per (cell, RBG) stream over (TTI, layer): each RBG decision has its own reward and value.
+            values = critic(states.reshape(-1, 410)).reshape(c_n, t_n * l_n, 18)
+            nxt = critic(ready[-1]['next_state'])
+            adv = torch.zeros_like(values)
+            last = torch.zeros(c_n, 18, device=DEV)
+            for i in reversed(range(t_n * l_n)):
+                delta = rbg_rewards[:, i] + 0.95 * nxt - values[:, i]
+                last = delta + 0.95 * GAE_LAMBDA * last
+                adv[:, i] = last
+                nxt = values[:, i]
+            ret = (adv + values).reshape(-1, 18)
+            dec = decided.reshape(-1, 18)
+            adv = adv.reshape(-1, 18)
+            sel = adv[dec]
+            adv = torch.where(dec, (adv - sel.mean()) / sel.std().clamp_min(1e-8), torch.zeros_like(adv))
+        else:
+            values = critic(states.reshape(-1, 410)).reshape(c_n, t_n * l_n)
+            boot = critic(ready[-1]['next_state'])
+            adv, ret = [], []
+            for c in range(c_n):
+                g = compute_ppo_gae(rewards=rewards[c], values=values[c], next_value=boot[c],
+                                    terminated=torch.zeros(t_n * l_n, dtype=torch.bool, device=DEV), config=gae_cfg)
+                adv.append(g.advantage)
+                ret.append(g.target_return)
+            adv, ret = torch.stack(adv).reshape(-1), torch.stack(ret).reshape(-1)
+            adv = (adv - adv.mean()) / adv.std().clamp_min(1e-8)
+            dec = decided.reshape(-1, 18)
     s, m, a, lp = states.reshape(-1, 410), masks.reshape(-1, 18, K + 1), actions.reshape(-1, 18), logp.reshape(-1, 18)
     if N_PI:
         parts = [(s, m, a, lp)]
@@ -178,7 +205,8 @@ def update(ready):
                 plp, _ = actor.evaluate_actions(state=ps, action_mask=pm, actions=pa)
             parts.append((ps, pm, pa, plp))
         s, m, a, lp = (torch.cat(x) for x in zip(*parts))
-        adv, ret = adv.repeat(N_PI + 1), ret.repeat(N_PI + 1)
+        rep = (N_PI + 1,) + (1,) * (adv.ndim - 1)
+        adv, ret, dec = adv.repeat(*rep), ret.repeat(*rep), dec.repeat(N_PI + 1, 1)
     # One epoch over the batch in mini-batches of MINIBATCH_RBG RBG decisions of original data (the paper's
     # sample unit, so ~12 PPO steps per TTI over 21 cells); each PPO step is followed by a critic step and a
     # JSD step (Algorithm 1 alternates them).
@@ -187,16 +215,27 @@ def update(ready):
     logs = []
     for lo in range(0, s.shape[0], per_step):
         b = order[lo:lo + per_step]
-        out = compute_ppo_actor_loss(actor=actor, state=s[b], action_mask=m[b], actions=a[b],
-                                     old_log_prob_by_rbg=lp[b], old_joint_log_prob=lp[b].sum(-1),
-                                     advantage=adv[b], config=loss_cfg)
-        opt_actor.zero_grad()
-        out.loss.backward()
-        torch.nn.utils.clip_grad_norm_(actor.parameters(), 0.5)
-        opt_actor.step()
-        cl = compute_ppo_critic_loss(critic=critic, state=s[b], target_return=ret[b])
+        if PPO_MODE == 'rbg':
+            new_lp, ent = actor.evaluate_actions(state=s[b], action_mask=m[b], actions=a[b])
+            ratio = (new_lp - lp[b]).exp()
+            d = dec[b].float()
+            surr = torch.min(ratio * adv[b], ratio.clamp(0.8, 1.2) * adv[b])
+            entropy = ent.mean()
+            loss = -(surr * d).sum() / d.sum().clamp_min(1) - ENTROPY * entropy
+            closs = 0.5 * (((critic(s[b]) - ret[b]) ** 2) * d).sum() / d.sum().clamp_min(1)
+        else:
+            out = compute_ppo_actor_loss(actor=actor, state=s[b], action_mask=m[b], actions=a[b],
+                                         old_log_prob_by_rbg=lp[b], old_joint_log_prob=lp[b].sum(-1),
+                                         advantage=adv[b], config=loss_cfg)
+            loss, entropy = out.loss, out.entropy_objective
+            closs = compute_ppo_critic_loss(critic=critic, state=s[b], target_return=ret[b]).loss
+        if PPO_MODE != 'off':
+            opt_actor.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(actor.parameters(), 0.5)
+            opt_actor.step()
         opt_critic.zero_grad()
-        cl.loss.backward()
+        closs.backward()
         torch.nn.utils.clip_grad_norm_(critic.parameters(), 0.5)
         opt_critic.step()
         jl = float('nan')
@@ -212,7 +251,7 @@ def update(ready):
             torch.nn.utils.clip_grad_norm_(actor.parameters(), 0.5)
             opt_actor.step()
             jl = float(jd.raw_loss.detach())
-        logs.append((float(out.loss.detach()), float(cl.loss.detach()), jl, float(out.entropy_objective.detach())))
+        logs.append((float(loss.detach()), float(closs.detach()), jl, float(entropy.detach())))
     mean = lambda i: sum(x[i] for x in logs) / len(logs)
     return dict(actor_loss=mean(0), critic_loss=mean(1), jsd=mean(2), entropy=mean(3),
                 samples=int(s.shape[0]), steps=len(logs))
@@ -228,7 +267,7 @@ config = dict(traffic=TRAFFIC, users=USERS, fidelity=FIDELITY, harq=HARQ, report
               report_age=REPORT_AGE, speed=SPEED, layers=LAYERS, drop=DROP, train_ttis=TRAIN_TTIS,
               collect_from=COLLECT_FROM, seed=SEED, entropy=ENTROPY, gae_lambda=GAE_LAMBDA, jsd_weight=JSD_WEIGHT,
               n_pi=N_PI, g_max_mbps=G_MAX_MBPS, update_size=UPDATE_SIZE, expert_batch=EXPERT_BATCH,
-              minibatch_rbg=MINIBATCH_RBG)
+              minibatch_rbg=MINIBATCH_RBG, ppo_mode=PPO_MODE)
 log.write(json.dumps(dict(config=config)) + '\n')
 pending, ready, stats = None, [], []
 t0 = time.time()
@@ -246,6 +285,9 @@ for t in range(TRAIN_TTIS):
                           actions=torch.stack([r.actions for r in prev], 1),
                           logp=torch.stack([r.log_prob for r in prev], 1),
                           rewards=torch.stack([layer_rewards(r, l, p_ratio) for l, r in enumerate(prev)], 1),
+                          rbg_rewards=torch.stack([(p_ratio[:, None] if l == 0 else 0.2) * r.indicator * r.decided
+                                                   for l, r in enumerate(prev)], 1),
+                          decided=torch.stack([r.decided for r in prev], 1),
                           next_state=recs[0].state))
     if t >= COLLECT_FROM:
         for r in recs:
