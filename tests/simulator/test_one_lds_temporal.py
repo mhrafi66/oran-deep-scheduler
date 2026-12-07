@@ -155,3 +155,47 @@ def test_follow_expert_executes_the_expert():
     for rec in out.layers:
         assert torch.equal(rec.actions, rec.expert_actions)
         assert bool((rec.indicator == 1).all())
+
+
+def test_pf_increment_reward():
+    from oran_scheduler.schedulers.one_lds_temporal import pf_increment_reward
+    gain = torch.zeros(1, 3, K + 1)
+    mask = torch.zeros(1, 3, K + 1, dtype=torch.bool)
+    mask[..., K] = True
+    mask[0, 0, :2] = True
+    gain[0, 0, :2] = torch.tensor([2.0, -1.0])     # RBG 0: best increment 2 (the TTI's largest)
+    mask[0, 1, :2] = True
+    gain[0, 1, :2] = torch.tensor([-0.5, -3.0])    # RBG 1: every UE lowers the PF sum
+    decided = mask[..., :K].any(-1)                # RBG 2: nothing legal
+    act = torch.tensor([[1, K, K]])
+    r = pf_increment_reward(gain, mask, act, decided)
+    assert r.tolist() == [[-0.5, 1.0, 0.0]]
+    r = pf_increment_reward(gain, mask, torch.tensor([[0, 0, K]]), decided)
+    assert r.tolist() == [[1.0, -0.25, 0.0]]
+    r = pf_increment_reward(gain, mask, torch.tensor([[K, K, K]]), decided)
+    assert r[0, 0] == -1.0                          # skipping a UE that would have helped
+
+
+def test_two_lds_sequential_rbgs_and_state():
+    from oran_scheduler.schedulers.two_lds_temporal import TWO_LDS_STATE_SIZE, two_lds_schedule
+    x = toy_inputs()
+    x['need_bits'][0, 2] = 50.0                    # UE2 covered after two RBGs (30 bits each)
+    seen = []
+
+    def take2(state, mask):
+        seen.append((state.clone(), mask.clone()))
+        a = torch.full((mask.shape[0],), K, dtype=torch.long)
+        a[mask[:, 2]] = 2
+        return a, None
+    out = two_lds_schedule(**x, score=additive_score([10., 12., 30., 5.]), policy=take2, layers=2)
+    assert out.state.shape == (1, 2, M, TWO_LDS_STATE_SIZE)
+    assert out.members[0, :, 0].tolist() == [2, 2] + [-1] * 16      # buffer filter is exact inside a layer
+    assert out.decided[0, 0].all()
+    st, mk = seen[1]                                 # layer 0, RBG 1: UE2 already holds RBG 0
+    seg = st[0, :80].reshape(K, 8)
+    assert seg[2, 2] == pytest.approx(1 / 18)        # d_hat
+    assert st[0, 80] == 0                            # nobody on RBG 1 yet
+    st, mk = seen[M]                                 # layer 1, RBG 0: UE2 is on it
+    assert st[0, 80] == pytest.approx(1 / 8)
+    assert not mk[0, 2]
+    assert out.gain[0, 0, 0, 2] == pytest.approx(30 / 4)            # PF gain of adding UE2 to an empty RBG

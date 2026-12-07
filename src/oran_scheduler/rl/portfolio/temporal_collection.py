@@ -287,7 +287,7 @@ class TemporalWorld:
                             need_bits=need, score=score, max_ues=self.mu_max_ues)
 
     def _lds_allocations(self, policy):
-        """1LDS for every active cell at once: {cell: (shortlist, [8, 18] local-UE matrix)}.
+        """1LDS or 2LDS (``policy.design``) for every active cell at once: {cell: (shortlist, [8, 18] local-UE matrix)}.
 
         Same pipeline position as the MU comparators: the PF shortlist (retries first), HARQ
         retransmissions on their reserved RBGs, then the 1LDS layer loop (``one_lds_schedule``) on the
@@ -366,10 +366,15 @@ class TemporalWorld:
                                        backoff_db=backoff, power=r.power, noise=r.noise, data_re=data_re,
                                        ues=physical, rbgs=rbgs)
 
-        result = one_lds_schedule(static=static, subband=subband, kappa=kappa, valid=valid, candidate_ok=ok,
-                                  edge_ok=edge, reserved=reserved, need_bits=need, average=avg, score=score,
-                                  policy=policy.act, layers=self.mu_max_ues, with_expert=policy.with_expert,
-                                  follow_expert=getattr(policy, 'follow_expert', False))
+        common = dict(static=static, subband=subband, kappa=kappa, valid=valid, candidate_ok=ok, edge_ok=edge,
+                      reserved=reserved, need_bits=need, average=avg, score=score, policy=policy.act,
+                      layers=self.mu_max_ues)
+        if getattr(policy, 'design', '1LDS') == '2LDS':
+            from oran_scheduler.schedulers.two_lds_temporal import two_lds_schedule
+            result = two_lds_schedule(**common)
+        else:
+            result = one_lds_schedule(**common, with_expert=policy.with_expert,
+                                      follow_expert=getattr(policy, 'follow_expert', False))
         policy.last = dict(result=result, geomean_bytes_per_tti=geomean, valid=valid)
         out = {}
         for c in range(n_cells):
@@ -419,7 +424,7 @@ class TemporalWorld:
         r = self.radio
         t = self.net.states[0].tti_index
         decisions,txs,counts,records = {},{},{},{}
-        lds = self._lds_allocations(actor) if arch == 'LDS1' else None
+        lds = self._lds_allocations(actor) if arch in ('LDS1', 'LDS2') else None
         for c in range(21):
             matrix = torch.full((8,18),-1,device=self.device,dtype=torch.long)
             dec = DownlinkSchedulingDecision(CellAllocation(matrix),(),None)
@@ -428,8 +433,8 @@ class TemporalWorld:
             if c < self.p.active_cells:
                 state,rates,ids = self.policy_inputs(c)
                 mapping = self.net.cells[c].global_ue_by_local
-                if arch in ('PF','MU_BASELINE','MU_PF_GREEDY','LDS1'):
-                    if arch == 'LDS1':
+                if arch in ('PF','MU_BASELINE','MU_PF_GREEDY','LDS1','LDS2'):
+                    if arch in ('LDS1','LDS2'):
                         shortlist, matrix = lds[c]
                     else:
                         from oran_scheduler.simulator.phase6_r_phy_bridge import shortlist_with_required_retries

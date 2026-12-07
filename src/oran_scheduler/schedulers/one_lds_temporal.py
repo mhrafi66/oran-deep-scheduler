@@ -80,6 +80,8 @@ class OneLDSLayerRecord:
     log_prob [C, 18] (sampled policy only, else None), indicator [C, 18] (v_m in {-1, +1}),
     decided [C, 18]: the RBG had at least one legal UE. It is False on RBGs held by HARQ
     retransmissions and on RBGs where only "no allocation" was legal.
+    gain [C, 18, 11]: change of the RBG's PF sum if that option is taken (0 for "no allocation" and
+    for illegal options); the off-policy (SACD / DSACD) reward is built from it.
     """
     state: torch.Tensor
     mask: torch.Tensor
@@ -88,6 +90,7 @@ class OneLDSLayerRecord:
     expert_actions: torch.Tensor
     indicator: torch.Tensor
     decided: torch.Tensor
+    gain: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -139,6 +142,32 @@ def layer_state(static: torch.Tensor, subband: torch.Tensor, d_count: torch.Tens
 
 
 @torch.no_grad()
+def score_options(mask: torch.Tensor, members: torch.Tensor, layer: int, score: ScoreFn,
+                  average: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """PF sum and estimated bits of every legal option of every RBG at one layer.
+
+    mask [C, 18, K + 1] legal options (K = "no allocation"); members [C, 18, layers] the current sets.
+    Returns pf [C, 18, K + 1] (PF sum of the RBG's set with the option added, -inf if illegal),
+    new_bits [C, 18, K + 1] (estimated bits of the added UE) and gain [C, 18, K + 1] (pf minus the
+    PF sum without any addition; 0 where illegal).
+    """
+    c_n, m_n, k1 = mask.shape
+    k_n = k1 - 1
+    new_bits = torch.zeros(c_n, m_n, k1, device=mask.device)
+    pf = torch.full((c_n, m_n, k1), float('-inf'), device=mask.device)
+    idx = mask.nonzero()                                                          # [N, 3] (c, m, j)
+    cur = members[idx[:, 0], idx[:, 1], :layer]                                   # [N, layer]
+    add = torch.where(idx[:, 2] < k_n, idx[:, 2], -1)[:, None]
+    sets = torch.cat([cur, add], 1)                                               # [N, layer + 1]
+    bits = score(sets, idx[:, 0], idx[:, 1]).to(pf.dtype)
+    avg = average[idx[:, 0, None], sets.clamp_min(0)]
+    pf[idx[:, 0], idx[:, 1], idx[:, 2]] = torch.where(sets >= 0, bits / avg, torch.zeros_like(bits)).sum(1)
+    new_bits[idx[:, 0], idx[:, 1], idx[:, 2]] = bits[:, -1]
+    gain = torch.where(mask, pf - pf[..., k_n:], torch.zeros_like(pf))
+    return pf, new_bits, gain
+
+
+@torch.no_grad()
 def one_lds_schedule(*, static: torch.Tensor, subband: torch.Tensor, kappa: torch.Tensor,
                      valid: torch.Tensor, candidate_ok: torch.Tensor, edge_ok: torch.Tensor,
                      reserved: torch.Tensor, need_bits: torch.Tensor, average: torch.Tensor,
@@ -170,18 +199,8 @@ def one_lds_schedule(*, static: torch.Tensor, subband: torch.Tensor, kappa: torc
         mask[..., :k_n] = can & edge_ok.transpose(1, 2) & ~in_set & ~reserved[..., None]
         mask[..., k_n] = True
         # Score every legal option of every RBG: the current set plus candidate j (j = K: nothing added).
-        new_bits = torch.zeros(c_n, NUM_RBGS, k_n + 1, device=device)
-        pf = torch.full((c_n, NUM_RBGS, k_n + 1), float('-inf'), device=device)
         # Always scored: the agent's own estimated bits drive the buffer filter of later layers.
-        idx = mask.nonzero()                                                      # [N, 3] (c, m, j)
-        cur = members[idx[:, 0], idx[:, 1], :layer]                               # [N, layer]
-        add = torch.where(idx[:, 2] < k_n, idx[:, 2], -1)[:, None]
-        sets = torch.cat([cur, add], 1)                                           # [N, layer + 1]
-        bits = score(sets, idx[:, 0], idx[:, 1]).to(pf.dtype)
-        avg = average[idx[:, 0, None], sets.clamp_min(0)]
-        pf_sum = torch.where(sets >= 0, bits / avg, torch.zeros_like(bits)).sum(1)
-        pf[idx[:, 0], idx[:, 1], idx[:, 2]] = pf_sum
-        new_bits[idx[:, 0], idx[:, 1], idx[:, 2]] = bits[:, -1]
+        pf, new_bits, gain = score_options(mask, members, layer, score, average)
         if with_expert or follow_expert:
             expert = torch.full((c_n, NUM_RBGS), k_n, dtype=torch.long, device=device)
             budget = remaining.clone()
@@ -210,7 +229,7 @@ def one_lds_schedule(*, static: torch.Tensor, subband: torch.Tensor, kappa: torc
             indicator = torch.ones(c_n, NUM_RBGS, device=device)
         records.append(OneLDSLayerRecord(state=state, mask=mask, actions=actions, log_prob=log_prob,
                                          expert_actions=expert, indicator=indicator,
-                                         decided=mask[..., :k_n].any(-1)))
+                                         decided=mask[..., :k_n].any(-1), gain=gain))
         # Execute the agent's choice.
         chosen = actions < k_n
         cells, rbgs = chosen.nonzero(as_tuple=True)
@@ -233,6 +252,31 @@ def layer_rewards(record: OneLDSLayerRecord, layer: int, geomean_ratio: torch.Te
     scale = geomean_ratio if layer == 0 else torch.full_like(geomean_ratio, pairing_scale)
     r = record.indicator * record.decided
     return scale * r.sum(1) / record.decided.sum(1).clamp_min(1)
+
+
+def pf_increment_reward(gain: torch.Tensor, mask: torch.Tensor, actions: torch.Tensor,
+                        decided: torch.Tensor, cell_dims: int = 1) -> torch.Tensor:
+    """The paper's off-policy reward (Appendix D) for every decision; same shape as ``actions``.
+
+    The instantaneous PF-metric increment of the taken option (``gain``, the change of the RBG's PF
+    sum), divided per cell and TTI by the largest increment any legal UE offered, then clipped to
+    [-1, 1]. "No allocation" earns +1 if every legal UE would have lowered the PF sum, otherwise -1.
+    Undecided RBGs (no legal UE) get 0.
+
+    gain / mask: [C, ..., 11]; actions / decided: [C, ...]. The leading ``cell_dims`` dimensions index
+    one cell and TTI; normalization runs over the rest.
+    """
+    k_n = gain.shape[-1] - 1
+    cand_gain = torch.where(mask[..., :k_n], gain[..., :k_n], torch.full_like(gain[..., :k_n], float('-inf')))
+    best = cand_gain.amax(-1)                                                     # [C, ...]
+    flat = best.flatten(cell_dims)
+    scale = torch.where(torch.isfinite(flat), flat, torch.zeros_like(flat)).amax(-1).clamp_min(1e-12)
+    scale = scale.reshape(scale.shape + (1,) * (best.ndim - cell_dims))
+    taken = gain.gather(-1, actions[..., None]).squeeze(-1)
+    r = (taken / scale).clamp(-1, 1)
+    none = actions == k_n
+    r = torch.where(none, torch.where(best < 0, 1.0, -1.0), r)
+    return torch.where(decided, r, torch.zeros_like(r))
 
 
 class OneLDSPolicy:

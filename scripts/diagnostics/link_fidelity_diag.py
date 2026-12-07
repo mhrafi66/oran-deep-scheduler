@@ -21,7 +21,7 @@ Environment switches:
 * ``REPORT_AGE``, ``REPORT_PERIOD``, ``NMSE_DB``, ``SPEED_KMH``: CSI protocol overrides
   (defaults 2, 2, -20, 30 as in Campaign21).
 * ``PF_BUFFER_AWARE=1``: PF gives a UE only the RBGs its queue needs.
-* ``SCHEDULER``: ``PF`` (default), ``MU_BASELINE``, ``MU_PF_GREEDY`` or ``LDS1`` (needs ``LDS_CHECKPOINT``).
+* ``SCHEDULER``: ``PF`` (default), ``MU_BASELINE``, ``MU_PF_GREEDY`` or ``LDS1`` / ``LDS2`` (1LDS / 2LDS actor, needs ``LDS_CHECKPOINT``; ``LDS_EXPERT=1`` runs the 1LDS PF expert).
 * ``USERS``: UEs per cell (default 40; Nokia trains with 20 and evaluates with 10).
 * ``CACHE_TTIS``: TTIs of all-UE channels kept in GPU memory (default ``auto``: sized from free memory).
 * ``CHANNEL_BATCHING``: ``ue`` (bit-exact per-UE draws, default) or ``cell`` (fast batched).
@@ -71,11 +71,17 @@ CHANNEL_BATCHING = os.environ.get('CHANNEL_BATCHING', 'ue')
 # Baseline scheduler: PF (single-user), MU_BASELINE or MU_PF_GREEDY (the anchor paper's MU-MIMO comparators).
 SCHEDULER = os.environ.get('SCHEDULER', 'PF')
 MU_MAX_UES = int(os.environ.get('MU_MAX_UES', '4'))
-if SCHEDULER not in ('PF', 'MU_BASELINE', 'MU_PF_GREEDY', 'LDS1'):
+if SCHEDULER not in ('PF', 'MU_BASELINE', 'MU_PF_GREEDY', 'LDS1', 'LDS2'):
     raise ValueError(f'Unknown SCHEDULER {SCHEDULER!r}')
 # LDS1: a trained 1LDS actor (scripts/train_1lds_ppo.py checkpoint), run greedily as in the paper.
 LDS_CHECKPOINT = os.environ.get('LDS_CHECKPOINT', '')
 POLICY = None
+if SCHEDULER == 'LDS2':
+    from oran_scheduler.schedulers.two_lds_temporal import TwoLDSActor, TwoLDSPolicy
+    _actor = TwoLDSActor().to('cuda:0')
+    _actor.load_state_dict(torch.load(LDS_CHECKPOINT, map_location='cuda:0')['actor'])
+    _actor.eval()
+    POLICY = TwoLDSPolicy(_actor, greedy=True)
 if SCHEDULER == 'LDS1':
     from oran_scheduler.rl.ppo_actor import OneLDSPPOActor, OneLDSPPOActorConfig
     from oran_scheduler.schedulers.one_lds_temporal import OneLDSPolicy
