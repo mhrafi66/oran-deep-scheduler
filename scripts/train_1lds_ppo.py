@@ -75,6 +75,7 @@ OUT = sys.argv[2]
 os.makedirs(OUT, exist_ok=True)
 env = os.environ.get
 TRAFFIC = env('TRAFFIC', 'nokia_train')
+XR_UES = int(env('XR_UES', '0'))          # deadline_v1: XR UEs per cell
 USERS = int(env('USERS', '20'))
 FIDELITY = env('FIDELITY', 'system_level')
 HARQ = int(env('HARQ_PROCESSES', '8'))
@@ -106,7 +107,7 @@ torch.manual_seed(SEED)
 protocol = TemporalProtocol(active_cells=CELLS, users=USERS, prbs=18, injection=TRAIN_TTIS, deadline=512, ack_delay=2,
                             report_age=REPORT_AGE, report_period=REPORT_PERIOD, missing=.05, nmse_db=-20,
                             speed_kmh=SPEED, packet_bytes=128, arrival_probability=.35, traffic=TRAFFIC,
-                            harq_processes=HARQ)
+                            harq_processes=HARQ, xr_ues=XR_UES)
 world = TemporalWorld(protocol, layout_seed=27111901 + DROP, cohort_seed=91000 + DROP,
                       prices=torch.zeros(21, 43, dtype=torch.float64), version=0, device=DEV,
                       fidelity=parse_fidelity(FIDELITY), pf_buffer_aware=True, mu_max_ues=LAYERS,

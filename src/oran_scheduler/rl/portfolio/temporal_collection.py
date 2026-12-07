@@ -240,7 +240,7 @@ class TemporalWorld:
             return olla.offsets_at([None if g in self.in_transit else self.owner[g] for g in range(r.count)])
         return olla.offsets(r.count // self.p.users, self.p.users)
 
-    def _mu_sds(self, arch, c, state, rates, shortlist, first_layer):
+    def _mu_sds(self, arch, c, state, rates, shortlist, first_layer, history=None):
         """Spatial-domain step of the MU-MIMO comparators: co-schedule more UEs on the SU-PF RBGs.
 
         ``first_layer`` is the [8, 18] local-UE matrix of the buffer-aware SU-PF. Returns the same
@@ -270,7 +270,7 @@ class TemporalWorld:
             need = {u: 8 * unsent[u] * 1.25 for u in shortlist}   # same headroom as the SU-PF
         growable = torch.tensor([int(first_layer[0, b]) >= 0 and int(first_layer[0, b]) not in retry
                                  and bool(edge[int(first_layer[0, b]), b]) for b in range(18)])
-        hist = self.pf[c]
+        hist = self.pf[c] if history is None else history
         backoff = torch.as_tensor(self.olla_backoff(), dtype=torch.float32, device=self.device)
         snap, eff = report.csi_snapshot[0], report.effective_channels[0]
 
@@ -280,7 +280,7 @@ class TemporalWorld:
                                        interference=r.interference, backoff_db=backoff, power=r.power,
                                        noise=r.noise, data_re=data_re, ues=physical, rbgs=rbgs)
 
-        return reported_sds(mode='baseline' if arch == 'MU_BASELINE' else 'pf_greedy', first_layer=first_layer,
+        return reported_sds(mode='baseline' if arch in ('MU_BASELINE', 'MU_MLWDF') else 'pf_greedy', first_layer=first_layer,
                             candidates=list(shortlist), candidate_ok=ok, edge_ok=edge, growable=growable,
                             rank={u: int(rank_all[mapping[u]]) for u in local},
                             average={u: max(hist.floor, hist.averages[u]) for u in local},
@@ -433,22 +433,31 @@ class TemporalWorld:
             if c < self.p.active_cells:
                 state,rates,ids = self.policy_inputs(c)
                 mapping = self.net.cells[c].global_ue_by_local
-                if arch in ('PF','MU_BASELINE','MU_PF_GREEDY','LDS1','LDS2'):
+                if arch in ('PF','MU_BASELINE','MU_PF_GREEDY','MU_MLWDF','LDS1','LDS2'):
                     if arch in ('LDS1','LDS2'):
                         shortlist, matrix = lds[c]
                     else:
                         from oran_scheduler.simulator.phase6_r_phy_bridge import shortlist_with_required_retries
+                        hist = self.pf[c]
+                        if arch == 'MU_MLWDF':
+                            # M-LWDF: the MU Baseline pipeline ranked by a_i W_i r_i / R_i (schedulers/mlwdf.py).
+                            from oran_scheduler.schedulers.mlwdf import mlwdf_weights, weighted_history
+                            weights = mlwdf_weights(state.packets, t, lambda u: self.p.flow_type(u % self.p.users),
+                                                    self.slots)
+                            hist = weighted_history(hist, weights)
+                            score = rates.mean(dim=1).cpu().tolist()
+                            ids = sorted(ids, key=lambda u: (-score[u] / hist.averages[u], u))
                         shortlist=shortlist_with_required_retries(state,ids)
                         allowed=torch.zeros(self.slots,dtype=torch.bool,device=self.device)
                         if shortlist:allowed[list(shortlist)]=True
                         matrix = reported_su_pf_allocation(public=state.packets,
                            eligible=allowed & state.tensors.eligible[:self.slots].to(self.device),
-                           reported_scores=rates,history=self.pf[c],retry_reservations=state.retry_reservations,
+                           reported_scores=rates,history=hist,retry_reservations=state.retry_reservations,
                            **({'data_re_per_rbg': rates.new_tensor([(b-a)*self.fidelity.data_re_per_prb/12
                                                                      for a,b in r.geometry.sc_spans])}
                               if self.pf_buffer_aware else {}))
-                        if arch in ('MU_BASELINE','MU_PF_GREEDY'):
-                            matrix = self._mu_sds(arch, c, state, rates, shortlist, matrix)
+                        if arch in ('MU_BASELINE','MU_PF_GREEDY','MU_MLWDF'):
+                            matrix = self._mu_sds(arch, c, state, rates, shortlist, matrix, history=hist)
                     physical_matrix=matrix
                     positions=torch.full((self.slots+1,),-1,dtype=torch.long,device=self.device)
                     for j,u in enumerate(shortlist):positions[u]=j

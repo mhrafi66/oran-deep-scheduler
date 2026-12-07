@@ -21,11 +21,14 @@ Environment switches:
 * ``REPORT_AGE``, ``REPORT_PERIOD``, ``NMSE_DB``, ``SPEED_KMH``: CSI protocol overrides
   (defaults 2, 2, -20, 30 as in Campaign21).
 * ``PF_BUFFER_AWARE=1``: PF gives a UE only the RBGs its queue needs.
-* ``SCHEDULER``: ``PF`` (default), ``MU_BASELINE``, ``MU_PF_GREEDY`` or ``LDS1`` / ``LDS2`` (1LDS / 2LDS actor, needs ``LDS_CHECKPOINT``; ``LDS_EXPERT=1`` runs the 1LDS PF expert).
+* ``SCHEDULER``: ``PF`` (default), ``MU_BASELINE``, ``MU_PF_GREEDY``, ``MU_MLWDF`` (deadline-aware) or ``LDS1`` / ``LDS2`` (1LDS / 2LDS actor, needs ``LDS_CHECKPOINT``; ``LDS_EXPERT=1`` runs the 1LDS PF expert).
 * ``USERS``: UEs per cell (default 40; Nokia trains with 20 and evaluates with 10).
 * ``CACHE_TTIS``: TTIs of all-UE channels kept in GPU memory (default ``auto``: sized from free memory).
 * ``CHANNEL_BATCHING``: ``ue`` (bit-exact per-UE draws, default) or ``cell`` (fast batched).
-* ``TRAFFIC``: ``legacy`` (default), ``nokia_train`` or ``qos_mix`` (see ``phase4_temporal_protocol``).
+* ``TRAFFIC``: ``legacy`` (default), ``nokia_train``, ``qos_mix`` or ``deadline_v1`` (see ``phase4_temporal_protocol``).
+* ``XR_UES=N``: XR UEs per cell for ``deadline_v1`` (the swept load).
+  Deadline profiles also get summary ``deadline``: per flow type, packets on time (pooled, Wilson 95% interval)
+  and the share of satisfied UEs (docs/EVALUATION_SPEC_DEADLINE_TRAFFIC.md).
   Non-legacy profiles default to DEADLINE=512 (the longest best-effort budget).
 * ``HARQ_PROCESSES=N``: HARQ processes per UE (default 1 = stop and wait; NR uses 8).
 * ``WARMUP=N``: count statistics (on-time bytes, per-UE throughput, link summary) only from TTI N on.
@@ -56,6 +59,7 @@ FIDELITY = parse_fidelity(os.environ.get('FIDELITY', 'legacy'))
 
 ORACLE = os.environ.get('ORACLE_LA') == '1'
 TRAFFIC = os.environ.get('TRAFFIC', 'legacy')
+XR_UES = int(os.environ.get('XR_UES', '0'))
 DEADLINE = int(os.environ.get('DEADLINE', '8' if TRAFFIC == 'legacy' else '512'))
 WARMUP = int(os.environ.get('WARMUP', '0'))
 HARQ_PROCESSES = int(os.environ.get('HARQ_PROCESSES', '1'))
@@ -71,7 +75,7 @@ CHANNEL_BATCHING = os.environ.get('CHANNEL_BATCHING', 'ue')
 # Baseline scheduler: PF (single-user), MU_BASELINE or MU_PF_GREEDY (the anchor paper's MU-MIMO comparators).
 SCHEDULER = os.environ.get('SCHEDULER', 'PF')
 MU_MAX_UES = int(os.environ.get('MU_MAX_UES', '4'))
-if SCHEDULER not in ('PF', 'MU_BASELINE', 'MU_PF_GREEDY', 'LDS1', 'LDS2'):
+if SCHEDULER not in ('PF', 'MU_BASELINE', 'MU_PF_GREEDY', 'MU_MLWDF', 'LDS1', 'LDS2'):
     raise ValueError(f'Unknown SCHEDULER {SCHEDULER!r}')
 # LDS1: a trained 1LDS actor (scripts/train_1lds_ppo.py checkpoint), run greedily as in the paper.
 LDS_CHECKPOINT = os.environ.get('LDS_CHECKPOINT', '')
@@ -111,7 +115,7 @@ protocol = TemporalProtocol(active_cells=cells, users=USERS, prbs=18, injection=
                             report_age=REPORT_AGE, report_period=REPORT_PERIOD, missing=.05,
                             nmse_db=NMSE_DB, speed_kmh=SPEED_KMH,
                             packet_bytes=128, arrival_probability=.35, traffic=TRAFFIC,
-                            harq_processes=HARQ_PROCESSES)
+                            harq_processes=HARQ_PROCESSES, xr_ues=XR_UES)
 DRAIN = int(os.environ.get('DRAIN', str(protocol.total - protocol.injection)))
 RUN_TTIS = min(protocol.total, protocol.injection + DRAIN)
 if not 0 <= WARMUP < RUN_TTIS:
@@ -123,6 +127,34 @@ confirmed = defaultdict(float)   # global UE -> ACK-confirmed bytes after warm-u
 handover_stats = []
 i_seen, olla_stats = [], []
 now = {'tti': 0}
+# Per-packet deadline ledger: global UE -> [on time, late or dropped, unresolved] packet counts.
+deadline_ue = defaultdict(lambda: [0, 0, 0])
+DEADLINE_MARGIN = 10      # TTIs after a deadline for the late verdict (HARQ feedback) to reach the ledger
+
+
+def collect_deadline_packets(world):
+    """Count packets of deadline flows (budget < 512 TTIs) that arrived after the warm-up and whose
+    deadline (plus a feedback margin) falls inside the run, so the selection depends on arrival times only.
+    A handed-over packet is counted once, in the cell that resolved it."""
+    for c in range(cells):
+        for row in world.net.cells[c].world.packet_world.records():
+            o = row.offer
+            if (row.handed_out_tti is not None or o.deadline_tti is None or o.arrival_tti < WARMUP
+                    or o.deadline_tti + DEADLINE_MARGIN >= RUN_TTIS):
+                continue
+            if row.timely_completion_ack_tti is not None:
+                verdict, when = 0, row.final_decode_tti
+            elif row.failed_original_tti is not None:
+                verdict, when = 1, row.failed_original_tti
+            else:
+                verdict, when = 2, RUN_TTIS - 1
+            g = world.owner_at(c, o.ue_index, when)
+            if g is None:
+                continue
+            kind = protocol.flow_type(g % USERS)
+            if kind is None or kind.pdb_ttis >= 512:
+                continue
+            deadline_ue[g][verdict] += 1
 
 
 def db(x):
@@ -245,6 +277,7 @@ for k in range(cohorts):
             for u, (a, b) in enumerate(zip(tim, fail)):
                 outcome[f'timely_c{protocol.class_for(u % USERS)}'] += a
                 outcome[f'failed_c{protocol.class_for(u % USERS)}'] += b
+    collect_deadline_packets(world)
     if world.handover:
         log = world.handover_log
         # Ping-pong: back to the cell it left within 1 s (3GPP TR 36.839 style).
@@ -298,7 +331,7 @@ summary = dict(
     power_per_subcarrier_w=world.radio.power, noise_per_subcarrier_w=world.radio.noise,
 )
 summary['by_10tti'] = link_windows(measured_rows)
-summary.update(scheduler=SCHEDULER, lds_checkpoint=LDS_CHECKPOINT, mu_max_ues=MU_MAX_UES, harq_processes=HARQ_PROCESSES, traffic=TRAFFIC, warmup_ttis=WARMUP, run_ttis=RUN_TTIS, injection_ttis=protocol.injection)
+summary.update(xr_ues=XR_UES, scheduler=SCHEDULER, lds_checkpoint=LDS_CHECKPOINT, mu_max_ues=MU_MAX_UES, harq_processes=HARQ_PROCESSES, traffic=TRAFFIC, warmup_ttis=WARMUP, run_ttis=RUN_TTIS, injection_ttis=protocol.injection)
 if TRAFFIC != 'legacy':
     # Best-effort flows (class 2) "fail" mostly by queue overflow of full-buffer chunks, which says nothing
     # about deadlines. On-time statistics for these profiles use the deadline classes only.
@@ -327,9 +360,39 @@ if seconds > 0:
         kind = protocol.flow_type(u)
         kinds['all'].append(v)
         kinds[kind.name if kind else f'class{u % 3}'].append(v)
+    if 'ftp3' in kinds or 'full_buffer' in kinds:
+        kinds['best_effort'] = kinds.get('ftp3', []) + kinds.get('full_buffer', [])
     summary['kpi'] = {name: nokia_kpis(v) for name, v in kinds.items()}
     summary['kpi']['cell_throughput_mbps_mean'] = round(sum(per_ue.values()) / cells, 3)
     summary['ue_throughput_mbps'] = {f'{c}:{u}': round(v, 4) for (c, u), v in per_ue.items()}
+# Satisfied UE: at least this share of its packets on time (TR 38.838 XR 99%; VoIP 98%; others 99%).
+SATISFIED_AT = {'xr_cg': .99, 'voip': .98}
+
+
+def wilson(k, n, z=1.96):
+    if n == 0:
+        return [float('nan'), float('nan')]
+    p, d = k / n, 1 + z * z / n
+    mid, half = (p + z * z / (2 * n)) / d, z * (p * (1 - p) / n + z * z / (4 * n * n)) ** .5 / d
+    return [round(mid - half, 5), round(mid + half, 5)]
+
+
+if deadline_ue:
+    by_kind = defaultdict(list)
+    for g, counts in deadline_ue.items():
+        by_kind[protocol.flow_type(g % USERS).name].append((g, counts))
+    summary['deadline'] = {}
+    for name, items in sorted(by_kind.items()):
+        on, late, open_ = (sum(c[i] for _, c in items) for i in range(3))
+        n = on + late + open_
+        need = SATISFIED_AT.get(name, .99)
+        shares = [c[0] / max(1, sum(c)) for _, c in items if sum(c) > 0]
+        summary['deadline'][name] = dict(
+            ues=len(shares), packets=n, on_time=on, late=late, unresolved=open_,
+            on_time_fraction=round(on / max(1, n), 5), on_time_ci95=wilson(on, n),
+            satisfied_threshold=need, satisfied_fraction=round(sum(x >= need for x in shares) / max(1, len(shares)), 4),
+            per_ue_on_time_q05_50=[round(float(v), 4) for v in np.quantile(shares, [.05, .5])] if shares else [])
+    summary['deadline_per_ue'] = {str(g): c for g, c in deadline_ue.items()}
 if handover_stats:
     summary['handover'] = handover_stats
 if i_seen:
