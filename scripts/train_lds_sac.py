@@ -71,6 +71,8 @@ XR_UES = int(env('XR_UES', '0'))          # deadline_v1: XR UEs per cell
 USERS = int(env('USERS', '20'))
 FIDELITY = env('FIDELITY', 'system_level')
 HARQ = int(env('HARQ_PROCESSES', '8'))
+ACK_DELAY = int(env('ACK_DELAY', '2'))           # HARQ feedback delay in TTIs
+RLC_SEGMENTATION = env('RLC_SEGMENTATION', '0') == '1'   # several segments of one packet in flight
 REPORT_PERIOD, REPORT_AGE = int(env('REPORT_PERIOD', '10')), int(env('REPORT_AGE', '4'))
 SPEED = float(env('SPEED_KMH', '30'))
 LAYERS = int(env('MU_MAX_UES', '4'))
@@ -88,10 +90,11 @@ STATE = 410 if DESIGN == '1LDS' else TWO_LDS_STATE_SIZE
 
 torch.manual_seed(SEED)
 gen = torch.Generator(device=DEV).manual_seed(SEED + 11)
-protocol = TemporalProtocol(active_cells=CELLS, users=USERS, prbs=18, injection=TRAIN_TTIS, deadline=512, ack_delay=2,
+protocol = TemporalProtocol(active_cells=CELLS, users=USERS, prbs=18, injection=TRAIN_TTIS, deadline=512, ack_delay=ACK_DELAY,
                             report_age=REPORT_AGE, report_period=REPORT_PERIOD, missing=.05, nmse_db=-20,
                             speed_kmh=SPEED, packet_bytes=128, arrival_probability=.35, traffic=TRAFFIC,
-                            harq_processes=HARQ, xr_ues=XR_UES)
+                            harq_processes=HARQ, xr_ues=XR_UES,
+                            rlc_segmentation=RLC_SEGMENTATION)
 world = TemporalWorld(protocol, layout_seed=27111901 + DROP, cohort_seed=91000 + DROP,
                       prices=torch.zeros(21, 43, dtype=torch.float64), version=0, device=DEV,
                       fidelity=parse_fidelity(FIDELITY), pf_buffer_aware=True, mu_max_ues=LAYERS,

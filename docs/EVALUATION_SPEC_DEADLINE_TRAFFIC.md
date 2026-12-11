@@ -218,4 +218,19 @@ How to run: `TRAFFIC=deadline_v1 XR_UES=<2|4|6|8>`, with the batch-M settings, `
 
 ## 9. Change log after the freeze
 
-(none yet)
+**2026-12-11: two simulator corrections, then a full re-run (`deadline_v2` results).**
+
+A realism review of the simulator against the O-RAN downlink workflow (core network -> CU -> DU -> UE) found
+two places where the world differed from a real network. Both are fixed for **every** scheduler, ours and the
+comparators alike, and every result in this spec is re-run under the corrected world. The traffic, load points,
+drops, metrics and win rule are unchanged. Details: `docs/SIMULATOR_STEP6_RLC_HARQ.md`.
+
+1. **RLC segmentation** (`RLC_SEGMENTATION=1`). The packet world allowed one transport block in flight per
+   packet, so a 16.7 kB XR frame could be served at most every other slot. A real RLC entity sends segments of
+   one SDU in consecutive slots on different HARQ processes (TS 38.322). The switch implements that.
+2. **HARQ feedback delay** 2 -> **4 TTIs (2 ms)** (`ACK_DELAY=4`). ECC Report 296 (CEPT, 30 kHz SCS) gives a
+   downlink HARQ round-trip time of 2-3 ms for slot-based scheduling (Table 3) and 1.77 ms for DDDSU only with
+   2-symbol mini-slots (Table 4). The old 1 ms was below both; 2 ms is the lower end of the slot-based range.
+
+The 10-TTI feedback margin of section 4 still covers the new delay. The results under the old world stay in
+`docs/DEADLINE_V1_COMPARATOR_RESULTS.md` for the record; the re-run is reported separately.
