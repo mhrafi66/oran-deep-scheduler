@@ -8,7 +8,12 @@ wait); with ``harq_processes=N`` a UE may have up to N transport blocks in
 flight, one new or retransmitted TB per UE per TTI, a ready retransmission
 first (see :func:`harq_new_data_blocked`). A packet never has more than one TB
 in flight, so its bytes are still confirmed in order; a UE with several
-packets fills its processes from different packets. One attempt outcome per
+packets fills its processes from different packets. With
+``rlc_segmentation=True`` (off by default) a packet is instead cut into
+segments like an RLC SDU: several segments of one packet may be in flight on
+different HARQ processes at once, ACKs may confirm them out of order, and the
+bytes of a segment whose HARQ process gives up are resent first (RLC ARQ). The
+packet completes when every byte is ACKed. One attempt outcome per
 TB; soft combining, if any, is applied by the link layer through the TB error
 rate. Physical link adaptation is supplied externally.
 Private decode results never modify public packet state before the ACK/NACK
@@ -21,7 +26,7 @@ PublicCellObservation.  Event and ledger access are for accounting/training.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import random
 from oran_scheduler.utils.event_rng import event_uniform
 from typing import Callable, Mapping, Sequence
@@ -30,6 +35,28 @@ from oran_scheduler.simulator.service_aware_traffic import (
     FlowKey, FlowPacketArrival, QoSFlowSpec,
 )
 from oran_scheduler.simulator.service_aware_transmission import DownlinkTB
+
+
+def _merge_interval(intervals: list, start: int, end: int) -> list:
+    """Sorted, disjoint [start, end) intervals with one more interval merged in."""
+    out, s, e = [], start, end
+    for a, b in intervals:
+        if b < s or a > e:
+            out.append((a, b))
+        else:
+            s, e = min(a, s), max(b, e)
+    out.append((s, e))
+    return sorted(out)
+
+
+def _remove_interval(intervals: list, start: int, end: int) -> list:
+    """Remove [start, end), which must lie inside one of the intervals."""
+    for i, (a, b) in enumerate(intervals):
+        if a <= start and end <= b:
+            pieces = [(a, start)] if a < start else []
+            pieces += [(end, b)] if end < b else []
+            return intervals[:i] + pieces + intervals[i + 1:]
+    raise AssertionError("Segment is not inside a resendable gap")
 
 
 @dataclass(frozen=True)
@@ -239,6 +266,11 @@ class _Packet:
     late_completion_ack_tti: int | None = None
     dropped: bool = False
     handed_out_tti: int | None = None
+    # rlc_segmentation only: ACKed byte intervals (possibly out of order), their total, and the gaps
+    # below reserved_end whose HARQ process gave up (to be resent before new bytes).
+    acked: list = field(default_factory=list)
+    acked_bytes: int = 0
+    holes: list = field(default_factory=list)
 
 
 @dataclass
@@ -264,7 +296,7 @@ class Phase4PacketWorld:
     def __init__(self, *, num_ues: int, flows: Sequence[QoSFlowSpec],
                  origin_cell_id: int = 0, seed: int = 0,
                  feedback_delay_ttis: int = 2, max_transmissions: int = 3,
-                 harq_processes: int = 1):
+                 harq_processes: int = 1, rlc_segmentation: bool = False):
         for name, val, lower in (("num_ues", num_ues, 1),
                                  ("harq_processes", harq_processes, 1),
                                  ("origin_cell_id", origin_cell_id, 0),
@@ -273,6 +305,8 @@ class Phase4PacketWorld:
                                  ("max_transmissions", max_transmissions, 1)):
             if type(val) is not int or val < lower:
                 raise ValueError(f"{name} must be an integer >= {lower}")
+        if type(rlc_segmentation) is not bool:
+            raise ValueError("rlc_segmentation must be a bool")
         specs = tuple(flows)
         if not specs:
             raise ValueError("At least one flow is required")
@@ -288,6 +322,7 @@ class Phase4PacketWorld:
         self.feedback_delay_ttis = feedback_delay_ttis
         self.max_transmissions = max_transmissions
         self.harq_processes = harq_processes
+        self.rlc_segmentation = rlc_segmentation
         self._seed = seed
         self.reset()
 
@@ -329,14 +364,34 @@ class Phase4PacketWorld:
         return (p.timely_completion_ack_tti is None and p.failed_original_tti is None
                 and p.handed_out_tti is None)
 
+    def _acked(self, p: _Packet) -> int:
+        """Confirmed bytes of ``p`` (all ACKed bytes with RLC segmentation, else the in-order prefix)."""
+        return p.acked_bytes if self.rlc_segmentation else p.confirmed_end
+
+    def _complete(self, p: _Packet) -> bool:
+        return self._acked(p) == p.offer.size_bytes
+
+    def _in_flight(self, p: _Packet) -> int:
+        if self.rlc_segmentation:
+            return p.reserved_end - p.acked_bytes - sum(b - a for a, b in p.holes)
+        return p.reserved_end - p.confirmed_end
+
     def _public_backlog(self, p: _Packet) -> int:
-        return 0 if p.dropped else p.offer.size_bytes - p.confirmed_end
+        return 0 if p.dropped else p.offer.size_bytes - self._acked(p)
 
     def _has_pending_span(self, packet_id: int) -> bool:
         return any(any(s.packet_id == packet_id for s in proc.manifest)
                    for proc in self._pending.values())
 
     def _release(self, proc: _PendingTB):
+        if self.rlc_segmentation:
+            # The bytes go back to the packet as a gap; the next TB resends them first.
+            for span in proc.manifest:
+                p = self._packets[span.packet_id]
+                if span.end > p.reserved_end or any(a < span.end and span.start < b for a, b in p.acked):
+                    raise AssertionError("Released segment was never reserved or is already ACKed")
+                p.holes = _merge_interval(p.holes, span.start, span.end)
+            return
         for span in proc.manifest:
             p = self._packets[span.packet_id]
             if p.reserved_end != span.end or p.confirmed_end != span.start:
@@ -346,14 +401,22 @@ class Phase4PacketWorld:
     def _confirm(self, proc: _PendingTB, *, ack_tti: int):
         for span in proc.manifest:
             p = self._packets[span.packet_id]
-            if p.dropped or p.confirmed_end != span.start or p.reserved_end != span.end:
-                raise AssertionError("ACK manifest differs from reserved original bytes")
-            p.confirmed_end = span.end
-            p.reserved_end = span.end
+            if self.rlc_segmentation:
+                if (p.dropped or span.end > p.reserved_end
+                        or any(a < span.end and span.start < b for a, b in p.acked + p.holes)):
+                    raise AssertionError("ACK manifest differs from reserved original bytes")
+                p.acked = _merge_interval(p.acked, span.start, span.end)
+                p.acked_bytes += span.size_bytes
+                p.confirmed_end = p.acked[0][1] if p.acked[0][0] == 0 else 0
+            else:
+                if p.dropped or p.confirmed_end != span.start or p.reserved_end != span.end:
+                    raise AssertionError("ACK manifest differs from reserved original bytes")
+                p.confirmed_end = span.end
+                p.reserved_end = span.end
             self._emit(PacketEvent(ack_tti, span.packet_id, "confirmed_range",
                                    p.offer.size_bytes, span.start, span.end,
                                    proc.last_attempt_tti))
-            if p.confirmed_end == p.offer.size_bytes:
+            if self._complete(p):
                 self._by_flow[(p.offer.ue_index,p.offer.flow_id)].pop(span.packet_id,None)
                 self._unsettled.pop(span.packet_id,None)
                 p.final_decode_tti = proc.last_attempt_tti
@@ -542,6 +605,7 @@ class Phase4PacketWorld:
         transfer.packets.append(HandedPacket(o.flow_id, o.size_bytes, p.confirmed_end, o.arrival_tti, o.deadline_tti))
         p.handed_out_tti = tti
         p.reserved_end = p.confirmed_end
+        p.holes = []
         self._by_flow[(o.ue_index, o.flow_id)].pop(o.packet_id, None)
         self._unsettled.pop(o.packet_id, None)
         self.handed_out_bytes += o.size_bytes
@@ -582,6 +646,8 @@ class Phase4PacketWorld:
                 offer = PacketOffer(ident, self.origin_cell_id, ue, h.flow_id, self._specs[key].five_qi,
                                     h.original_size_bytes, h.arrival_tti, h.deadline_tti, True)
                 p = _Packet(offer, confirmed_end=h.confirmed_bytes, reserved_end=h.confirmed_bytes)
+                if self.rlc_segmentation and h.confirmed_bytes:
+                    p.acked, p.acked_bytes = [(0, h.confirmed_bytes)], h.confirmed_bytes
                 self._packets[ident] = p
                 self._by_flow[key][ident] = None
                 self._unsettled[ident] = None
@@ -591,7 +657,20 @@ class Phase4PacketWorld:
                     self._fail(p, tti)    # expired while the UE was detached
 
     def _sendable(self, p: _Packet) -> int:
-        """Bytes of ``p`` a new TB may take: none while one of its TBs is in flight (multi-process)."""
+        """Bytes of ``p`` a new TB may take.
+
+        Legacy rule: none while one of its TBs is in flight (multi-process). With RLC segmentation:
+        the gaps to resend plus the bytes never sent.
+        """
+        if self.rlc_segmentation:
+            # PDCP discard: once a dropping flow's deadline has passed, no new segment of the packet goes
+            # out. Segments already in flight still resolve (one decoded by the deadline can complete it on
+            # time); then the packet fails at the next boundary, as in the legacy rule.
+            tti = self._active_tti
+            if (tti is not None and p.offer.deadline_tti is not None and tti > p.offer.deadline_tti
+                    and self._specs[(p.offer.ue_index, p.offer.flow_id)].expiry_policy == "drop"):
+                return 0
+            return sum(b - a for a, b in p.holes) + p.offer.size_bytes - p.reserved_end
         if self.harq_processes > 1 and p.reserved_end > p.confirmed_end:
             return 0
         return p.offer.size_bytes - p.reserved_end
@@ -602,12 +681,12 @@ class Phase4PacketWorld:
             packets = []
             for ident in self._by_flow[key]:
                 p = self._packets[ident]
-                if p.dropped or p.confirmed_end == p.offer.size_bytes:
+                if p.dropped or self._complete(p):
                     continue
                 packets.append(PublicPacket(
                     p.offer.packet_id, p.offer.flow_id, p.offer.size_bytes,
-                    p.confirmed_end, self._sendable(p),
-                    p.reserved_end - p.confirmed_end,
+                    self._acked(p), self._sendable(p),
+                    self._in_flight(p),
                     p.offer.arrival_tti, p.offer.deadline_tti,
                     p.failed_original_tti is not None,
                 ))
@@ -636,7 +715,21 @@ class Phase4PacketWorld:
         remaining = requested
         for ident in self._by_flow[key]:
             p = self._packets[ident]
-            if p.dropped or p.confirmed_end == p.offer.size_bytes:
+            if p.dropped or self._complete(p):
+                continue
+            if self.rlc_segmentation:
+                if not self._sendable(p):
+                    continue
+                # Gaps first (RLC retransmissions go before new data), then never-sent bytes.
+                for a, b in p.holes + [(p.reserved_end, p.offer.size_bytes)]:
+                    take = min(b - a, remaining)
+                    if take:
+                        spans.append(PacketRange(ident, a, a + take))
+                        remaining -= take
+                    if remaining == 0:
+                        break
+                if remaining == 0:
+                    break
                 continue
             available = self._sendable(p)
             take = min(available, remaining)
@@ -699,6 +792,9 @@ class Phase4PacketWorld:
         for ue, spans in new_manifests.items():
             for span in spans:
                 p = self._packets[span.packet_id]
+                if self.rlc_segmentation and span.start < p.reserved_end:
+                    p.holes = _remove_interval(p.holes, span.start, span.end)
+                    continue
                 if p.reserved_end != span.start:
                     raise AssertionError("Manifest overlaps existing packet reservation")
                 p.reserved_end = span.end
@@ -738,7 +834,7 @@ class Phase4PacketWorld:
 
     def records(self) -> tuple[PacketLedgerRow, ...]:
         """Publicly confirmed ledger only; no latent TB success flags."""
-        return tuple(PacketLedgerRow(p.offer, p.confirmed_end,
+        return tuple(PacketLedgerRow(p.offer, self._acked(p),
                                      p.timely_completion_ack_tti, p.final_decode_tti,
                                      p.failed_original_tti, p.late_completion_ack_tti,
                                      p.handed_out_tti)

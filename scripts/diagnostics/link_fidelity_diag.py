@@ -31,6 +31,8 @@ Environment switches:
   and the share of satisfied UEs (docs/EVALUATION_SPEC_DEADLINE_TRAFFIC.md).
   Non-legacy profiles default to DEADLINE=512 (the longest best-effort budget).
 * ``HARQ_PROCESSES=N``: HARQ processes per UE (default 1 = stop and wait; NR uses 8).
+* ``RLC_SEGMENTATION=1``: several segments of one packet may be in flight on different HARQ processes (real RLC);
+  default 0 keeps the legacy one-TB-per-packet rule. ``ACK_DELAY=N``: HARQ feedback delay in TTIs (default 2).
 * ``WARMUP=N``: count statistics (on-time bytes, per-UE throughput, link summary) only from TTI N on.
 * ``DRAIN=N``: TTIs to run after the last arrival (default: until every deadline has passed).
 
@@ -75,6 +77,10 @@ CHANNEL_BATCHING = os.environ.get('CHANNEL_BATCHING', 'ue')
 # Baseline scheduler: PF (single-user), MU_BASELINE or MU_PF_GREEDY (the anchor paper's MU-MIMO comparators).
 SCHEDULER = os.environ.get('SCHEDULER', 'PF')
 MU_MAX_UES = int(os.environ.get('MU_MAX_UES', '4'))
+# HARQ feedback delay in TTIs (transmission to the TTI the ACK/NACK is usable) and RLC-style segmentation
+# (several segments of one packet in flight at once); see docs/SIMULATOR_STEP6_RLC_HARQ.md.
+ACK_DELAY = int(os.environ.get('ACK_DELAY', '2'))
+RLC_SEGMENTATION = os.environ.get('RLC_SEGMENTATION', '0') == '1'
 if SCHEDULER not in ('PF', 'MU_BASELINE', 'MU_PF_GREEDY', 'MU_MLWDF', 'LDS1', 'LDS2'):
     raise ValueError(f'Unknown SCHEDULER {SCHEDULER!r}')
 # LDS1: a trained 1LDS actor (scripts/train_1lds_ppo.py checkpoint), run greedily as in the paper.
@@ -111,11 +117,12 @@ if ORACLE:
 
 cells = int(sys.argv[2]) if len(sys.argv) > 2 else 21
 cohorts = int(sys.argv[3]) if len(sys.argv) > 3 else 1
-protocol = TemporalProtocol(active_cells=cells, users=USERS, prbs=18, injection=INJECTION, deadline=DEADLINE, ack_delay=2,
+protocol = TemporalProtocol(active_cells=cells, users=USERS, prbs=18, injection=INJECTION, deadline=DEADLINE, ack_delay=ACK_DELAY,
                             report_age=REPORT_AGE, report_period=REPORT_PERIOD, missing=.05,
                             nmse_db=NMSE_DB, speed_kmh=SPEED_KMH,
                             packet_bytes=128, arrival_probability=.35, traffic=TRAFFIC,
-                            harq_processes=HARQ_PROCESSES, xr_ues=XR_UES)
+                            harq_processes=HARQ_PROCESSES, xr_ues=XR_UES,
+                            rlc_segmentation=RLC_SEGMENTATION)
 DRAIN = int(os.environ.get('DRAIN', str(protocol.total - protocol.injection)))
 RUN_TTIS = min(protocol.total, protocol.injection + DRAIN)
 if not 0 <= WARMUP < RUN_TTIS:
@@ -331,7 +338,7 @@ summary = dict(
     power_per_subcarrier_w=world.radio.power, noise_per_subcarrier_w=world.radio.noise,
 )
 summary['by_10tti'] = link_windows(measured_rows)
-summary.update(xr_ues=XR_UES, scheduler=SCHEDULER, lds_checkpoint=LDS_CHECKPOINT, mu_max_ues=MU_MAX_UES, harq_processes=HARQ_PROCESSES, traffic=TRAFFIC, warmup_ttis=WARMUP, run_ttis=RUN_TTIS, injection_ttis=protocol.injection)
+summary.update(ack_delay=ACK_DELAY, rlc_segmentation=RLC_SEGMENTATION, xr_ues=XR_UES, scheduler=SCHEDULER, lds_checkpoint=LDS_CHECKPOINT, mu_max_ues=MU_MAX_UES, harq_processes=HARQ_PROCESSES, traffic=TRAFFIC, warmup_ttis=WARMUP, run_ttis=RUN_TTIS, injection_ttis=protocol.injection)
 if TRAFFIC != 'legacy':
     # Best-effort flows (class 2) "fail" mostly by queue overflow of full-buffer chunks, which says nothing
     # about deadlines. On-time statistics for these profiles use the deadline classes only.

@@ -161,6 +161,9 @@ class TemporalProtocol:
     harq_processes: int = 1
     # deadline_v1 only: XR (cloud gaming) UEs per cell, the swept load.
     xr_ues: int = 0
+    # RLC-style segmentation (Phase4PacketWorld): several segments of one packet may be in flight on
+    # different HARQ processes. Off = the legacy rule (one TB in flight per packet), kept for replay.
+    rlc_segmentation: bool = False
 
     def __post_init__(self):
         for name, low, high in (('active_cells',1,21),('users',1,40),('injection',1,4096),
@@ -169,6 +172,8 @@ class TemporalProtocol:
             v = getattr(self,name)
             if type(v) is not int or not low <= v <= high:
                 raise ValueError(f'Invalid {name}')
+        if type(self.rlc_segmentation) is not bool:
+            raise ValueError('Invalid rlc_segmentation')
         if self.prbs not in (18,273) or not 0 <= self.missing <= 1 or not 0 <= self.arrival_probability <= 1:
             raise ValueError('Invalid BWP or probability')
         if not isfinite(self.nmse_db) or not -100 <= self.nmse_db <= 0 or not 0 <= self.speed_kmh <= 150:

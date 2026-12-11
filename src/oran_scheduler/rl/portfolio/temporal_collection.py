@@ -75,7 +75,8 @@ class TemporalWorld:
                      for u in users]
             packet = Phase4PacketWorld(num_ues=40,flows=flows,origin_cell_id=c,
                          seed=cohort_seed+c,feedback_delay_ttis=p.ack_delay,max_transmissions=3,
-                         harq_processes=p.harq_processes)
+                         harq_processes=p.harq_processes,
+                         rlc_segmentation=p.rlc_segmentation)
             region = PDSCHDataRegion() if self.fidelity.data_re_per_prb == 156 else PDSCHDataRegion(
                 num_pdsch_symbols=13, dmrs_re_per_prb={144: 12, 132: 24}[self.fidelity.data_re_per_prb])
             grants = NRGrantAssembler(bandwidth=self.radio.geometry.bandwidth,region=region,
