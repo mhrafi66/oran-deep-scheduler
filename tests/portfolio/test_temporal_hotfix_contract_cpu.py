@@ -9,9 +9,9 @@ import torch
 
 from oran_scheduler.phy.csi import compute_ideal_svd_csi
 from oran_scheduler.schedulers.allocation import CellAllocation
-from oran_scheduler.simulator.phase4_causal_phy import freeze_transmitter_from_report
-from oran_scheduler.simulator.phase4_frequency_geometry import Phase4FrequencyGeometry
-from oran_scheduler.simulator.service_aware_nr_grants import NRBandwidthPart
+from oran_scheduler.simulator.transmit_plan import freeze_transmitter_from_report
+from oran_scheduler.simulator.rbg_geometry import Phase4FrequencyGeometry
+from oran_scheduler.simulator.nr_grants import NRBandwidthPart
 
 
 @pytest.mark.parametrize("prbs,rbg_size", [(18, 1), (273, 16)])
@@ -49,10 +49,10 @@ def test_temporal_report_geometry_survives_rank_override(prbs, rbg_size):
 
 def test_silent_cell_flow_catalogue_matches_admitted_ue_identities():
     """Zero-traffic cells still expose configured zero-demand flow identities."""
-    from oran_scheduler.simulator.phase4_packet_world import Phase4PacketWorld
-    from oran_scheduler.simulator.phase4_training_world import Phase4TrainingWorld, Phase4CohortConfig
-    from oran_scheduler.simulator.service_aware_traffic import QoSFlowSpec
-    from oran_scheduler.simulator.service_aware_nr_grants import NRGrantAssembler, PDSCHDataRegion
+    from oran_scheduler.simulator.packets import Phase4PacketWorld
+    from oran_scheduler.simulator.cell_world import Phase4TrainingWorld, Phase4CohortConfig
+    from oran_scheduler.simulator.qos_flows import QoSFlowSpec
+    from oran_scheduler.simulator.nr_grants import NRGrantAssembler, PDSCHDataRegion
 
     users = tuple(range(12))
     flows = [QoSFlowSpec(u, 'service', (1, 2, 3)[u % 3], 10, pdb_ttis=3)

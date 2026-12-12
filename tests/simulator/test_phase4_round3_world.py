@@ -9,17 +9,17 @@ import pytest
 import torch
 
 from oran_scheduler.schedulers.allocation import CellAllocation
-from oran_scheduler.simulator.phase4_packet_world import Phase4PacketWorld
-from oran_scheduler.simulator.phase4_objective import Phase4DualController
-from oran_scheduler.simulator.phase4_observation import PublishedRadioTensors
-from oran_scheduler.simulator.phase4_training_world import (
+from oran_scheduler.simulator.packets import Phase4PacketWorld
+from oran_scheduler.simulator.objective import Phase4DualController
+from oran_scheduler.simulator.observation import PublishedRadioTensors
+from oran_scheduler.simulator.cell_world import (
     Phase4TrainingWorld, Phase4CohortConfig,
 )
-from oran_scheduler.simulator.service_aware_downlink import DownlinkSchedulingDecision
-from oran_scheduler.simulator.service_aware_nr_grants import (
+from oran_scheduler.simulator.downlink_decision import DownlinkSchedulingDecision
+from oran_scheduler.simulator.nr_grants import (
     NRBandwidthPart, PDSCHDataRegion, NRGrantAssembler, WholeGrantLink,
 )
-from oran_scheduler.simulator.service_aware_traffic import QoSFlowSpec, FlowPacketArrival
+from oran_scheduler.simulator.qos_flows import QoSFlowSpec, FlowPacketArrival
 
 
 def decision(*, candidate=0, ue=0, select=True, flow_bytes=None):
@@ -213,8 +213,8 @@ def test_retransmission_must_preserve_physical_grant_and_mcs():
 
 
 def test_duplicate_event_is_rejected_without_updating_ledger():
-    from oran_scheduler.simulator.phase4_objective import Phase4ObjectiveLedger
-    from oran_scheduler.simulator.phase4_packet_world import PacketEvent, PacketOffer
+    from oran_scheduler.simulator.objective import Phase4ObjectiveLedger
+    from oran_scheduler.simulator.packets import PacketEvent, PacketOffer
     ledger = Phase4ObjectiveLedger(num_ues=40, class_by_flow={(0, 'a'): 0})
     offer = PacketOffer(0, 0, 0, 'a', 1, 100, 0, 3, True)
     with pytest.raises(ValueError, match='Duplicate'):

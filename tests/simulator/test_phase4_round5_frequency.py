@@ -5,15 +5,15 @@ import pytest
 import torch
 
 from oran_scheduler.schedulers.allocation import CellAllocation
-from oran_scheduler.simulator.phase4_frequency_geometry import (
+from oran_scheduler.simulator.rbg_geometry import (
     Phase4FrequencyGeometry, resolve_sc_spans, build_ragged_ideal_svd_report,
 )
-from oran_scheduler.simulator.service_aware_nr_grants import (
+from oran_scheduler.simulator.nr_grants import (
     NRBandwidthPart, NRGrantAssembler, PDSCHDataRegion, WholeGrantLink,
 )
-from oran_scheduler.simulator import phase4_causal_phy as cp
-from oran_scheduler.simulator import phase4_coupled_phy as coupled
-from oran_scheduler.simulator.phase4_coupled_phy import SilentCell
+from oran_scheduler.simulator import transmit_plan as cp
+from oran_scheduler.simulator import coupled_decoder as coupled
+from oran_scheduler.simulator.coupled_decoder import SilentCell
 
 FULL = Phase4FrequencyGeometry(NRBandwidthPart(273, 16))
 REDUCED = Phase4FrequencyGeometry(NRBandwidthPart(18, 1))

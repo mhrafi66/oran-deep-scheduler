@@ -27,9 +27,9 @@ from dataclasses import dataclass
 
 import torch
 
-from oran_scheduler.schedulers.reported_pf import PublicACKPFHistory, reported_su_pf_allocation
+from oran_scheduler.schedulers.pf import PublicACKPFHistory, reported_su_pf_allocation
 from oran_scheduler.schedulers.shortlist import SHORTLIST_SIZE
-from oran_scheduler.simulator.phase4_packet_world import PublicCellObservation, harq_new_data_blocked
+from oran_scheduler.simulator.packets import PublicCellObservation, harq_new_data_blocked
 
 NUM_RBGS = 18
 USER_SLOTS = 8

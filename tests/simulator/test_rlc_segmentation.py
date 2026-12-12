@@ -11,11 +11,11 @@ import random
 
 import pytest
 
-from oran_scheduler.simulator.phase4_packet_world import (
+from oran_scheduler.simulator.packets import (
     HandoverTransfer, Phase4PacketWorld, harq_retry_process,
 )
-from oran_scheduler.simulator.service_aware_traffic import FlowPacketArrival, QoSFlowSpec
-from oran_scheduler.simulator.service_aware_transmission import DownlinkTB
+from oran_scheduler.simulator.qos_flows import FlowPacketArrival, QoSFlowSpec
+from oran_scheduler.simulator.transport_block import DownlinkTB
 
 
 def build(*, processes=8, delay=2, attempts=3, deadline=50, segmentation=True):

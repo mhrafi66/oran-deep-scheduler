@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from oran_scheduler.simulator.phase4_training_world import Phase4WorldState
+from oran_scheduler.simulator.cell_world import Phase4WorldState
 
 SHORTLIST_SIZE = 10     # candidates per cell and slot (the anchor paper's |U|)
 

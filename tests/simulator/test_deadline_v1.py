@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from oran_scheduler.simulator.phase4_temporal_protocol import (
+from oran_scheduler.simulator.scenario import (
     FLOW_TYPES, TemporalProtocol, XR_MEAN_BYTES, truncated_gaussian, voip_arrival_at, xr_frame)
 from oran_scheduler.schedulers.mlwdf import mlwdf_weights, weighted_history
 

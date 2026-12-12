@@ -15,7 +15,7 @@ import math
 
 import torch
 
-from oran_scheduler.simulator.phase4_observation import PublishedRadioTensors
+from oran_scheduler.simulator.observation import PublishedRadioTensors
 
 
 @torch.no_grad()

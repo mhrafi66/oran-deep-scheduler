@@ -10,16 +10,16 @@ import pytest
 import torch
 
 from oran_scheduler.schedulers.allocation import CellAllocation
-from oran_scheduler.simulator.phase4_packet_world import Phase4PacketWorld
-from oran_scheduler.simulator.phase4_training_world import Phase4TrainingWorld, Phase4CohortConfig
-from oran_scheduler.simulator.phase4_joint_world import LocalCell, Phase4JointWorld
-from oran_scheduler.simulator.phase4_causal_phy import FrozenRBG, FrozenTransmitPlan
-from oran_scheduler.simulator.phase4_coupled_phy import SilentCell
-from oran_scheduler.simulator.service_aware_downlink import DownlinkSchedulingDecision
-from oran_scheduler.simulator.service_aware_nr_grants import NRGrantAssembler, NRBandwidthPart, PDSCHDataRegion, WholeGrantLink
-from oran_scheduler.simulator.service_aware_traffic import QoSFlowSpec, FlowPacketArrival
-from oran_scheduler.simulator import phase4_coupled_phy as cp
-from oran_scheduler.simulator import phase4_joint_world as jw
+from oran_scheduler.simulator.packets import Phase4PacketWorld
+from oran_scheduler.simulator.cell_world import Phase4TrainingWorld, Phase4CohortConfig
+from oran_scheduler.simulator.network import LocalCell, Phase4JointWorld
+from oran_scheduler.simulator.transmit_plan import FrozenRBG, FrozenTransmitPlan
+from oran_scheduler.simulator.coupled_decoder import SilentCell
+from oran_scheduler.simulator.downlink_decision import DownlinkSchedulingDecision
+from oran_scheduler.simulator.nr_grants import NRGrantAssembler, NRBandwidthPart, PDSCHDataRegion, WholeGrantLink
+from oran_scheduler.simulator.qos_flows import QoSFlowSpec, FlowPacketArrival
+from oran_scheduler.simulator import coupled_decoder as cp
+from oran_scheduler.simulator import network as jw
 
 
 def _fake_sinr(h, w, power, noise, cov):
@@ -159,8 +159,8 @@ def test_21_active_ue_sinr_and_muting_are_monotonic(monkeypatch):
 
 
 def test_no_future_reports_required_for_pre_action_public_state():
-    from oran_scheduler.simulator.phase4_observation import Phase4TensorBuilder
-    from oran_scheduler.simulator.phase4_objective import Phase4ObjectiveLedger
+    from oran_scheduler.simulator.observation import Phase4TensorBuilder
+    from oran_scheduler.simulator.objective import Phase4ObjectiveLedger
     packet = Phase4PacketWorld(
         num_ues=40, origin_cell_id=0,
         flows=[QoSFlowSpec(0, 'f', 1, 10, pdb_ttis=1)],

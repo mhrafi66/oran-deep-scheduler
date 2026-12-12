@@ -1,7 +1,7 @@
 """Traffic profiles of the temporal protocol (step 2): legacy is unchanged, new profiles are well formed."""
 import pytest
 
-from oran_scheduler.simulator.phase4_temporal_protocol import FLOW_TYPES, TemporalProtocol
+from oran_scheduler.simulator.scenario import FLOW_TYPES, TemporalProtocol
 
 
 def test_legacy_profile_is_unchanged():
