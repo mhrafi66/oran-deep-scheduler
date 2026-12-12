@@ -35,7 +35,7 @@ def main() -> None:
     from oran_scheduler.phy.csi import compute_ideal_svd_csi, extract_serving_mimo_rbg_channel
     from oran_scheduler.simulator.phase4_causal_phy import finalize_causal_whole_grant_links
     from oran_scheduler.phy.link_adaptation import LinkAdaptationConfig
-    from oran_scheduler.simulator.phase6_r_report_adapter import svd_report_to_radio
+    from oran_scheduler.simulator.csi_report_adapter import svd_report_to_radio
     from oran_scheduler.simulator.phase6_r_phy_bridge import bridge_r_action, shortlist_with_required_retries
     from oran_scheduler.rl.phase6_r_actor import RRelationalActor, from_phase4
     from oran_scheduler.rl.phase6_r_physical_trajectory import (

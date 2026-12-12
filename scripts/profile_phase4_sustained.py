@@ -7,7 +7,7 @@ import time
 
 import torch
 from oran_scheduler.rl.portfolio.campaign_contract import atomic_json,source_fingerprint
-from oran_scheduler.rl.portfolio.temporal_collection import TemporalWorld
+from oran_scheduler.simulator.temporal_world import TemporalWorld
 from oran_scheduler.simulator.phase4_temporal_protocol import TemporalProtocol
 from oran_scheduler.simulator.temporal_snapshot import save_block,load_block
 from oran_scheduler.utils.physical_rng import bootstrap

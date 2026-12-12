@@ -39,7 +39,7 @@ def produce_physical_episode(actor, critic, episode: int, seed_base: int):
     from oran_scheduler.phy.rank_diagnostic import compute_ideal_svd_rank_diagnostic
     from oran_scheduler.phy.csi import compute_ideal_svd_csi, extract_serving_mimo_rbg_channel
     from oran_scheduler.phy.link_adaptation import LinkAdaptationConfig
-    from oran_scheduler.simulator.phase6_r_report_adapter import svd_report_to_radio
+    from oran_scheduler.simulator.csi_report_adapter import svd_report_to_radio
     from oran_scheduler.simulator.phase6_r_phy_bridge import bridge_r_action, shortlist_with_required_retries
     from oran_scheduler.simulator.phase4_joint_world import Phase4JointWorld, LocalCell
     from oran_scheduler.simulator.phase4_packet_world import Phase4PacketWorld

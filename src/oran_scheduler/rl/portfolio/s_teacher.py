@@ -28,7 +28,7 @@ def demonstrate(obs,setting,*,stable_ids=None):
 
 def s_reported_pf_demo(obs, state, rates, history):
     """Encode the actual public SU-PF allocation, leaving reserved HARQ to the bridge."""
-    from oran_scheduler.rl.phase6_r_reported_pf import reported_su_pf_allocation
+    from oran_scheduler.schedulers.reported_pf import reported_su_pf_allocation
     eligible=torch.zeros(len(rates),dtype=torch.bool,device=rates.device)
     positions={u:i for i,u in enumerate(obs.candidate_ids) if u>=0}
     for u,i in positions.items():

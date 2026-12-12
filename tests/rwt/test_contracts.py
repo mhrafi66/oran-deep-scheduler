@@ -187,7 +187,7 @@ def test_imitation_uses_actual_adam_lr_taper_and_withdrawal():
 def test_su_teacher_seed_leaves_overlapping_mu_harq_to_native_bridge():
     from types import SimpleNamespace
     from oran_scheduler.rl.portfolio.rwt.teacher import su_new_data_allocation
-    from oran_scheduler.rl.phase6_r_reported_pf import PublicACKPFHistory
+    from oran_scheduler.schedulers.reported_pf import PublicACKPFHistory
     public=SimpleNamespace(harq=(SimpleNamespace(ue_index=0),SimpleNamespace(ue_index=1)))
     reservations=(SimpleNamespace(ue_index=0,rbgs=(0,1)),SimpleNamespace(ue_index=1,rbgs=(0,2)))
     rates=torch.ones(3,18)

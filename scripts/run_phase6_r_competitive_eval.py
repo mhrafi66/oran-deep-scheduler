@@ -20,7 +20,7 @@ from typing import Any
 import torch
 
 from oran_scheduler.rl.phase6_r_actor import RRelationalActor, from_phase4
-from oran_scheduler.rl.phase6_r_reported_pf import PublicACKPFHistory, reported_su_pf_allocation
+from oran_scheduler.schedulers.reported_pf import PublicACKPFHistory, reported_su_pf_allocation
 
 
 def sha(path: Path) -> str:
@@ -87,7 +87,7 @@ def build_shared_radio(seed: int, active_cells: int, device: str):
 
 def make_network(seed,active_cells,report,power,noise,clock,device, *, align_grant_re=False, zero_prices=False):
     from oran_scheduler.simulator.phase4_objective import Phase4DualController
-    from oran_scheduler.simulator.phase6_r_report_adapter import svd_report_to_radio
+    from oran_scheduler.simulator.csi_report_adapter import svd_report_to_radio
     from oran_scheduler.simulator.phase4_joint_world import Phase4JointWorld,LocalCell
     from oran_scheduler.simulator.phase4_packet_world import Phase4PacketWorld
     from oran_scheduler.simulator.phase4_training_world import Phase4TrainingWorld

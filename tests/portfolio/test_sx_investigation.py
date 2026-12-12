@@ -3,7 +3,7 @@ from types import SimpleNamespace as NS
 import torch
 import pytest
 from oran_scheduler.rl.portfolio.s_teacher import s_reported_pf_demo,demonstrate
-from oran_scheduler.rl.phase6_r_reported_pf import PublicACKPFHistory
+from oran_scheduler.schedulers.reported_pf import PublicACKPFHistory
 from oran_scheduler.rl.portfolio.x_actor import XCompletionBundleActor
 from oran_scheduler.rl.portfolio.prefix_training import initial_prefix,ordered_prefixes
 from oran_scheduler.rl.portfolio.physical_trajectory import PortfolioPhysicalTTIRecord

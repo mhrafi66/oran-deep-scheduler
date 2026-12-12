@@ -43,7 +43,7 @@ slots = [slots[k] for k in sorted(slots)]
 
 
 def pf_cell(r):
-    from oran_scheduler.rl.phase6_r_reported_pf import PublicACKPFHistory, reported_su_pf_allocation
+    from oran_scheduler.schedulers.reported_pf import PublicACKPFHistory, reported_su_pf_allocation
     from oran_scheduler.simulator.phase6_r_phy_bridge import shortlist_with_required_retries
     from oran_scheduler.simulator.phase4_causal_phy import freeze_transmitter_from_report
     from oran_scheduler.schedulers.allocation import CellAllocation

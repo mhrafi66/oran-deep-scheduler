@@ -6,7 +6,7 @@ These are heuristic labels. Actual delayed packet returns remain separate.
 import torch
 from dataclasses import replace
 from oran_scheduler.rl.phase6_r_actor import from_phase4
-from oran_scheduler.rl.phase6_r_reported_pf import reported_su_pf_allocation
+from oran_scheduler.schedulers.reported_pf import reported_su_pf_allocation
 from oran_scheduler.schedulers.allocation import CellAllocation
 from oran_scheduler.schedulers.pf_greedy_sds import run_pf_greedy_sds, PFGreedySDSConfig, PFGreedyRBGScore
 from oran_scheduler.simulator.phase6_r_phy_bridge import shortlist_with_required_retries

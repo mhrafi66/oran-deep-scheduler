@@ -4,7 +4,7 @@ import torch
 from oran_scheduler.utils.physical_rng import isolated_channel_rng, policy_generator, sionna_device
 from oran_scheduler.utils.event_rng import event_seed
 from oran_scheduler.phy.link_adaptation import LinkAdaptationConfig
-from oran_scheduler.rl.phase6_r_reported_pf import PublicACKPFHistory, reported_su_pf_allocation
+from oran_scheduler.schedulers.reported_pf import PublicACKPFHistory, reported_su_pf_allocation
 from oran_scheduler.schedulers.allocation import CellAllocation
 from oran_scheduler.simulator.phase4_causal_phy import freeze_transmitter_from_report
 from oran_scheduler.simulator.phase4_coupled_phy import BackgroundCell, SilentCell

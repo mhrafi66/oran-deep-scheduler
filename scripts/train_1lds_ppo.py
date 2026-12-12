@@ -59,7 +59,7 @@ import time
 import torch
 
 sys.path.insert(0, sys.argv[1] + '/src')
-from oran_scheduler.rl.portfolio.temporal_collection import TemporalWorld
+from oran_scheduler.simulator.temporal_world import TemporalWorld
 from oran_scheduler.rl.ppo_actor import OneLDSPPOActor, OneLDSPPOActorConfig
 from oran_scheduler.rl.ppo_critic import OneLDSPPOCritic, OneLDSPPOCriticConfig
 from oran_scheduler.rl.ppo_expert_buffer import PPOExpertBatch

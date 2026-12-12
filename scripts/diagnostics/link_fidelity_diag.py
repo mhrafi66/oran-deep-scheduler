@@ -50,7 +50,7 @@ import torch
 
 sys.path.insert(0, sys.argv[1] + '/src')
 from oran_scheduler.simulator.phase4_temporal_protocol import TemporalProtocol
-from oran_scheduler.rl.portfolio.temporal_collection import TemporalWorld
+from oran_scheduler.simulator.temporal_world import TemporalWorld
 import os
 from dataclasses import replace as _replace
 import oran_scheduler.simulator.phase4_joint_world as JW

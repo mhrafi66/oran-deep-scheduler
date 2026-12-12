@@ -1,7 +1,7 @@
 from types import SimpleNamespace as Obj
 import pytest
 import torch
-from oran_scheduler.rl.phase6_r_reported_pf import PublicACKPFHistory, reported_su_pf_allocation
+from oran_scheduler.schedulers.reported_pf import PublicACKPFHistory, reported_su_pf_allocation
 
 
 def pub(t, flows=(), events=(), harq=()):
@@ -86,7 +86,7 @@ def test_invalid_inputs_rejected():
 def test_buffer_aware_pf_stops_allocating_once_the_queue_fits():
     from types import SimpleNamespace
     import torch
-    from oran_scheduler.rl.phase6_r_reported_pf import PublicACKPFHistory, reported_su_pf_allocation
+    from oran_scheduler.schedulers.reported_pf import PublicACKPFHistory, reported_su_pf_allocation
     # UE0 has the best channel but only 100 bytes; UE1 has a large queue.
     flows = (SimpleNamespace(ue_index=0, eligible_unsent_bytes=100),
              SimpleNamespace(ue_index=1, eligible_unsent_bytes=10_000))

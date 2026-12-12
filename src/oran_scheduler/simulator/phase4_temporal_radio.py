@@ -38,7 +38,7 @@ from .temporal_channel import VelocityWindowFrequencyChannelRuntime
 from .topology import TopologyConfig, generate_topology, subset_topology_ues
 from .phase4_frequency_geometry import Phase4FrequencyGeometry
 from .service_aware_nr_grants import NRBandwidthPart
-from .phase6_r_report_adapter import svd_report_to_radio
+from .csi_report_adapter import svd_report_to_radio
 from .phase4_radio_fidelity import RadioFidelity, quantize_to_cqi_table, cqi_rank_selection
 from .phase4_mobility import TTI_SECONDS, displacement_m, topology_at
 

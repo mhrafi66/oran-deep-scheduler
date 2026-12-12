@@ -2,7 +2,7 @@
 import sys, torch
 sys.path.insert(0, 'src')
 from oran_scheduler.simulator.phase4_temporal_protocol import TemporalProtocol
-from oran_scheduler.rl.portfolio.temporal_collection import TemporalWorld
+from oran_scheduler.simulator.temporal_world import TemporalWorld
 from oran_scheduler.simulator.phase4_radio_fidelity import RadioFidelity
 from oran_scheduler.simulator.phase4_coupled_phy import scheduled_interference_covariance
 p = TemporalProtocol(active_cells=3, users=20, injection=10)

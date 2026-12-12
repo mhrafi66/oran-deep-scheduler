@@ -24,7 +24,7 @@ def main():
     from oran_scheduler.rl.portfolio.integrated_training import IndependentLearner
     from oran_scheduler.rl.portfolio.w_service_duals import WServiceDualController
     from oran_scheduler.rl.portfolio.checkpoint_v2 import save_checkpoint, load_checkpoint, runtime_contract
-    from oran_scheduler.rl.portfolio.temporal_collection import TemporalWorld
+    from oran_scheduler.simulator.temporal_world import TemporalWorld
     from oran_scheduler.rl.portfolio.physical_trajectory import PortfolioPhysicalTrajectoryCollector
     from oran_scheduler.rl.portfolio.network_models import capture_public_frame
     from oran_scheduler.rl.portfolio.physical_returns import completed_cohort_targets, assert_original_packet_reward_reconciles

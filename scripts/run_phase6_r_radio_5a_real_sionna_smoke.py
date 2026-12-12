@@ -27,7 +27,7 @@ def main():
         compute_ideal_svd_csi,
         extract_serving_mimo_rbg_channel,
     )
-    from oran_scheduler.simulator.phase6_r_report_adapter import (
+    from oran_scheduler.simulator.csi_report_adapter import (
         svd_report_to_radio,
     )
 

@@ -2,7 +2,7 @@
 from types import SimpleNamespace
 import pytest
 import torch
-from oran_scheduler.simulator.phase6_r_report_adapter import svd_report_to_radio
+from oran_scheduler.simulator.csi_report_adapter import svd_report_to_radio
 
 
 def mock_report():

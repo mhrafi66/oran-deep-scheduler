@@ -9,7 +9,7 @@ from oran_scheduler.rl.portfolio.checkpoint_v2 import runtime_contract
 from oran_scheduler.rl.portfolio.p_planning import PCausalStudent
 from oran_scheduler.rl.portfolio.p_scenario import PublicTape,PhysicalScenarioBackend
 from oran_scheduler.rl.portfolio.p_calibration import evaluate_episodes
-from oran_scheduler.rl.portfolio.temporal_collection import TemporalWorld
+from oran_scheduler.simulator.temporal_world import TemporalWorld
 from oran_scheduler.simulator.phase4_temporal_protocol import TemporalProtocol
 from oran_scheduler.utils.event_rng import event_seed
 

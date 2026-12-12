@@ -63,7 +63,7 @@ def published_silent_radio(report_tti: int):
 def make_critic_ready_world(seed, active_cells, report, power, noise, clock, device, *, corrected=False):
     from oran_scheduler.simulator.phase4_objective import Phase4DualController
     """Physical world matches competition; silent cells publish INVALID radio."""
-    from oran_scheduler.simulator.phase6_r_report_adapter import svd_report_to_radio
+    from oran_scheduler.simulator.csi_report_adapter import svd_report_to_radio
     from oran_scheduler.simulator.phase4_joint_world import Phase4JointWorld, LocalCell
     from oran_scheduler.simulator.phase4_packet_world import Phase4PacketWorld
     from oran_scheduler.simulator.phase4_training_world import Phase4TrainingWorld

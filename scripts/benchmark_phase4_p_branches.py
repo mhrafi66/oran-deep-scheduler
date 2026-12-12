@@ -7,7 +7,7 @@ from oran_scheduler.rl.portfolio.campaign_contract import atomic_json,source_fin
 from oran_scheduler.rl.portfolio.p_planning import CausalBelief,PCausalStudent
 from oran_scheduler.rl.portfolio.p_scenario import Candidate,PhysicalScenarioBackend,PublicTape
 from oran_scheduler.rl.portfolio.network_models import FullPoolNetworkValue
-from oran_scheduler.rl.portfolio.temporal_collection import TemporalWorld
+from oran_scheduler.simulator.temporal_world import TemporalWorld
 from oran_scheduler.simulator.phase4_temporal_protocol import TemporalProtocol
 from oran_scheduler.utils.repro_trace import digest
 from oran_scheduler.utils.physical_rng import bootstrap,capture_rng
