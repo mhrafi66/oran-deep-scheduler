@@ -98,6 +98,8 @@ def reported_su_pf_allocation(
         if not 0 <= u < n or u in retransmitting:
             raise ValueError('Invalid or duplicate HARQ reservation')
         retransmitting.add(u)
+        if len(set(int(r) for r in retry.rbgs)) != len(retry.rbgs):
+            raise ValueError('A HARQ reservation lists the same RBG twice')
         for r in retry.rbgs:
             r = int(r)
             if not 0 <= r < 18:
