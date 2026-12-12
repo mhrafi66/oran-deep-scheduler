@@ -1,4 +1,4 @@
-"""deadline_v1 traffic (docs/EVALUATION_SPEC_DEADLINE_TRAFFIC.md) and the M-LWDF weights."""
+"""deadline_v1 traffic and the M-LWDF weights."""
 from math import log
 from types import SimpleNamespace
 

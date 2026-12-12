@@ -1,91 +1,107 @@
-"""Link-level sanity check for the Phase IV temporal world.
-
-Runs PF-scheduled cohorts at the Campaign21 protocol and records, for every
-scheduled UE and RBG: the SINR used to pick the MCS, the SINR seen at decode,
-the chosen MCS and the transport-block error rate. It also records the
-published CQI distribution and how many bytes met their deadline.
+"""Run the simulator once and write a JSON summary.
 
 Usage::
 
-    python run_sim.py <repo> <cells> <cohorts> <out.json>
+    python scripts/run_sim.py configs/quickstart.toml
+    python scripts/run_sim.py configs/default.toml --set scheduler.name=MU_MLWDF --set traffic.xr_ues=6
+    python scripts/run_sim.py configs/default.toml --out results/mlwdf.json
 
-Environment switches:
+Every setting is described in docs/configuration.md (or ``python -m oran_scheduler.config``).
+A setting can also be given as an environment variable with its upper-case name, e.g.
+``SCHEDULER=PF``; scripts/run_batch.py uses that to run many variants.
 
-* ``FIDELITY``: ``legacy`` (default), ``realistic``, or a comma list of
-  RadioFidelity fields to turn on, e.g. ``full_carrier_psd,noise_figure_db=9``.
-* ``ORACLE_LA=1``: pick the MCS from the true decode SINR (upper bound).
-* ``DEADLINE=N``: protocol deadline in TTIs (default 8, as in Campaign21).
-* ``DECODER_LOOP=1``: use the reference per-neighbour interference loop (A/B check).
-* ``DROP=k``: random drop index (layout and traffic seeds), default 0.
-* ``INJECTION=N``: TTIs with packet arrivals (default 6). Longer runs let OLLA converge.
-* ``REPORT_AGE``, ``REPORT_PERIOD``, ``NMSE_DB``, ``SPEED_KMH``: CSI protocol overrides
-  (defaults 2, 2, -20, 30 as in Campaign21).
-* ``PF_BUFFER_AWARE=1``: PF gives a UE only the RBGs its queue needs.
-* ``SCHEDULER``: ``PF`` (default), ``MU_BASELINE``, ``MU_PF_GREEDY``, ``MU_MLWDF`` (deadline-aware) or ``LDS1`` / ``LDS2`` (1LDS / 2LDS actor, needs ``LDS_CHECKPOINT``; ``LDS_EXPERT=1`` runs the 1LDS PF expert).
-* ``USERS``: UEs per cell (default 40; Nokia trains with 20 and evaluates with 10).
-* ``CACHE_TTIS``: TTIs of all-UE channels kept in GPU memory (default ``auto``: sized from free memory).
-* ``CHANNEL_BATCHING``: ``ue`` (bit-exact per-UE draws, default) or ``cell`` (fast batched).
-* ``TRAFFIC``: ``legacy`` (default), ``nokia_train``, ``qos_mix`` or ``deadline_v1`` (see ``scenario``).
-* ``XR_UES=N``: XR UEs per cell for ``deadline_v1`` (the swept load).
-  Deadline profiles also get summary ``deadline``: per flow type, packets on time (pooled, Wilson 95% interval)
-  and the share of satisfied UEs (docs/EVALUATION_SPEC_DEADLINE_TRAFFIC.md).
-  Non-legacy profiles default to DEADLINE=512 (the longest best-effort budget).
-* ``HARQ_PROCESSES=N``: HARQ processes per UE (default 1 = stop and wait; NR uses 8).
-* ``RLC_SEGMENTATION=1``: several segments of one packet may be in flight on different HARQ processes (real RLC);
-  default 0 keeps the legacy one-TB-per-packet rule. ``ACK_DELAY=N``: HARQ feedback delay in TTIs (default 2).
-* ``WARMUP=N``: count statistics (on-time bytes, per-UE throughput, link summary) only from TTI N on.
-* ``DRAIN=N``: TTIs to run after the last arrival (default: until every deadline has passed).
+The output JSON has one key, ``summary`` (plus ``grants`` when run.grant_records is on):
 
-Per-UE throughput = ACK-confirmed bytes after warm-up / measured time, so full-buffer UEs count too.
-Summary ``kpi`` holds Nokia's KPIs (5th percentile, median, geometric mean with zeros replaced by 1 bit/s)
-over all UEs and per flow type.
+* ``kpi``: per-UE throughput over the measured window (5th percentile, median, geometric mean
+  with zeros counted as 1 bit/s, mean), for all UEs and per flow type, and the mean cell throughput.
+* ``deadline``: per deadline flow type, packets on time (with a 95% Wilson interval) and the share
+  of satisfied UEs (99% of packets on time; 98% for voice).
+* link statistics: predicted vs. decoded SINR, MCS and BLER, ``by_10tti`` (link adaptation over time),
+  ``olla`` and ``handover``.
+
+While running, ``<out>.core.json`` is rewritten every 10 slots with the throughput counters, so a
+crashed run is not a total loss. See docs/outputs.md.
 """
+import argparse
+import importlib
+import importlib.util
 import json
+import os
 import sys
 import time
 from collections import defaultdict
+from dataclasses import replace as _replace
+from pathlib import Path
 
 import numpy as np
 import torch
 
-sys.path.insert(0, sys.argv[1] + '/src')
-from oran_scheduler.simulator.scenario import TemporalProtocol
-from oran_scheduler.simulator.temporal_world import TemporalWorld
-import os
-from dataclasses import replace as _replace
-import oran_scheduler.simulator.network as JW
-from oran_scheduler.simulator.fidelity import RadioFidelity, parse_fidelity
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / 'src'))
+from oran_scheduler.config import load_settings  # noqa: E402
+from oran_scheduler.simulator.scenario import TemporalProtocol  # noqa: E402
+from oran_scheduler.simulator.temporal_world import TemporalWorld  # noqa: E402
+import oran_scheduler.simulator.network as JW  # noqa: E402
+from oran_scheduler.simulator.fidelity import parse_fidelity  # noqa: E402
 
 
-FIDELITY = parse_fidelity(os.environ.get('FIDELITY', 'legacy'))
+def load_plugin(spec):
+    """``path/to/file.py:ClassName`` or ``package.module:ClassName`` -> an instance of that class."""
+    target, _, name = spec.rpartition(':')
+    if not target or not name:
+        raise SystemExit('scheduler.plugin must look like "path/to/file.py:ClassName"')
+    if target.endswith('.py'):
+        path = Path(target)
+        if not path.is_absolute() and not path.exists():
+            path = REPO / path
+        module_spec = importlib.util.spec_from_file_location(path.stem, path)
+        module = importlib.util.module_from_spec(module_spec)
+        module_spec.loader.exec_module(module)
+    else:
+        module = importlib.import_module(target)
+    return getattr(module, name)()
 
-ORACLE = os.environ.get('ORACLE_LA') == '1'
-TRAFFIC = os.environ.get('TRAFFIC', 'legacy')
-XR_UES = int(os.environ.get('XR_UES', '0'))
-DEADLINE = int(os.environ.get('DEADLINE', '8' if TRAFFIC == 'legacy' else '512'))
-WARMUP = int(os.environ.get('WARMUP', '0'))
-HARQ_PROCESSES = int(os.environ.get('HARQ_PROCESSES', '1'))
-INJECTION = int(os.environ.get('INJECTION', '6'))
-# Which random drop (UE layout + traffic) to run; parallel processes with
-# different DROP values together cover several drops.
-DROP = int(os.environ.get('DROP', '0'))
-REPORT_AGE = int(os.environ.get('REPORT_AGE', '2'))
-REPORT_PERIOD = int(os.environ.get('REPORT_PERIOD', '2'))
-NMSE_DB = float(os.environ.get('NMSE_DB', '-20'))
-SPEED_KMH = float(os.environ.get('SPEED_KMH', '30'))
-CHANNEL_BATCHING = os.environ.get('CHANNEL_BATCHING', 'ue')
-# Baseline scheduler: PF (single-user), MU_BASELINE or MU_PF_GREEDY (the anchor paper's MU-MIMO comparators).
-SCHEDULER = os.environ.get('SCHEDULER', 'PF')
-MU_MAX_UES = int(os.environ.get('MU_MAX_UES', '4'))
-# HARQ feedback delay in TTIs (transmission to the TTI the ACK/NACK is usable) and RLC-style segmentation
-# (several segments of one packet in flight at once); see docs/SIMULATOR_STEP6_RLC_HARQ.md.
-ACK_DELAY = int(os.environ.get('ACK_DELAY', '2'))
-RLC_SEGMENTATION = os.environ.get('RLC_SEGMENTATION', '0') == '1'
-if SCHEDULER not in ('PF', 'MU_BASELINE', 'MU_PF_GREEDY', 'MU_MLWDF', 'LDS1', 'LDS2'):
-    raise ValueError(f'Unknown SCHEDULER {SCHEDULER!r}')
-# LDS1: a trained 1LDS actor (scripts/train_nokia_ppo.py checkpoint), run greedily as in the paper.
-LDS_CHECKPOINT = os.environ.get('LDS_CHECKPOINT', '')
+
+cli = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+cli.add_argument('config', nargs='?', help='TOML file (configs/*.toml); without one, the defaults are used')
+cli.add_argument('--set', action='append', default=[], metavar='SECTION.KEY=VALUE', help='change one setting')
+cli.add_argument('--out', help='output JSON (default: results/<config name>.json)')
+args = cli.parse_args()
+S = load_settings(args.config, args.set)
+OUT = args.out or str(REPO / 'results' / f'{Path(args.config).stem if args.config else "run"}.json')
+Path(OUT).parent.mkdir(parents=True, exist_ok=True)
+
+FIDELITY = parse_fidelity(S['FIDELITY'])
+ORACLE = S['ORACLE_LA']
+TRAFFIC = S['TRAFFIC']
+XR_UES = S['XR_UES']
+DEADLINE = S['DEADLINE'] or (8 if TRAFFIC == 'legacy' else 512)
+WARMUP = S['WARMUP']
+HARQ_PROCESSES = S['HARQ_PROCESSES']
+INJECTION = S['INJECTION']
+DROP = S['DROP']
+REPORT_AGE = S['REPORT_AGE']
+REPORT_PERIOD = S['REPORT_PERIOD']
+NMSE_DB = S['NMSE_DB']
+SPEED_KMH = S['SPEED_KMH']
+CHANNEL_BATCHING = S['CHANNEL_BATCHING']
+SCHEDULER = S['SCHEDULER']
+MU_MAX_UES = S['MU_MAX_UES']
+ACK_DELAY = S['ACK_DELAY']
+RLC_SEGMENTATION = S['RLC_SEGMENTATION']
+LDS_CHECKPOINT = S['LDS_CHECKPOINT']
+USERS = S['USERS']
+PF_BUFFER_AWARE = S['PF_BUFFER_AWARE']
+CACHE_TTIS = S['CACHE_TTIS'] if S['CACHE_TTIS'] == 'auto' else int(S['CACHE_TTIS'])
+GRANT_RECORDS = S['GRANT_RECORDS']
+cells = S['CELLS']
+cohorts = 1      # one drop per process; run several drops with scripts/run_batch.py
+
+# POLICY is what TemporalWorld.policy_step needs besides the scheduler name: the trained actor for the
+# learned baselines, or your object for CUSTOM. The classical schedulers need nothing.
 POLICY = None
+if SCHEDULER in ('LDS1', 'LDS2') and not LDS_CHECKPOINT and not (SCHEDULER == 'LDS1' and S['LDS_EXPERT']):
+    raise SystemExit(f'{SCHEDULER} needs scheduler.checkpoint (a .pt file written by scripts/train_nokia_*.py)')
 if SCHEDULER == 'LDS2':
     from oran_scheduler.schedulers.nokia_2lds import TwoLDSActor, TwoLDSPolicy
     _actor = TwoLDSActor().to('cuda:0')
@@ -95,17 +111,17 @@ if SCHEDULER == 'LDS2':
 if SCHEDULER == 'LDS1':
     from oran_scheduler.rl.ppo_actor import OneLDSPPOActor, OneLDSPPOActorConfig
     from oran_scheduler.schedulers.nokia_1lds import OneLDSPolicy
-    if os.environ.get('LDS_EXPERT') == '1':     # the 1LDS PF expert itself (no actor), as a diagnostic baseline
+    if S['LDS_EXPERT']:     # the PF expert the 1LDS actor imitates, without the actor
         POLICY = OneLDSPolicy(None, greedy=True, with_expert=False, follow_expert=True)
     else:
         _actor = OneLDSPPOActor(OneLDSPPOActorConfig()).to('cuda:0')
         _actor.load_state_dict(torch.load(LDS_CHECKPOINT, map_location='cuda:0')['actor'])
         _actor.eval()
         POLICY = OneLDSPolicy(_actor, greedy=True)
-USERS = int(os.environ.get('USERS', '40'))
-PF_BUFFER_AWARE = os.environ.get('PF_BUFFER_AWARE') == '1'
-CACHE_TTIS = os.environ.get('CACHE_TTIS', 'auto')
-CACHE_TTIS = CACHE_TTIS if CACHE_TTIS == 'auto' else int(CACHE_TTIS)
+if SCHEDULER == 'CUSTOM':
+    if not S['PLUGIN']:
+        raise SystemExit('scheduler.name = "CUSTOM" needs scheduler.plugin = "path/to/file.py:ClassName"')
+    POLICY = load_plugin(S['PLUGIN'])
 if ORACLE:
     # Upper bound: link adaptation sees the true decode SINR (perfect, non-causal knowledge).
     _finalize = JW.finalize_causal_whole_grant_links
@@ -115,15 +131,13 @@ if ORACLE:
         return _finalize(plan=_replace(plan, bands=bands), outcome=outcome, **kw)
     JW.finalize_causal_whole_grant_links = _oracle
 
-cells = int(sys.argv[2]) if len(sys.argv) > 2 else 21
-cohorts = int(sys.argv[3]) if len(sys.argv) > 3 else 1
-protocol = TemporalProtocol(active_cells=cells, users=USERS, prbs=18, injection=INJECTION, deadline=DEADLINE, ack_delay=ACK_DELAY,
-                            report_age=REPORT_AGE, report_period=REPORT_PERIOD, missing=.05,
-                            nmse_db=NMSE_DB, speed_kmh=SPEED_KMH,
+protocol = TemporalProtocol(active_cells=cells, users=USERS, prbs=18, injection=INJECTION, deadline=DEADLINE,
+                            ack_delay=ACK_DELAY, report_age=REPORT_AGE, report_period=REPORT_PERIOD,
+                            missing=S['MISSING'], nmse_db=NMSE_DB, speed_kmh=SPEED_KMH,
                             packet_bytes=128, arrival_probability=.35, traffic=TRAFFIC,
                             harq_processes=HARQ_PROCESSES, xr_ues=XR_UES,
                             rlc_segmentation=RLC_SEGMENTATION)
-DRAIN = int(os.environ.get('DRAIN', str(protocol.total - protocol.injection)))
+DRAIN = protocol.total - protocol.injection if S['DRAIN'] < 0 else S['DRAIN']
 RUN_TTIS = min(protocol.total, protocol.injection + DRAIN)
 if not 0 <= WARMUP < RUN_TTIS:
     raise SystemExit('WARMUP must lie inside the run')
@@ -211,10 +225,7 @@ def link_windows(rows):
             for k, v in sorted(window.items())]
 
 
-OUT = sys.argv[4] if len(sys.argv) > 4 else 'sim_diag.json'
-
-
-ROWS_EVERY = int(os.environ.get('PARTIAL_ROWS_EVERY', 500))   # TTIs between full grant-record dumps
+ROWS_EVERY = 500   # slots between rewrites of <out>.partial.json when grant records are kept
 
 
 def _write_json(path, obj):
@@ -237,7 +248,7 @@ def save_partial(k, t):
     grow to hundreds of MB on long runs, so they are rewritten only every ROWS_EVERY TTIs."""
     save_core(k, t)
     last_window = link_windows([r for r in rows if r['tti'] > t - 10])
-    if (t + 1) % ROWS_EVERY == 0:
+    if GRANT_RECORDS and (t + 1) % ROWS_EVERY == 0:
         partial = dict(cohort=k, tti_done=t, seconds=round(time.time() - t0), by_10tti=link_windows(rows),
                        timely_bytes=outcome['timely'], failed_bytes=outcome['failed'])
         _write_json(OUT + '.partial.json', dict(summary=partial, rows=rows))
@@ -251,7 +262,7 @@ for k in range(cohorts):
                           version=0, device='cuda:0', fidelity=FIDELITY, pf_buffer_aware=PF_BUFFER_AWARE, mu_max_ues=MU_MAX_UES,
                           radio_options=dict(channel_batching=CHANNEL_BATCHING, cache_ttis=CACHE_TTIS))
     world.net.post_decode_observer = observer
-    if os.environ.get('DECODER_LOOP') == '1':   # reference per-neighbour loop, for A/B checks
+    if S['DECODER_LOOP']:   # reference per-neighbour loop, for A/B checks
         world.net.decoder_options = {}
     now['net'] = world.net
     now['radio'] = world.radio
@@ -322,7 +333,7 @@ group = torch.tensor([r['group'] for r in rows])
 # numpy: torch.quantile refuses inputs above 2**24 elements (long runs); same linear interpolation.
 q = lambda x: [round(float(v), 2) for v in np.quantile(x.float().cpu().numpy(), [.05, .25, .5, .75, .95])]
 summary = dict(
-    seconds=round(time.time() - t0), cells=cells, cohorts=cohorts, ue_rbg_grants=len(rows),
+    seconds=round(time.time() - t0), cells=cells, ue_rbg_grants=len(rows),
     predicted_sinr_db_q05_25_50_75_95=q(pred), actual_sinr_db_q05_25_50_75_95=q(act),
     overestimate_db_q05_25_50_75_95=q(pred - act),
     mcs_q05_25_50_75_95=q(mcs), mcs_hist={int(m): int((mcs == m).sum()) for m in mcs.unique()},
@@ -331,7 +342,7 @@ summary = dict(
     ues_per_rbg_hist={int(g): int((group == g).sum()) for g in group.unique()},
     cqi_proxy_bits_per_re_q05_25_50_75_95=q(rates), cqi_frac_at_or_above_8=round(float((rates >= 7.99).float().mean()), 3),
     timely_bytes=outcome['timely'], failed_bytes=outcome['failed'],
-    oracle_la=ORACLE, deadline_ttis=[protocol.deadline_for(u) for u in range(3)],
+    oracle_la=ORACLE,
     timely_fraction_by_class=[round(outcome[f'timely_c{k}'] / max(1., outcome[f'timely_c{k}'] + outcome[f'failed_c{k}']), 4) for k in range(3)],
     timely_fraction_of_resolved=round(outcome['timely'] / max(1., outcome['timely'] + outcome['failed']), 4),
     fidelity=FIDELITY.__dict__,
@@ -350,8 +361,8 @@ if TRAFFIC != 'legacy':
     summary['timely_fraction_deadline_classes'] = round(timely / max(1., timely + failed), 4)
 
 
-def nokia_kpis(mbps):
-    """5th percentile, median and geometric mean (zeros -> 1 bit/s, as in the Nokia paper), Mbit/s."""
+def throughput_kpis(mbps):
+    """5th percentile, median, geometric mean (zeros -> 1 bit/s) and mean of per-UE throughput, Mbit/s."""
     x = torch.tensor(mbps, dtype=torch.float64)
     geo = torch.exp(torch.log(x.clamp_min(1e-6)).mean())
     return dict(ues=len(mbps), q05=round(float(torch.quantile(x, .05)), 4),
@@ -369,7 +380,7 @@ if seconds > 0:
         kinds[kind.name if kind else f'class{u % 3}'].append(v)
     if 'ftp3' in kinds or 'full_buffer' in kinds:
         kinds['best_effort'] = kinds.get('ftp3', []) + kinds.get('full_buffer', [])
-    summary['kpi'] = {name: nokia_kpis(v) for name, v in kinds.items()}
+    summary['kpi'] = {name: throughput_kpis(v) for name, v in kinds.items()}
     summary['kpi']['cell_throughput_mbps_mean'] = round(sum(per_ue.values()) / cells, 3)
     summary['ue_throughput_mbps'] = {f'{c}:{u}': round(v, 4) for (c, u), v in per_ue.items()}
 # Satisfied UE: at least this share of its packets on time (TR 38.838 XR 99%; VoIP 98%; others 99%).
@@ -409,5 +420,26 @@ if olla_stats:
     offs = torch.tensor([o for s in olla_stats for o in s['offsets']] or [0.])
     summary['olla'] = dict(acks=sum(s['acks'] for s in olla_stats), nacks=sum(s['nacks'] for s in olla_stats),
                            offset_db_q05_25_50_75_95=q(offs))
-print(json.dumps(summary, indent=1))
-json.dump(dict(summary=summary, rows=rows), open(OUT, 'w'))
+
+
+def report(summary):
+    """A short human-readable digest of the summary for the terminal."""
+    lines = [f"{SCHEDULER} on {cells} cells x {USERS} UEs, traffic {TRAFFIC}, slots {WARMUP}-{RUN_TTIS} "
+             f"({summary['seconds']} s wall clock)"]
+    kpi = summary.get('kpi', {})
+    if 'all' in kpi:
+        a = kpi['all']
+        lines.append(f"  UE throughput Mbit/s: 5th pct {a['q05']}  median {a['median']}  geomean {a['geomean']}"
+                     f"  | cell mean {kpi['cell_throughput_mbps_mean']}")
+    for name, d in summary.get('deadline', {}).items():
+        lines.append(f"  {name:12s} packets on time {100 * d['on_time_fraction']:.1f}%   "
+                     f"UEs satisfied {100 * d['satisfied_fraction']:.1f}%   ({d['packets']} packets)")
+    lines.append(f"  mean transport-block error rate {summary['tbler_mean']}, median MCS {summary['mcs_q05_25_50_75_95'][2]}")
+    print('\n'.join(lines), flush=True)
+
+
+report(summary)
+summary['settings'] = {k: v for k, v in S.items()}
+with open(OUT, 'w') as fh:
+    json.dump(dict(summary=summary, grants=rows) if GRANT_RECORDS else dict(summary=summary), fh)
+print(f'wrote {OUT}')

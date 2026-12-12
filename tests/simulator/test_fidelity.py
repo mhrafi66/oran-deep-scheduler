@@ -1,4 +1,4 @@
-"""CPU tests for the link-level realism switches (simulator audit step 1)."""
+"""CPU tests for the link-level realism switches."""
 from types import SimpleNamespace
 
 import pytest
@@ -171,7 +171,7 @@ def test_realistic_preset_is_the_validated_step1_setting():
     assert f.olla and f.olla_fast_start_step_db == 3.0 and f.olla_cell_prior
 
 
-# --- step 1b: CQI-based rank, OLLA rank fallback, report reuse, speed mix ---
+# --- realistic(): CQI-based rank, OLLA rank fallback, report reuse, speed mix ---
 
 def _modes(first_db, second_db):
     """[UE=1, RBG=18, 2] mode SINRs (linear) with the given values in dB."""
@@ -215,7 +215,7 @@ def test_olla_offsets_match_single_lookups():
     assert flat[0] == 4.0 and flat[6] == 0.0
 
 
-def test_step1b_switch_validation():
+def test_csi_rank_switch_validation():
     with pytest.raises(ValueError):
         RadioFidelity(rank_adaptation='magic')
     with pytest.raises(ValueError):
@@ -223,7 +223,7 @@ def test_step1b_switch_validation():
     assert RadioFidelity(indoor_speed_kmh=3.0).indoor_speed_kmh == 3.0
 
 
-def test_realistic_preset_is_step1_plus_step1b():
+def test_realistic_preset_builds_on_step1():
     from dataclasses import replace
     f = RadioFidelity.realistic()
     assert f == replace(RadioFidelity.step1(), csi_reuse_last_report=True, rank_adaptation='cqi_olla',

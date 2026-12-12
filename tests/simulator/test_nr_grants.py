@@ -1,4 +1,4 @@
-"""Task 3 strict whole-grant geometry, capacity, and integration tests."""
+"""Whole-grant geometry, capacity and integration tests for nr_grants."""
 
 from dataclasses import replace
 import math
@@ -272,7 +272,7 @@ def test_end_to_end_two_flows_and_failed_tb_preserves_backlog():
     assert len(fake.calls)==1
 
 
-@pytest.mark.skipif(__import__('importlib').util.find_spec('sionna') is None,reason='Requires Sionna in CHPC conda environment')
+@pytest.mark.skipif(__import__('importlib').util.find_spec('sionna') is None,reason='requires Sionna')
 def test_real_sionna_tbs_consistency_with_rate_api():
     # Cross-check SAME Sionna NR functions as existing PHY code.
     from sionna.phy.nr.utils import calculate_tb_size, decode_mcs_index

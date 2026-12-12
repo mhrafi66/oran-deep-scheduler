@@ -1,10 +1,10 @@
-"""Train 1LDS-PPO with PF-expert guidance in the temporal world (anchor paper Appendix C, Algorithm 1).
+"""Train 1LDS-PPO with PF-expert guidance in the temporal world (Kela et al., Appendix C, Algorithm 1).
 
 One shared actor and critic learn from all 21 cells every TTI (centralized training, paper section 5c).
 
 Per TTI and cell, the actor runs once per user layer (4 layers). One PPO transition is one layer's
 joint 18-RBG decision: its probability is the product over RBGs, so 84 transitions per TTI. That is the
-earlier reproduction's reading of the paper (docs/reproduction_spec.md, "PPO sample granularity").
+our reading of the paper (it does not say what one PPO sample is).
 
 Reward of layer l, RBG m (paper): P * v_m at l = 0 and k * v_m later (k = 0.2). P = G / G_max, with G
 the cell's geometric-mean PF-average throughput when the next TTI starts, and v_m = -1 when the PF
@@ -17,7 +17,7 @@ Each update alternates (Algorithm 1):
    mini-batches of 128 RBG decisions (7 layer decisions, 14 with the permuted copies). The mini-batch is
    counted in the paper's sample unit (1,512 samples per TTI = one per RBG decision), which gives the
    paper's ~12 gradient steps per TTI. One step per 128 layer decisions gave 24x fewer steps, and in
-   batch P's first attempt the actor had barely moved after 230 TTIs.
+   our first attempt the actor had barely moved after 230 TTIs.
    - GAE runs per cell over the sequence (t, layer) with gamma = 0.95 and lambda = 0.9.
    - Advantages are normalized per batch.
    - Each sample gets N_PI candidate-permuted copies (paper's data augmentation).
@@ -41,9 +41,9 @@ Open choices (the paper gives no values):
 
 Usage::
 
-    python train_nokia_ppo.py <repo> <out_dir>
+    python scripts/train_nokia_ppo.py <out_dir>
 
-Environment variables use the step-3 batch-M names and defaults:
+Settings are environment variables with the names of docs/configuration.md, plus the training ones:
 
 - world: ``TRAFFIC``, ``USERS``, ``FIDELITY``, ``HARQ_PROCESSES``, ``REPORT_PERIOD``, ``REPORT_AGE``,
   ``SPEED_KMH``, ``MU_MAX_UES``;
@@ -58,7 +58,7 @@ import time
 
 import torch
 
-sys.path.insert(0, sys.argv[1] + '/src')
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'src'))
 from oran_scheduler.simulator.temporal_world import TemporalWorld
 from oran_scheduler.rl.ppo_actor import OneLDSPPOActor, OneLDSPPOActorConfig
 from oran_scheduler.rl.ppo_critic import OneLDSPPOCritic, OneLDSPPOCriticConfig
@@ -71,7 +71,7 @@ from oran_scheduler.schedulers.nokia_1lds import (NO_ALLOCATION, NUM_CANDIDATES,
 from oran_scheduler.simulator.scenario import TemporalProtocol
 from oran_scheduler.simulator.fidelity import parse_fidelity
 
-OUT = sys.argv[2]
+OUT = sys.argv[1]
 os.makedirs(OUT, exist_ok=True)
 env = os.environ.get
 TRAFFIC = env('TRAFFIC', 'nokia_train')
@@ -79,8 +79,8 @@ XR_UES = int(env('XR_UES', '0'))          # deadline_v1: XR UEs per cell
 USERS = int(env('USERS', '20'))
 FIDELITY = env('FIDELITY', 'system_level')
 HARQ = int(env('HARQ_PROCESSES', '8'))
-ACK_DELAY = int(env('ACK_DELAY', '2'))           # HARQ feedback delay in TTIs
-RLC_SEGMENTATION = env('RLC_SEGMENTATION', '0') == '1'   # several segments of one packet in flight
+ACK_DELAY = int(env('ACK_DELAY', '4'))           # HARQ feedback delay in TTIs
+RLC_SEGMENTATION = env('RLC_SEGMENTATION', '1') == '1'   # several segments of one packet in flight
 REPORT_PERIOD, REPORT_AGE = int(env('REPORT_PERIOD', '10')), int(env('REPORT_AGE', '4'))
 SPEED = float(env('SPEED_KMH', '30'))
 LAYERS = int(env('MU_MAX_UES', '4'))

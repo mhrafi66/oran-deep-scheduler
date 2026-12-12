@@ -1,4 +1,4 @@
-"""Full-band frequency/PHY boundary contracts; Sionna runs on CHPC separately."""
+"""Full-band frequency/PHY boundary contracts."""
 from dataclasses import replace
 from types import SimpleNamespace
 import pytest
@@ -6,7 +6,7 @@ import torch
 
 from oran_scheduler.schedulers.allocation import CellAllocation
 from oran_scheduler.simulator.rbg_geometry import (
-    Phase4FrequencyGeometry, resolve_sc_spans, build_ragged_ideal_svd_report,
+    FrequencyGeometry, resolve_sc_spans, build_ragged_ideal_svd_report,
 )
 from oran_scheduler.simulator.nr_grants import (
     NRBandwidthPart, NRGrantAssembler, PDSCHDataRegion, WholeGrantLink,
@@ -15,8 +15,8 @@ from oran_scheduler.simulator import transmit_plan as cp
 from oran_scheduler.simulator import coupled_decoder as coupled
 from oran_scheduler.simulator.coupled_decoder import SilentCell
 
-FULL = Phase4FrequencyGeometry(NRBandwidthPart(273, 16))
-REDUCED = Phase4FrequencyGeometry(NRBandwidthPart(18, 1))
+FULL = FrequencyGeometry(NRBandwidthPart(273, 16))
+REDUCED = FrequencyGeometry(NRBandwidthPart(18, 1))
 
 
 def test_exact_fullband_17_full_and_one_partial_rbg():
@@ -38,8 +38,8 @@ def test_fail_closed_on_mismatched_or_noncontiguous_subcarriers():
         resolve_sc_spans(18,192,spans[:1]+((193,384),)+spans[2:])
     with pytest.raises(ValueError,match='Nominal'):
         resolve_sc_spans(18,12,spans)
-    with pytest.raises(ValueError,match='RBG action branches|certified'):
-        Phase4FrequencyGeometry(NRBandwidthPart(272,16))
+    with pytest.raises(ValueError,match='exactly 18 RBGs|certified'):
+        FrequencyGeometry(NRBandwidthPart(272,16))
     with pytest.raises(ValueError,match='bandwidth'):
         FULL.validate_h(torch.zeros(1,1,2,2,2,1,216))
 

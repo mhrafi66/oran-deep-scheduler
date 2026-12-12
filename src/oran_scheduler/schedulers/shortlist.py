@@ -10,18 +10,18 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from oran_scheduler.simulator.cell_world import Phase4WorldState
+from oran_scheduler.simulator.cell_world import CellState
 
-SHORTLIST_SIZE = 10     # candidates per cell and slot (the anchor paper's |U|)
+SHORTLIST_SIZE = 10     # candidates per cell and slot (|U| = 10 in Kela et al.)
 
 
-def shortlist_with_required_retries(state: Phase4WorldState, ranked_local_ues: Sequence[int]) -> tuple[int, ...]:
+def shortlist_with_required_retries(state: CellState, ranked_local_ues: Sequence[int]) -> tuple[int, ...]:
     """Up to ``SHORTLIST_SIZE`` local UEs: HARQ retransmissions first, then ``ranked_local_ues`` in order.
 
     A UE waiting for a retransmission is listed even if it may not receive new data this slot.
     """
-    if not isinstance(state, Phase4WorldState):
-        raise TypeError('expected a Phase4WorldState')
+    if not isinstance(state, CellState):
+        raise TypeError('expected a CellState')
     admitted = state.tensors.ue_valid
     retry = tuple(int(x.ue_index) for x in state.retry_reservations)
     proposed = tuple(ranked_local_ues)

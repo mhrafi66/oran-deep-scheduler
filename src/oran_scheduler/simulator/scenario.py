@@ -4,20 +4,18 @@ Traffic profiles (``TemporalProtocol.traffic``):
 
 * ``'legacy'``: every UE sends ``packet_bytes`` packets with probability
   ``arrival_probability`` per TTI (all UEs at t = 0), deadlines
-  ``deadline // (1, 2, 4)[u % 3]``. The Campaign21 setting.
-* ``'nokia_train'``: the Nokia anchor paper's training traffic in the same
+  ``deadline // (1, 2, 4)[u % 3]``.
+* ``'nokia_train'``: the training traffic of Kela et al. in the same
   6.6 MHz band: half the UEs full buffer, half FTP model 3 with 1.5 kB packets
   at 500 packets/s.
-* ``'qos_mix'``: delay-critical and throughput traffic together (research
-  objective 1): UEs rotate over four flow types (``u % 4``), see
+* ``'qos_mix'``: delay-critical and throughput traffic together: UEs rotate over four flow types (``u % 4``), see
   :data:`FLOW_TYPES`.
-* ``'deadline_v1'``: the pre-registered deadline evaluation traffic
-  (``docs/EVALUATION_SPEC_DEADLINE_TRAFFIC.md``). Local UEs 0-3 are 5QI 82
+* ``'deadline_v1'``: deadline traffic built from 3GPP models. Local UEs 0-3 are 5QI 82
   delay-critical, 4-7 VoIP, the next ``xr_ues`` are TR 38.838 cloud-gaming
   XR, and the rest alternate FTP3 / full buffer. Changing ``xr_ues`` only
   turns best-effort UEs into XR UEs (nested load points).
 
-Every flow needs a finite deadline (the Phase IV packet world drops expired
+Every flow needs a finite deadline (the packet world drops expired
 packets), so best-effort flows use a 512-TTI (256 ms) budget, close to 5QI 9's
 300 ms. Full buffer is a 20 kB chunk every TTI with the queue capped at 64 kB:
 the UE always has data and the packet list stays short.
@@ -51,12 +49,12 @@ FLOW_TYPES = {
     'delay_critical': FlowType('delay_critical', 0, 82, 256, 0.25, 10),
     # 1.5 kB at 200 packets/s (2.4 Mbps), 20 ms budget: interactive video / XR-like.
     'interactive': FlowType('interactive', 1, 80, 1500, 0.10, 40),
-    # Nokia training FTP3: 1.5 kB at 500 packets/s (6 Mbps offered).
+    # FTP3 of the nokia_train profile: 1.5 kB at 500 packets/s (6 Mbps offered).
     'ftp3': FlowType('ftp3', 2, 9, 1500, 0.25, BEST_EFFORT_PDB_TTIS, 256_000),
     # Always backlogged.
     'full_buffer': FlowType('full_buffer', 2, 9, 20_000, 1.0, BEST_EFFORT_PDB_TTIS, 64_000),
 }
-# --- deadline_v1 flows (docs/EVALUATION_SPEC_DEADLINE_TRAFFIC.md) -------------------------------
+# --- deadline_v1 flows -------------------------------------------------------------------------
 # 5QI 82 (TS 23.501): delay-critical GBR, PDB 10 ms of which 1 ms is the core-network share, so the
 # RAN deadline is 9 ms = 18 TTIs; 255 B (its default maximum data burst), Poisson with a 2 ms mean gap.
 FLOW_TYPES['dc_5qi82'] = FlowType('dc_5qi82', 0, 82, 255, 0.25, 18)
@@ -157,11 +155,11 @@ class TemporalProtocol:
     packet_bytes: int = 128
     arrival_probability: float = .35
     traffic: str = 'legacy'
-    # HARQ processes per UE (1 = stop and wait, the Campaign21 setting; NR default 8).
+    # HARQ processes per UE (1 = stop and wait; NR uses 8).
     harq_processes: int = 1
     # deadline_v1 only: XR (cloud gaming) UEs per cell, the swept load.
     xr_ues: int = 0
-    # RLC-style segmentation (Phase4PacketWorld): several segments of one packet may be in flight on
+    # RLC-style segmentation (PacketWorld): several segments of one packet may be in flight on
     # different HARQ processes. Off = the legacy rule (one TB in flight per packet), kept for replay.
     rlc_segmentation: bool = False
 

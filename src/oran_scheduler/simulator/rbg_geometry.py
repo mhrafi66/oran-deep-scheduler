@@ -1,4 +1,4 @@
-"""Phase V Round 5: exact PRB-to-frequency spans, including the partial last RBG.
+"""Exact PRB-to-frequency spans of the RBGs, including a partial last RBG.
 
 No channel data or policy decisions belong here. The NR grant assembler and
 transmit/receive paths must consume this *same* immutable BWP geometry.
@@ -17,15 +17,15 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
-class Phase4FrequencyGeometry:
+class FrequencyGeometry:
     bandwidth: NRBandwidthPart
     subcarriers_per_prb: int = 12
 
     def __post_init__(self) -> None:
         if type(self.subcarriers_per_prb) is not int or self.subcarriers_per_prb != 12:
-            raise ValueError('Phase IV uses exactly 12 subcarriers per PRB')
+            raise ValueError('a PRB has exactly 12 subcarriers')
         if self.bandwidth.num_rbgs != 18:
-            raise ValueError('Phase IV policy has exactly 18 RBG action branches')
+            raise ValueError('the scheduler works on exactly 18 RBGs')
         if (self.bandwidth.num_prbs, self.bandwidth.rbg_size_prbs,
             self.bandwidth.bwp_start_prb) not in ((18, 1, 0), (273, 16, 0)):
             raise ValueError('Only declared 18/273-PRB BWP geometries are certified')
@@ -95,7 +95,7 @@ class RaggedIdealSVDReport:
 
 @torch.no_grad()
 def build_ragged_ideal_svd_report(
-    *, reported_h_freq, serving_bs, geometry: Phase4FrequencyGeometry,
+    *, reported_h_freq, serving_bs, geometry: FrequencyGeometry,
     tx_power_per_subcarrier_w: float, noise_power_per_subcarrier_w: float,
 ):
     """Explicit ideal-SVD *reported-frame* surrogate on one SC per RBG.

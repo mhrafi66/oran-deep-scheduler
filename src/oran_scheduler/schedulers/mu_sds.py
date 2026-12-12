@@ -1,6 +1,6 @@
-"""MU-MIMO spatial-domain scheduling from reported CSI: the anchor paper's heuristic comparators.
+"""MU-MIMO spatial-domain scheduling from reported CSI: the classical MU-MIMO schedulers.
 
-The Nokia anchor paper (Appendix E) compares its deep schedulers with two classical MU-MIMO schedulers.
+Kela, Liu and Valcarce (Appendix E) compare their deep schedulers with two classical MU-MIMO schedulers.
 Both share one pipeline:
 
 1. Time domain: a PF shortlist of at most 10 candidates (``shortlist_with_required_retries``).

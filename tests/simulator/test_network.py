@@ -7,11 +7,11 @@ import pytest
 import torch
 
 from oran_scheduler.schedulers.allocation import CellAllocation
-from oran_scheduler.simulator.packets import Phase4PacketWorld
+from oran_scheduler.simulator.packets import PacketWorld
 from oran_scheduler.simulator.cell_world import (
-    Phase4TrainingWorld, Phase4CohortConfig,
+    CellWorld, CohortConfig,
 )
-from oran_scheduler.simulator.network import Phase4JointWorld, LocalCell
+from oran_scheduler.simulator.network import Network, LocalCell
 from oran_scheduler.simulator.coupled_decoder import SilentCell
 from oran_scheduler.simulator.downlink_decision import DownlinkSchedulingDecision
 from oran_scheduler.simulator.nr_grants import (
@@ -27,7 +27,7 @@ from test_coupled_decoder import make_plan, channel
 def make_joint():
     worlds = {}
     for cid in (0, 1):
-        packet = Phase4PacketWorld(
+        packet = PacketWorld(
             num_ues=40, origin_cell_id=cid,
             flows=[QoSFlowSpec(0, 'a', 1, 10, pdb_ttis=2)],
             feedback_delay_ttis=1, seed=19+cid,
@@ -39,14 +39,14 @@ def make_joint():
         )
         def no_direct_link(*_args):
             raise RuntimeError('Local PHY cannot execute outside joint TTI')
-        world = Phase4TrainingWorld(
+        world = CellWorld(
             packet_world=packet, grants=grant,
             class_by_flow={(0, 'a'): 0}, link_provider=no_direct_link,
-            config=Phase4CohortConfig(1, 2, 2),
+            config=CohortConfig(1, 2, 2),
             admitted_ues=[0], require_radio_for_step=False,
         )
         worlds[cid] = LocalCell(world, {0: cid}, object())
-    return Phase4JointWorld(worlds)
+    return Network(worlds)
 
 
 def decision(enabled=True):

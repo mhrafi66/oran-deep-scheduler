@@ -1,4 +1,4 @@
-"""Task 5: one-cell, opt-in downlink TTI integration and QoS accounting.
+"""One-cell downlink TTI integration and QoS accounting.
 
 Ordered lifecycle: arrivals/expiry -> PRE-service QoS observation -> externally
 selected RBG/MU-MIMO allocation -> WHOLE-GRANT link prediction -> one NR TB
@@ -12,7 +12,7 @@ cannot be silently reinterpreted as multi-RBG TB BLER.
 
 A policy/provider exception leaves the queue TTI open. Call reset() and replay
 the episode; rollback of packet arrivals or randomness is deliberately not
-attempted. Legacy Nokia scheduling remains untouched.
+attempted.
 """
 from __future__ import annotations
 
@@ -131,7 +131,7 @@ class ServiceAwareDownlinkMetrics:
     """Streaming scalar statistics with final exact queue/packet conservation.
 
     No per-TTI rows are retained by default. Exact completion-delay histograms
-    are maintained incrementally inside Task 1 only when a packet completes.
+    are maintained incrementally inside qos_flows.py only when a packet completes.
     Memory is O(flows + UEs + distinct observed packet delays), not O(TTIs).
     """
 
@@ -191,7 +191,7 @@ class ServiceAwareDownlinkMetrics:
     def report(self) -> DownlinkQoSReport:
         """Produce full summary after a finalized TTI; exact, not an SLA oracle.
 
-        Deadline misses are counted by Task 1 when expiry is processed at the
+        Deadline misses are counted by qos_flows.py when expiry is processed at the
         START of the next slot; unresolved packets at the finite horizon stay
         in final_backlog (do not silently label them successful/missed).
         """
@@ -289,7 +289,7 @@ class ServiceAwareDownlinkCellRunner:
     Every TTI calls the supplied policy ONCE with only pre-service local QoS.
     Then calls link_provider ONCE with the actual final cell allocation. That
     provider must obtain correctly estimated WHOLE-GRANT MCS/BLER from a PHY
-    model (Task 3 rejects stale/mismatched links). No PHY/channel is recomputed
+    model (nr_grants.py rejects stale/mismatched links). No PHY/channel is recomputed
     by this runner. Complete `step` before advancing to the next TTI.
     """
 
@@ -340,7 +340,7 @@ class ServiceAwareDownlinkCellRunner:
             raise ValueError(f"Expected contiguous TTI {self._next_tti}")
         started = self.queues.begin_tti(tti_index=tti_index, arrivals=arrivals)
         # Optional, opt-in HARQ feedback maturation. The legacy decoder has
-        # no such hook, preserving the original Task-5 execution path.
+        # no such hook, preserving the default execution path.
         prepare = getattr(self.decoder, "prepare_tti", None)
         if prepare is not None:
             prepare(queues=self.queues)

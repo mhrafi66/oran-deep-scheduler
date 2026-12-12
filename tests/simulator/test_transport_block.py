@@ -1,4 +1,4 @@
-"""Task 2: explicit whole-TB decode outcomes and authoritative queue service."""
+"""Explicit whole-TB decode outcomes and authoritative queue service."""
 
 from types import SimpleNamespace
 

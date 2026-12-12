@@ -882,7 +882,7 @@ def estimate_rzf_alpha(
 
     where L is the number of active physical streams.
 
-    This is NOT specified by the Bell Labs paper.
+    This is our choice; Kela et al. do not specify it.
     """
 
     if selected_ranks.ndim != 1:
@@ -1075,7 +1075,7 @@ def evaluate_cell_allocation(
     precomputed_candidate_inter_cell_covariance: (
         torch.Tensor | None
     ) = None,
-    # Optional Task-5 passive capture of already-computed RBG MU-MIMO SINR.
+    # Optional passive capture of already-computed RBG MU-MIMO SINR.
     # None preserves all original evaluation behavior and cost.
     capture_post_precoder_sinr: object | None = None,
     capture_only: bool = False,
@@ -1104,7 +1104,7 @@ def evaluate_cell_allocation(
         ]
     """
 
-    # Explicit opt-in: when building Task-5 whole-grant links, suppress the
+    # Explicit opt-in: when building whole-grant links, suppress the
     # expensive legacy *per-RBG* link-adaptation calls. Caller gets no legacy
     # rate evaluation in this mode, only the passive SINR capture side effect.
     # The default path remains byte-for-byte equivalent in behavior.

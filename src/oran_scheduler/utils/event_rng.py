@@ -9,6 +9,7 @@ def event_seed(seed: int, *key: str | int) -> int:
     if any(type(x) not in (str, int) for x in key):
         raise TypeError('Event keys must be stable strings/integers')
     payload = json.dumps([seed, *key], ensure_ascii=True, separators=(',', ':')).encode()
+    # The personalisation tag is part of every random stream: changing it changes all results.
     return int.from_bytes(blake2b(payload, digest_size=8, person=b'oran-phase4-v2').digest(), 'big')
 
 

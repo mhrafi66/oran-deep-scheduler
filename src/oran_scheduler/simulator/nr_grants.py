@@ -1,6 +1,5 @@
-"""Task 3: opt-in NR downlink grant geometry and whole-TB payload sizing.
+"""NR downlink grant geometry and transport block sizing.
 
-This module does NOT modify legacy Nokia per-RBG rates or the PHY evaluator.
 It converts a *final* cell allocation to complete per-UE transport blocks,
 using a previously determined WHOLE-GRANT MCS/TBLER and Sionna's NR TB-size
 functions. It never combines per-RBG TB sizes/BLERs or reevaluates channels.
@@ -16,9 +15,12 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from functools import cached_property
 import math
-from typing import Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Callable, Mapping, Sequence
 
 from oran_scheduler.simulator.transport_block import DownlinkTB
+
+if TYPE_CHECKING:
+    from oran_scheduler.schedulers.allocation import CellAllocation
 
 
 def _int(value: object, name: str, *, minimum: int = 0) -> int:
@@ -116,7 +118,7 @@ class WholeGrantLink:
 
     TBLER and MCS refer to all assigned RBGs jointly, NOT a per-RBG average
     or product. This must come from a whole-grant PHY abstraction/measurement.
-    Task 3 does not synthesize such a link estimate from partial RBG rates.
+    nr_grants does not synthesize such a link estimate from partial RBG rates.
     """
 
     candidate_index: int
@@ -380,7 +382,7 @@ class NRGrantAssembler:
         queue_ue_by_candidate: Sequence[int],
         whole_links: Mapping[int, WholeGrantLink],
     ) -> tuple[DownlinkTB, ...]:
-        """Final Task-2-ready transport blocks, using one TB per selected UE."""
+        """Final decodable transport blocks, using one TB per selected UE."""
         return tuple(
             sized.to_downlink_tb() for sized in self.size(self.plan(
                 allocation=allocation,

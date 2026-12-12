@@ -1,7 +1,7 @@
-"""Report-only, single-user proportional-fair (SU-PF) evaluation reference.
+"""Single-user proportional fair (SU-PF) from CSI reports.
 
-This is NOT the original Nokia PF-Greedy MU-MIMO scheduler: one UE per RBG,
-reported ideal-SVD spectral efficiency, and a public-ACK throughput history.
+One UE per RBG, reported spectral efficiency, and a throughput history built
+from ACKs. The MU-MIMO schedulers (``mu_sds.py``) start from this allocation.
 The only inputs are public packet state and *previously published* CSI scores.
 """
 from __future__ import annotations

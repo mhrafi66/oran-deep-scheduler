@@ -1,93 +1,31 @@
-# ============================
 # Python
-# ============================
-
 __pycache__/
 *.py[cod]
-*$py.class
 .pytest_cache/
-.mypy_cache/
-.ruff_cache/
+*.egg-info/
+build/
+dist/
 
-# ============================
-# Python environments
-# ============================
-
+# Environments and editors
 .venv/
 venv/
-env/
-ENV/
-
-# ============================
-# IDE / editor files
-# ============================
-
 .vscode/
 .idea/
-
-# ============================
-# Jupyter
-# ============================
-
 .ipynb_checkpoints/
 
-# ============================
-# Logs and temporary files
-# ============================
-
+# Simulation and training output
+results/
 *.log
 *.tmp
-*.swp
-*.swo
-
-# ============================
-# Slurm output
-# ============================
-
-slurm-*.out
-slurm-*.err
-
-# ============================
-# Training outputs
-# ============================
-
-checkpoints/
-runs/
-wandb/
-tensorboard/
-outputs/
-
-# ============================
-# Trained models
-# ============================
-
 *.pt
 *.pth
 *.ckpt
-*.zip
 
-# ============================
-# Large generated data
-# ============================
-
-data/generated/
-results/raw/
-
-# ============================
 # OS files
-# ============================
-
 .DS_Store
 Thumbs.db
 
-# ============================
-# Secrets / credentials
-# ============================
-
+# Secrets
 .env
 *.pem
 *.key
-credentials*
-secrets*
-# Raw run evidence (JSON dumps from smoke/resume runs) stays on CHPC scratch
-rwt_release/evidence/

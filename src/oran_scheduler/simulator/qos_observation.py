@@ -1,10 +1,10 @@
-"""Task 4: local, pre-scheduling QoS observations for service-aware DL.
+"""Local, pre-scheduling QoS observations for service-aware DL.
 
 Opt-in interface: no policy, radio calculation, GPU copy, second packet queue,
 or mutation of packet service. Call *once* after ``queues.begin_tti`` and
 before the scheduler chooses any transmissions for that TTI.
 
-All queue information comes from Task 1's O(1) per-flow snapshot and cached
+All queue information comes from the O(1) per-flow snapshot of qos_flows.py and cached
 per-UE backlog. A separate bounded, O(1)/GBR-flow delivered-byte ledger
 accounts only for *past* completed TTIs, never the slot under decision.
 """
@@ -114,7 +114,7 @@ class ServiceAwareQoSObserver:
 
     Each observer is bound to ONE per-cell traffic manager and must run once
     per TTI: ``queues.begin_tti(...)`` -> ``observer.observe()`` -> external
-    scheduler / Task 2 transmission -> next TTI. Construct before TTI 0.
+    scheduler / transmission (transport_block.py) -> next TTI. Construct before TTI 0.
 
     GBR pressure uses prior successfully delivered bytes and the number of
     *backlogged* slots in a configurable trailing window INCLUDING the
@@ -171,7 +171,7 @@ class ServiceAwareQoSObserver:
         """Generate a PRE-SERVICE snapshot; exactly once for each active TTI.
 
         No changes to packet service or counters, and no future outcomes.
-        Task 1's flow_snapshot may lazily compact inactive deque heads.
+        qos_flows' flow_snapshot may lazily compact inactive deque heads.
         Cached per-flow backlog and HOL are read once, and existing cumulative
         delivered-byte counters are differenced to account for last slot.
         """

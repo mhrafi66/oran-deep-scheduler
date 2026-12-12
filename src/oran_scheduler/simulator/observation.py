@@ -1,4 +1,4 @@
-"""Causal, fixed-shape Phase IV observation compiler (40 UEs / 18 RBGs).
+"""Causal, fixed-shape observation of one cell (up to 40 UEs / 18 RBGs).
 
 Only PublicCellObservation, already published report-derived data and prior
 public history may enter. No private decode flags, current true H, full packet
@@ -6,7 +6,7 @@ records or unreported channel labels are accepted. Unknown radio features have
 zero *with invalid masks*, never appear as fictitious valid CSI. A radio-ready
 actor must reject an observation whose radio_complete field is False.
 
-The feature order follows Phase IV section 12. The clock/traffic slices are
+The feature order is fixed (see the tensor docstrings below). The clock/traffic slices are
 complete; the report-producer supplies the explicitly validated radio slices.
 """
 from __future__ import annotations
@@ -20,7 +20,7 @@ import torch
 from oran_scheduler.simulator.packets import (
     PublicCellObservation, harq_new_data_blocked, ue_harq,
 )
-from oran_scheduler.simulator.objective import Phase4ObjectiveLedger
+from oran_scheduler.simulator.objective import ObjectiveLedger
 
 
 def _lb(x: float) -> float:
@@ -44,7 +44,7 @@ class PublishedRadioTensors:
     """Finite causal report-derived numeric features, on CPU, not hidden H.
 
     `ue_radio` has four normalized columns: solo-SE/8, CQI/15, RI/2, age/32.
-    `edge`, `pair`, `rbg` match Phase IV section 12 *feature-order contract*.
+    `edge`, `pair`, `rbg` follow the fixed feature order.
     `edge_valid` has shape [40,18]. All fields are normalized to [0,1] except
     intentionally signed features (there are none in these radio tensors).
     Callers must document actual CQI calibration/proxy and reporting method.
@@ -90,7 +90,7 @@ class PublishedRadioTensors:
 
 
 @dataclass(frozen=True)
-class Phase4CausalTensors:
+class CausalTensors:
     tti_index: int
     ue: torch.Tensor  # 40 x 16
     packet: torch.Tensor  # 40 x 4 x 14
@@ -114,7 +114,7 @@ class Phase4CausalTensors:
             raise RuntimeError('Missing report-derived radio features; this is NOT a trainable actor input')
 
 
-class Phase4TensorBuilder:
+class TensorBuilder:
     """Per-cell bounded history, one update per real TTI (not per prefix)."""
 
     def __init__(self, *, num_ues: int = 40, admitted_ues: Sequence[int] = (),
@@ -123,7 +123,7 @@ class Phase4TensorBuilder:
         if type(num_ues) is not int or not 1 <= num_ues <= 40:
             raise ValueError('num_ues must be 1..40')
         if type(num_rbgs) is not int or num_rbgs != 18:
-            raise ValueError('Phase IV initially has exactly 18 RBG actions')
+            raise ValueError('the observation has exactly 18 RBGs')
         if type(injection_ttis) is not int or type(horizon_ttis) is not int or not 0 < injection_ttis < horizon_ttis:
             raise ValueError('Invalid cohort clock')
         ids = tuple(admitted_ues)
@@ -150,11 +150,11 @@ class Phase4TensorBuilder:
         self._last_ue_offers = [0] * self.num_ues
         self._last_ue_timely = [0] * self.num_ues
 
-    def build(self, *, public: PublicCellObservation, ledger: Phase4ObjectiveLedger,
+    def build(self, *, public: PublicCellObservation, ledger: ObjectiveLedger,
               radio: PublishedRadioTensors | None = None,
               ue_lambdas: Sequence[float] | None = None,
               class_lambdas: Sequence[float] | None = None,
-              last_granted_rbg_fraction: Mapping[int, float] | None = None) -> Phase4CausalTensors:
+              last_granted_rbg_fraction: Mapping[int, float] | None = None) -> CausalTensors:
         t = public.tti_index
         if t != self._last_tti + 1 or not 0 <= t < self.horizon_ttis:
             raise ValueError('Feature history must advance exactly once per physical TTI')
@@ -292,7 +292,7 @@ class Phase4TensorBuilder:
             _lb(sum(self._arrival_ewma)),
         ])
         self._last_tti = t
-        return Phase4CausalTensors(
+        return CausalTensors(
             tti_index=t, ue=ue, packet=packet, packet_valid=packet_valid,
             history=history, history_valid=history_valid, edge=edges,
             edge_valid=edge_valid, pair=pairs, rbg=rbgs, global_features=glob,

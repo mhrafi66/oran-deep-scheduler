@@ -1,0 +1,6 @@
+# Tested with Python 3.11, torch 2.13 (CUDA 12.6) and Sionna 2.0.1.
+# Install a CUDA build of PyTorch first if pip would pick a CPU-only one: https://pytorch.org/get-started/
+torch>=2.4
+sionna==2.0.1
+numpy>=1.26
+pytest>=8

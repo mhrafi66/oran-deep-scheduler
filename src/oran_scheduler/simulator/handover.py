@@ -1,4 +1,4 @@
-"""A3 handover for the Phase IV temporal world (``RadioFidelity.handover``).
+"""A3 handover for the temporal world (``RadioFidelity.handover``).
 
 What happens, in 3GPP terms (TS 38.331 event A3, TS 38.133 interruption):
 

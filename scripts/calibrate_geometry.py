@@ -1,4 +1,4 @@
-"""Coupling gain and downlink geometry CDFs for 3GPP calibration (audit step 1, item 4).
+"""Coupling gain and downlink geometry CDFs for 3GPP calibration.
 
 3GPP calibrates system simulators with two large-scale KPIs (TR 38.901
 section 7.8, IMT-2020 evaluation in TR 37.910):

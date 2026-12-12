@@ -1,4 +1,4 @@
-"""2LDS, the anchor paper's double-loop deep scheduler, for the temporal world.
+"""2LDS, the double-loop deep scheduler of Kela, Liu and Valcarce, for the temporal world.
 
 2LDS (paper section 3, Table "2LDS") runs its actor once per user layer AND per RBG: |L| x 18 forward
 passes per TTI. Each pass picks one of the |U| = 10 shortlisted candidates for one RBG, or "no

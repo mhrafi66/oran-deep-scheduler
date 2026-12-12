@@ -1,10 +1,10 @@
-"""Round 1 Phase IV causal packet/HARQ acceptance gates. No Sionna required."""
+"""Packet world and HARQ: causality and accounting. No Sionna required."""
 from __future__ import annotations
 
 import pytest
 
 from oran_scheduler.simulator.packets import (
-    Phase4PacketWorld, Phase4PacketCellRunner,
+    PacketWorld, PacketCellRunner,
 )
 from oran_scheduler.simulator.qos_flows import (
     QoSFlowSpec, FlowPacketArrival,
@@ -13,7 +13,7 @@ from oran_scheduler.simulator.transport_block import DownlinkTB
 
 
 def build(*, deadline=10, delay=2, attempts=3, drop=True, cap=None):
-    return Phase4PacketWorld(
+    return PacketWorld(
         num_ues=1, origin_cell_id=7, seed=11,
         flows=[QoSFlowSpec(0, 'f', 1, 10, pdb_ttis=deadline,
                            max_queue_bytes=cap,
@@ -198,7 +198,7 @@ def test_reset_replays_complete_trace():
 
 
 def test_flow_and_cell_identity_are_retained():
-    w = Phase4PacketWorld(num_ues=2, origin_cell_id=13,
+    w = PacketWorld(num_ues=2, origin_cell_id=13,
         flows=(QoSFlowSpec(0, 'a', 1, 10), QoSFlowSpec(1, 'b', 9, 50)))
     o = w.begin_tti(tti_index=0, arrivals=(FlowPacketArrival(0, 'a', 10),
                                            FlowPacketArrival(1, 'b', 20)))
@@ -229,7 +229,7 @@ def test_existing_grant_assembler_can_feed_causal_world():
         return {0: WholeGrantLink(0, (0, 1, 2), 20, 0., 1)} if active else {}
     def pack(obs, decision, tbs):
         return {(0, 'f'): min(64, obs.flows[0].eligible_unsent_bytes)} if tbs else {}
-    runner = Phase4PacketCellRunner(world=w, grants=grants,
+    runner = PacketCellRunner(world=w, grants=grants,
         policy=policy, link_provider=link, flow_packer=pack)
     a, b = runner.step(tti_index=0, arrivals=(FlowPacketArrival(0, 'f', 30),))
     assert a.total_backlog_bytes == 30 and b.scheduled_tb_count == 1
@@ -243,7 +243,7 @@ def test_randomized_accounting_across_packets_flows_and_retries():
     import random
     for seed in range(10):
         rng = random.Random(seed)
-        w = Phase4PacketWorld(num_ues=2, origin_cell_id=9, seed=seed,
+        w = PacketWorld(num_ues=2, origin_cell_id=9, seed=seed,
             flows=(QoSFlowSpec(0, 'a', 1, 10, pdb_ttis=5),
                    QoSFlowSpec(0, 'b', 9, 50, pdb_ttis=8),
                    QoSFlowSpec(1, 'c', 1, 10, pdb_ttis=6)),
@@ -300,7 +300,7 @@ from oran_scheduler.simulator.packets import (  # noqa: E402
 
 
 def build_multi(processes, *, delay=2):
-    return Phase4PacketWorld(
+    return PacketWorld(
         num_ues=1, origin_cell_id=7, seed=11,
         flows=[QoSFlowSpec(0, 'f', 1, 10, pdb_ttis=50)],
         feedback_delay_ttis=delay, max_transmissions=3, harq_processes=processes)

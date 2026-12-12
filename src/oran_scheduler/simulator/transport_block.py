@@ -1,4 +1,4 @@
-"""Task 2: opt-in downlink TB decoding and successful packet service.
+"""Downlink transport block decoding and successful packet service.
 
 The authoritative per-flow packet queue is in ``qos_flows.py``.
 This module takes *precomputed TB-level* payload capacities and error
@@ -28,6 +28,7 @@ from oran_scheduler.simulator.qos_flows import (
 )
 
 if TYPE_CHECKING:
+    import torch
     from oran_scheduler.phy.schedule_evaluator import CellAllocationEvaluationData
 
 
@@ -193,7 +194,7 @@ class ServiceAwareTransmissionEngine:
                 TBDecodeOutcome(tb.ue_index, cap, tb.tbler, success, cap if success else 0)
             )
 
-        # No PHY/queue recomputation. Existing Task 1 logic performs FIFO
+        # No PHY/queue recomputation. qos_flows.py performs FIFO
         # partial service, packet completion, and exact backlog accounting.
         successful_flow_plan = {
             key: amount
@@ -235,7 +236,7 @@ def single_rbg_transport_blocks_from_evaluation(
     This function does NOT invoke Sionna or run channel evaluation again.
 
     It deliberately REFUSES candidates with >1 assigned RBG: their existing
-    per-RBG TBLER values are NOT estimates of the entire NR TB. Task 3 must
+    per-RBG TBLER values are NOT estimates of the entire NR TB. nr_grants.py must
     supply correct whole-grant TB size and BLER for general allocations.
 
     ``queue_ue_by_candidate`` maps the PHY's candidate *positions* to local

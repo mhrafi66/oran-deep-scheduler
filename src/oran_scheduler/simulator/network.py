@@ -1,4 +1,4 @@
-"""Round 4 opt-in shared-clock *local* schedulers in one coupled radio world.
+"""All 21 cells in one slot: local schedulers, one coupled radio world.
 
 21 local scheduling instances may share actor weights, but choose separate
 allocations. ALL final cell decisions are staged before hidden H is evaluated;
@@ -8,7 +8,6 @@ joint barrier and only the COMPLETE joint transition is returned to the caller.
 
 This coordinator has no model/optimizer or centralized deployed actor. It
 supports arbitrary BS counts for tiny tests and the configured 21-cell world.
-The existing Nokia and single-cell diagnostic paths are unchanged.
 
 WARNING: Per-cell PacketWorld.step is not transactional. An unexpected
 exception after the first commit poisons this coordinator; it must be reset,
@@ -32,7 +31,7 @@ from oran_scheduler.simulator.coupled_decoder import (
     SilentCell, CellTransmission, decode_coupled_frozen_plans,
 )
 from oran_scheduler.simulator.cell_world import (
-    Phase4TrainingWorld, Phase4WorldState, Phase4WorldTransition,
+    CellWorld, CellState, WorldTransition,
 )
 from oran_scheduler.simulator.packets import harq_free_process
 from oran_scheduler.simulator.downlink_decision import DownlinkSchedulingDecision
@@ -42,7 +41,7 @@ from oran_scheduler.simulator.qos_flows import FlowPacketArrival
 @dataclass(frozen=True)
 class LocalCell:
     """Stable local UE IDs map to PHYSICAL global UE indexes in Sionna H."""
-    world: Phase4TrainingWorld
+    world: CellWorld
     global_ue_by_local: Mapping[int, int]
     link_adaptation_config: Any
 
@@ -50,12 +49,12 @@ class LocalCell:
 @dataclass(frozen=True)
 class JointWorldTransition:
     physical_tti: int
-    cells: Mapping[int, Phase4WorldTransition]
-    next_public: Mapping[int, Phase4WorldState | None]
+    cells: Mapping[int, WorldTransition]
+    next_public: Mapping[int, CellState | None]
     terminated: bool
 
 
-class Phase4JointWorld:
+class Network:
     def __init__(self, cells: Mapping[int, LocalCell], *, align_grant_re: bool = False, link_rng=None):
         self.align_grant_re = align_grant_re
         self.link_rng = link_rng
@@ -79,7 +78,7 @@ class Phase4JointWorld:
         if not cells or set(cells) != set(range(len(cells))):
             raise ValueError('Provide one local scheduler for every contiguous physical cell index')
         for cid, spec in cells.items():
-            if not isinstance(spec, LocalCell) or not isinstance(spec.world, Phase4TrainingWorld):
+            if not isinstance(spec, LocalCell) or not isinstance(spec.world, CellWorld):
                 raise TypeError('Invalid local cell environment')
             if spec.world.packet_world.origin_cell_id != cid:
                 raise ValueError('Packet origin_cell_id must match local physical cell index')
@@ -96,7 +95,7 @@ class Phase4JointWorld:
         self._poisoned = False
 
     def reset(self, *, initial_arrivals: Mapping[int, Sequence[FlowPacketArrival]] | None = None,
-              seeds: Mapping[int, int] | None = None) -> Mapping[int, Phase4WorldState]:
+              seeds: Mapping[int, int] | None = None) -> Mapping[int, CellState]:
         arrivals = {} if initial_arrivals is None else dict(initial_arrivals)
         seeds = {} if seeds is None else dict(seeds)
         if not set(arrivals).issubset(self.cells) or not set(seeds).issubset(self.cells):
@@ -112,7 +111,7 @@ class Phase4JointWorld:
         return MappingProxyType(states)
 
     @property
-    def states(self) -> Mapping[int, Phase4WorldState]:
+    def states(self) -> Mapping[int, CellState]:
         if self._clock is None or self._poisoned:
             raise RuntimeError('Joint world not reset or poisoned by prior commit failure')
         return MappingProxyType({cid: c.world.state for cid, c in self.cells.items()})

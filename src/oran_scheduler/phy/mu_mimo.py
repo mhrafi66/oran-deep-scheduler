@@ -150,7 +150,7 @@ def compute_mu_mimo_layer_sinr(
         rzf_alpha:
             Explicit RZF regularization parameter.
 
-            The Bell Labs paper specifies RZF but does not publish
+            Kela et al. specify RZF but do not publish
             its numerical regularization rule, so this remains an
             explicit reproduction parameter.
 
@@ -1127,7 +1127,7 @@ def compute_rzf_matrix(
             [..., num_tx_ant, K]
 
     Important:
-        The Bell Labs paper specifies RZF but does not publicly
+        Kela et al. specify RZF but do not publicly
         provide the exact regularization rule/value.
 
         Therefore alpha must be provided explicitly.

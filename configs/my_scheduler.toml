@@ -1,0 +1,17 @@
+# Run your own scheduler. Point scheduler.plugin at your file and class; this one runs the
+# earliest-deadline-first example from examples/.
+#
+#   python scripts/run_sim.py configs/my_scheduler.toml
+
+[run]
+cells = 3
+warmup_slots = 50
+traffic_slots = 250
+
+[traffic]
+profile = "deadline_v1"
+xr_ues = 4
+
+[scheduler]
+name = "CUSTOM"
+plugin = "examples/edf_scheduler.py:EDFScheduler"

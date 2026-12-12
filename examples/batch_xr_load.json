@@ -1,0 +1,8 @@
+[
+  {"name": "mlwdf_xr2_drop0",    "config": "configs/default.toml", "env": {"SCHEDULER": "MU_MLWDF",    "XR_UES": "2", "DROP": "0"}},
+  {"name": "mlwdf_xr4_drop0",    "config": "configs/default.toml", "env": {"SCHEDULER": "MU_MLWDF",    "XR_UES": "4", "DROP": "0"}},
+  {"name": "mlwdf_xr6_drop0",    "config": "configs/default.toml", "env": {"SCHEDULER": "MU_MLWDF",    "XR_UES": "6", "DROP": "0"}},
+  {"name": "baseline_xr2_drop0", "config": "configs/default.toml", "env": {"SCHEDULER": "MU_BASELINE", "XR_UES": "2", "DROP": "0"}},
+  {"name": "baseline_xr4_drop0", "config": "configs/default.toml", "env": {"SCHEDULER": "MU_BASELINE", "XR_UES": "4", "DROP": "0"}},
+  {"name": "baseline_xr6_drop0", "config": "configs/default.toml", "env": {"SCHEDULER": "MU_BASELINE", "XR_UES": "6", "DROP": "0"}}
+]

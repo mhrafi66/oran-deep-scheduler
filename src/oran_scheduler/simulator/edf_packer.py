@@ -1,8 +1,12 @@
 """Shared packet-level EDF packing, independent of tensor/PHY runtime."""
 from __future__ import annotations
-from typing import Sequence
+from typing import TYPE_CHECKING, Sequence
 from .qos_flows import FlowKey
 from .packets import harq_free_process, harq_retry_process
+
+if TYPE_CHECKING:
+    from .nr_grants import SizedNRGrant
+    from .packets import PublicCellObservation
 
 def edf_flow_packer(public: PublicCellObservation,
                     sized: Sequence[SizedNRGrant]) -> dict[FlowKey, int]:

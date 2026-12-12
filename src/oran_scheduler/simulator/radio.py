@@ -36,7 +36,7 @@ from oran_scheduler.utils.event_rng import event_seed, event_uniform
 from .channel import ChannelConfig, attach_topology_to_channel, set_channel_seed, create_uma_channel_model
 from .temporal_channel import VelocityWindowFrequencyChannelRuntime
 from .topology import TopologyConfig, generate_topology, subset_topology_ues
-from .rbg_geometry import Phase4FrequencyGeometry
+from .rbg_geometry import FrequencyGeometry
 from .nr_grants import NRBandwidthPart
 from .csi_report_adapter import svd_report_to_radio
 from .fidelity import RadioFidelity, quantize_to_cqi_table, cqi_rank_selection
@@ -70,7 +70,7 @@ class TemporalRadio:
         self.report_seed=self.seed
         p = protocol
         self.count = p.active_cells * p.users
-        self.geometry = Phase4FrequencyGeometry(NRBandwidthPart(p.prbs,1 if p.prbs==18 else 16))
+        self.geometry = FrequencyGeometry(NRBandwidthPart(p.prbs,1 if p.prbs==18 else 16))
         self.cfg = ChannelConfig(num_rbs=p.prbs, antenna_mode='paper',seed=self.seed,device=device)
         if self.fidelity.is_legacy:
             # Exact legacy floats (44 dBm over the reduced band, no noise figure).

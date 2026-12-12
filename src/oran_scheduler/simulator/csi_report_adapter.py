@@ -1,12 +1,11 @@
-"""Phase VI Slice 5A: causal, explicitly PROVISIONAL ideal-SVD report adapter.
+"""Turn a published CSI report into the per-UE radio tensors of a cell's observation.
 
-Consumes a PUBLISHED IdealSVDCSIData report, never a true-current channel H.
-Returns canonical CPU PublishedRadioTensors accepted by Phase4TensorBuilder.
+Reads a PUBLISHED IdealSVDCSIData report, never the current true channel, and
+returns the CPU PublishedRadioTensors that TensorBuilder accepts.
 
-Rate-to-CQI and age-to-error mappings are exploratory proxies, NOT a calibrated
-3GPP CQI/PMI reporting model or end-to-end measured PHY features. Unavailable
-nominal payload, quantizer, CQI-delta and interference fields stay 0 and MUST
-be replaced before a final comparative paper performance claim.
+The observation's rate and report-age features are simple functions of the
+report. Fields a real CSI report would add (PMI payload, quantiser, CQI deltas)
+are not produced and stay 0.
 """
 from __future__ import annotations
 
@@ -93,7 +92,7 @@ def svd_report_to_radio(
     bandwidth = torch.tensor([((b-a)/12) for a,b in rbg_sc_spans], device=device)
     rbg[:,0] = bandwidth / 16.
     rbg[:,1] = (torch.arange(18, device=device, dtype=torch.float32) + .5) / 18.
-    rbg[:,2] = 1.  # Reservation masks are applied by Phase4TrainingWorld.
+    rbg[:,2] = 1.  # Reservation masks are applied by CellWorld.
     # rbg[:,5] remains zero: measured interference not available from ideal SVD.
 
     local = sorted(local_to_global)

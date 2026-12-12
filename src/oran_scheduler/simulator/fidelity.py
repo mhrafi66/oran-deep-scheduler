@@ -1,7 +1,6 @@
-"""Link-level realism switches for the Phase IV temporal world.
+"""Realism switches of the radio model.
 
-The 2026-12-03 simulator audit found that the temporal world picked MCS from a SINR estimate that was far too
-optimistic:
+Without them (the ``legacy`` model) the MCS is picked from a SINR estimate that is far too optimistic:
 
 * the CSI report and the MCS-selection SINR ignored inter-cell interference,
 * the receiver had no noise figure,
@@ -218,19 +217,18 @@ class RadioFidelity:
 
     @classmethod
     def legacy(cls) -> 'RadioFidelity':
-        """Behaviour of every run before the 2026-12 audit."""
+        """The idealised model: every switch off."""
         return cls()
 
     @classmethod
     def step1(cls) -> 'RadioFidelity':
-        """Audit step 1 (link adaptation), as validated on 2026-12-04 morning.
+        """Link adaptation realism: interference-aware CSI, CQI table, OLLA, full-carrier power and noise.
 
         7 drops (21 cells x 20 UEs, 300 TTIs, buffer-aware PF, all UEs 30 km/h,
         CSI every 1 ms): first-transmission BLER over the last 50 TTIs
         0.099-0.129 (mean 0.110), on-time bytes 73-77%. The interference average
         (weight 0.2), the OLLA fast start and the cell prior bring a cold-started
-        network to the 10% target within ~60 TTIs. This is what ``realistic()``
-        meant before step 1b.
+        network to the 10% target within ~60 TTIs.
         """
         return cls(interference_aware_csi=True, interference_measurement='scheduled', interference_filter=0.2,
                    cqi_3gpp_table=True, olla=True, olla_fast_start_step_db=3.0, olla_cell_prior=True,
@@ -239,32 +237,32 @@ class RadioFidelity:
 
     @classmethod
     def realistic(cls) -> 'RadioFidelity':
-        """Step 1 plus step 1b: the current realistic setting.
+        """``step1()`` plus realistic CSI handling, rank selection and indoor speed.
 
         Adds last-report reuse for lost CSI, CQI-table rank selection with OLLA
         rank fall-back, indoor UEs at 3 km/h, and OLLA-corrected scheduler rate
         estimates. Use it with a CSI report period of 10 TTIs (5 ms) and age 4
-        (2 ms) in the protocol. Measured 2026-12-04 evening (300 TTIs, PF): with
+        (2 ms) in the protocol. Measured over 300 TTIs with PF: with
         report reuse no grant lacks CSI (was 22%) on 7 drops; adding the
         OLLA-corrected rates lifts on-time bytes from 79% to 92% (1 ms class
-        55% -> 87%) on 2 drops. See docs/SIMULATOR_STEP1B_CSI_RANK_MOBILITY.md.
+        55% -> 87%) on 2 drops.
         """
         return replace(cls.step1(), csi_reuse_last_report=True, rank_adaptation='cqi_olla',
                        indoor_speed_kmh=3.0, olla_scheduler_rates=True)
 
     @classmethod
     def system_level(cls) -> 'RadioFidelity':
-        """Step 2: ``realistic()`` plus HARQ soft combining, UE mobility and handover.
+        """``realistic()`` plus HARQ soft combining, UE mobility and handover (the default).
 
         Use it with ``TemporalProtocol(harq_processes=8, report_period=10,
-        report_age=4)``. Validated 2026-12-05 (21 cells x 20 UEs, buffer-aware PF):
+        report_age=4)``. Checked with 21 cells x 20 UEs and buffer-aware PF:
         - 8 HARQ processes with Chase combining vs stop-and-wait, 4 drops: BLER over
           all transmissions 0.13 -> 0.095, cell throughput +3%;
         - handover vs mobility alone, 6 paired drops of 1.5 s: no network-level
           change (every KPI difference within its standard error), no ping-pong,
           and UEs that would stay attached to a cell they moved away from are
           rescued (mean +0.23 Mbps for the 42 handed-over UEs).
-        See docs/SIMULATOR_STEP2_SYSTEM_LEVEL.md.
+        See docs/simulator.md.
         """
         return replace(cls.realistic(), harq_chase_combining=True, mobility_update_m=0.5, handover=True)
 

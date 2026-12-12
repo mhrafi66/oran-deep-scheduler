@@ -1,6 +1,6 @@
-"""1LDS, the anchor paper's single-loop deep scheduler, for the temporal world.
+"""1LDS, the single-loop deep scheduler of Kela, Liu and Valcarce, for the temporal world.
 
-The Nokia anchor paper (Kela, Liu, Valcarce, arXiv 2411.08529v3, section 3 and Appendix C) schedules the
+The paper (Kela, Liu, Valcarce, arXiv 2411.08529v3, section 3 and Appendix C) schedules the
 frequency and spatial domains with a small MLP actor that runs once per MU-MIMO user layer. Each pass
 decides every RBG for that layer: it picks one of the |U| = 10 PF-shortlisted candidates, or "no
 allocation". Layer l sees what layers 0..l-1 already allocated.

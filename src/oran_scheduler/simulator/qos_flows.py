@@ -1,7 +1,6 @@
-"""Opt-in authoritative per-flow downlink queues (research Task 1).
+"""Per-flow downlink queues.
 
-This module does NOT alter the legacy Nokia TrafficBufferManager or shadow
-packet-QoS diagnostics. It accepts *already successful* service in bytes;
+It accepts *already successful* service in bytes;
 transmission failures, HARQ, and scheduling policy are deliberately out of
 scope. A normal-slot call sequence is ``begin_tti`` -> ``apply_service``.
 
@@ -196,7 +195,7 @@ class ServiceAwareTrafficManager:
     receives bytes; THIS CLASS DOES NOT CHOOSE A SCHEDULING POLICY.
     The optional per-UE cap prevents multiple flows claiming the same PHY
     service. A PHY success/failure model must provide the service budgets
-    in the future (Task 2); nothing is inferred from TBLER in Task 1.
+    later (transport_block.py); nothing is inferred from TBLER here.
     """
 
     def __init__(
@@ -429,7 +428,7 @@ class ServiceAwareTrafficManager:
         Requested budgets can exceed actual queue size; actual delivery is
         clamped to queued bytes. When ``ue_success_capacity_bytes`` is given,
         the sum of requested grants for a UE cannot exceed its decoded payload
-        budget. No HARQ/BLER success is inferred by this Task-1 queue manager.
+        budget. No HARQ/BLER success is inferred by this queue manager.
         """
         if self._active_tti is None:
             raise RuntimeError("Call begin_tti() first.")

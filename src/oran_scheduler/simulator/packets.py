@@ -1,7 +1,4 @@
-"""Phase IV opt-in causal packet / stop-and-wait HARQ world (Round 1).
-
-This is a correctness-first alternative to the existing diagnostic queue/HARQ
-path.  It does not modify the original Nokia PPO or diagnostic modules.
+"""Packets, queues and HARQ of one cell.
 
 One local cell. By default one outstanding transport block per UE (stop and
 wait); with ``harq_processes=N`` a UE may have up to N transport blocks in
@@ -286,7 +283,7 @@ class _PendingTB:
     ready_retransmit: bool = False
 
 
-class Phase4PacketWorld:
+class PacketWorld:
     """Owns ALL packet identities and one-UE-at-a-time HARQ for one cell.
 
     The public observation is an immutable value snapshot.  An actor must not
@@ -864,18 +861,17 @@ class Phase4PacketWorld:
                     nacks=self._nack_count, pending_harq=len(self._pending))
 
 
-class Phase4PacketCellRunner:
+class PacketCellRunner:
     """Thin integration of the causal packet world with existing NR grant sizing.
 
     Policy and link callbacks receive PublicCellObservation, NOT world state.
-    A future Phase IV PPO environment will use this same finalization route.
     """
 
-    def __init__(self, *, world: Phase4PacketWorld, grants, policy: Callable,
+    def __init__(self, *, world: PacketWorld, grants, policy: Callable,
                  link_provider: Callable, flow_packer: Callable | None = None):
         from oran_scheduler.simulator.nr_grants import NRGrantAssembler
-        if not isinstance(world, Phase4PacketWorld) or not isinstance(grants, NRGrantAssembler):
-            raise TypeError("world and grants must be Phase4PacketWorld and NRGrantAssembler")
+        if not isinstance(world, PacketWorld) or not isinstance(grants, NRGrantAssembler):
+            raise TypeError("world and grants must be PacketWorld and NRGrantAssembler")
         for callback in (policy, link_provider):
             if not callable(callback):
                 raise TypeError("policy/link_provider must be callable")

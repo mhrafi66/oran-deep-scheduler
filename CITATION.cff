@@ -1,0 +1,18 @@
+cff-version: 1.2.0
+message: "If you use this simulator, please cite it as below."
+title: "oran-deep-scheduler: a Sionna-based multi-cell downlink simulator for testing radio schedulers"
+authors:
+  - family-names: Mazumder
+    given-names: Md Mumtahin Habib Ullah
+version: 0.1.0
+date-released: 2026-12-12
+license: Apache-2.0
+repository-code: "https://github.com/mhrafi66/oran-deep-scheduler"
+keywords:
+  - 5G NR
+  - O-RAN
+  - radio resource scheduling
+  - MU-MIMO
+  - reinforcement learning
+  - Sionna
+  - system-level simulation

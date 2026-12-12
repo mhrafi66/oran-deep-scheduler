@@ -7,8 +7,8 @@ import pytest
 import torch
 
 from oran_scheduler.simulator.handover import A3Trigger
-from oran_scheduler.simulator.objective import Phase4ObjectiveLedger
-from oran_scheduler.simulator.packets import HandoverTransfer, Phase4PacketWorld
+from oran_scheduler.simulator.objective import ObjectiveLedger
+from oran_scheduler.simulator.packets import HandoverTransfer, PacketWorld
 from oran_scheduler.simulator.fidelity import RadioFidelity
 from oran_scheduler.simulator.qos_flows import FlowPacketArrival, QoSFlowSpec
 from oran_scheduler.simulator.transport_block import DownlinkTB
@@ -18,11 +18,11 @@ class Cell:
     """A packet world plus its objective ledger, stepped one TTI at a time."""
 
     def __init__(self, cid, *, pdb=50, cap=None):
-        self.w = Phase4PacketWorld(
+        self.w = PacketWorld(
             num_ues=2, origin_cell_id=cid, seed=3 + cid,
             flows=[QoSFlowSpec(u, 'f', 1, 10, pdb_ttis=pdb, max_queue_bytes=cap) for u in range(2)],
             feedback_delay_ttis=2, max_transmissions=3)
-        self.ledger = Phase4ObjectiveLedger(num_ues=2, class_by_flow={(0, 'f'): 0, (1, 'f'): 0})
+        self.ledger = ObjectiveLedger(num_ues=2, class_by_flow={(0, 'f'): 0, (1, 'f'): 0})
 
     def begin(self, t, arrivals=()):
         obs = self.w.begin_tti(tti_index=t, arrivals=arrivals)

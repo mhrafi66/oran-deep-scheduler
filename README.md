@@ -1,525 +1,378 @@
-# 5G RAN Scheduler Simulator & Deep RL Testbed
+# oran-deep-scheduler
 
-A **Python/PyTorch/Sionna system-level simulation and experimentation framework** for developing, training, and stress-testing cellular radio-resource schedulers.
+A multi-cell 5G NR downlink simulator for testing radio schedulers, learned or hand-written.
+It is built on [Sionna](https://nvlabs.github.io/sionna/) and PyTorch and runs on one GPU.
 
-The project includes a multi-cell wireless simulator, physical-layer-aware scheduling, classical scheduling baselines, a custom PPO training pipeline, traffic and QoS modeling, mobility and handover support, and large-scale robustness experiments.
+The simulator plays the part of the gNB's distributed unit (DU) around the scheduler: CSI reports,
+link adaptation, HARQ, RLC segmentation, packet queues with deadlines, mobility and handover. Your
+scheduler is called once per cell and slot. It sees only what a real DU would see at that moment
+(aged and possibly lost CSI reports, its queues, its HARQ state, never the true channel) and returns
+an allocation of UEs to resource block groups. The simulator then precodes, picks the MCS, transmits
+over a Sionna channel with interference from all 21 cells, and decodes.
 
-The work began from an effort to reproduce the scheduling framework described in:
+We wrote it because learned schedulers are often evaluated in simulators that give the scheduler
+perfect, instantaneous channel knowledge and one transmission per packet. Under those conditions a
+learned policy can look much better than it will in a real network. Here all schedulers, the
+classical ones included, see the same delayed and imperfect information and go through the same
+transmit path, so a comparison between them means something.
 
-> **From Simulation to Practice: Generalizable Deep Reinforcement Learning for Cellular Schedulers**  
-> Petteri Kela, Bryan Liu, and Alvaro Valcarce
+You can use it to:
 
-but has since grown into a broader research platform for studying **where and why learned radio schedulers fail under realistic network distribution shifts**.
+* compare your scheduler against the built-in ones on throughput, fairness and packet deadlines;
+* train a learned scheduler (the network is a PyTorch object you can step slot by slot);
+* study one effect at a time: every realism feature can be switched off on its own.
 
----
+It is research code. It has about 380 unit tests and its results are reproducible bit for bit for a
+given seed, but it is not a product. See [Limitations](#limitations).
 
-## Current work: Phase IV packet-aware MU-MIMO schedulers
 
-The newest code extends the simulator and learners beyond throughput and fairness. Its target is **packet completion
-before a deadline**, under causal (delayed, imperfect) CSI and HARQ feedback.
+## Contents
 
-- **Temporal packet world** (`src/oran_scheduler/simulator/phase4_*`)
-  - closed 16-TTI cohorts: injection, deadline and acknowledgement phases
-  - per-packet deadlines in three QoS classes
-  - EDF packet ordering, HARQ retransmission reservations
-  - CSI reports carrying their age, missing flags and estimation error
-- **Learned schedulers** (`src/oran_scheduler/rl/portfolio/`): several MU-MIMO actor designs trained against the same
-  physical execution path (RZF precoding, MCS selection, transport blocks, HARQ):
-  - **R**: relational parallel allocator, prefix PPO
-  - **T**: learned UE shortlist feeding R
-  - **W**: whole-group per-RBG scoring, V-MPO
-  - **X**: packet-goal plus resource-bundle actor, with optional per-decision credit and an evidence-gated update
-  - **S**: conditional two-round actor, sampled MPO
-- **Training loop** (`rl/portfolio/rwt/`, `integrated_training.py`): PF-teacher warm start, then autonomous training,
-  with checkpoint and resume reproducibility checks.
-- **Full-scale runs**: `campaigns/campaign21/` holds the launch scripts.
-- **Latency**: `benchmarks/` measures each actor's one-cell decision time against a 400 µs per-slot budget
-  (30 kHz SCS).
+1. [Install](#install)
+2. [Quick start](#quick-start)
+3. [What is where](#what-is-where)
+4. [Configuration](#configuration)
+5. [Writing your own scheduler](#writing-your-own-scheduler)
+6. [Included schedulers](#included-schedulers)
+7. [What the simulator models](#what-the-simulator-models)
+8. [Output](#output)
+9. [Running many experiments](#running-many-experiments)
+10. [Limitations](#limitations)
+11. [Citing](#citing) and [License](#license)
 
-Experiment-specific notes and engineering reports from this phase are kept at the repository root and under `docs/`.
 
----
+## Install
 
-## What I Built
+You need Linux, Python 3.11 or newer and an NVIDIA GPU with CUDA. A 3-cell run needs about 1 GB of GPU
+memory; a full 21-cell run with 20 UEs per cell needs about 7 GB.
 
-This repository is not only an implementation of a neural-network policy.
+    git clone https://github.com/mhrafi66/oran-deep-scheduler.git
+    cd oran-deep-scheduler
+    python -m venv .venv
+    source .venv/bin/activate
+    pip install -r requirements.txt
+    pip install -e .
 
-A major part of the project was building the surrounding wireless system required to train and evaluate that policy.
+`requirements.txt` pins Sionna 2.0.1, the version we test with. Sionna's API changes between
+releases, so other versions may not work.
 
-The framework includes:
+To check the install, run the tests (under a minute):
 
-- **Multi-cell cellular network simulation**
-  - 21-cell / 7-site cellular layouts
-  - hundreds of simulated UEs
-  - configurable UE density, mobility, traffic, and radio conditions
-  - serving-cell association and dynamic handover
+    pytest
 
-- **Physical-layer-aware scheduling**
-  - Sionna-based channel generation
-  - SINR and achievable-rate computation
-  - CQI/rank/spatial channel features
-  - SU-MIMO and MU-MIMO scheduling
-  - RZF-based multi-user transmission evaluation
-  - RBG-level resource allocation
 
-- **Classical radio schedulers**
-  - proportional-fair time-domain scheduling
-  - iterative baseline scheduler
-  - PF-Greedy scheduler
-  - throughput-history and fairness tracking
+## Quick start
 
-- **Deep reinforcement learning**
-  - PPO actor and critic implemented in PyTorch
-  - Generalized Advantage Estimation (GAE)
-  - clipped PPO optimization
-  - multi-cell rollout collection
-  - action masking
-  - candidate permutation augmentation
-  - expert-policy guidance
-  - checkpointing and training diagnostics
+    python scripts/run_sim.py configs/quickstart.toml
 
-- **Traffic and QoS simulation**
-  - Full Buffer traffic
-  - FTP-style packet traffic
-  - queues and packet arrivals
-  - latency/deadline tracking
-  - per-UE service metrics
+This simulates 3 cells with 20 UEs each for 250 slots (125 ms) with the built-in MU-MIMO baseline
+scheduler. It takes about three minutes and prints
 
-- **Mobility and handover**
-  - temporally evolving wireless channels
-  - UE mobility
-  - dynamic serving-cell membership
-  - persistent UE state across handovers
-  - hysteresis and time-to-trigger control
-  - packet/QoS state migration across cells
+    MU_BASELINE on 3 cells x 20 UEs, traffic deadline_v1, slots 50-250 (186 s wall clock)
+      UE throughput Mbit/s: 5th pct 0.0152  median 5.7266  geomean 0.8706  | cell mean 93.394
+      dc_5qi82     packets on time 100.0%   UEs satisfied 100.0%   (522 packets)
+      voip         packets on time 100.0%   UEs satisfied 100.0%   (8 packets)
+      xr_cg        packets on time 75.9%   UEs satisfied 66.7%   (58 packets)
+      mean transport-block error rate 0.038, median MCS 11.0
 
-- **Robustness and failure analysis**
-  - stale CSI
-  - CQI and channel-information corruption
-  - changing interference
-  - serving-power degradation
-  - execution delay
-  - missed control deadlines
-  - changing traffic load
-  - UE availability
-  - mobility
-  - handover
-  - neural-network perturbation and quantization experiments
+The full results go to `results/quickstart.json`. To try another scheduler, change one setting:
 
-- **Large-scale experiment infrastructure**
-  - reproducible experiment manifests
-  - Slurm job arrays
-  - GPU execution on an HPC cluster
-  - automated validation and recovery
-  - CSV-based KPI collection and analysis
+    python scripts/run_sim.py configs/quickstart.toml --set scheduler.name=MU_MLWDF
 
----
+To run your own scheduler (here the earliest-deadline-first example in `examples/`):
 
-## Why This Project
+    python scripts/run_sim.py configs/my_scheduler.toml
 
-Machine-learning schedulers are usually evaluated as if the policy itself were the entire system.
+A short run like this only checks that things work. Numbers worth reporting need the full 21-cell
+layout (`configs/default.toml`), longer runs and several drops; see
+[Running many experiments](#running-many-experiments).
 
-In a real radio scheduler, however, the neural policy sits inside a much larger pipeline:
 
-```text
-Radio Channel
-     ↓
-CSI / Measurements
-     ↓
-Candidate Selection
-     ↓
-Scheduler / RL Policy
-     ↓
-Resource Allocation
-     ↓
-PHY Execution
-     ↓
-Traffic / Queue Evolution
-     ↓
-Next Scheduling Decision
+## What is where
+
+    configs/                 run settings (TOML); default.toml lists every setting with its default
+    examples/                two custom schedulers to copy from, and an example batch file
+    scripts/
+      run_sim.py             run one simulation and write a JSON summary
+      run_batch.py           run many simulations in parallel on one GPU node
+      train_nokia_ppo.py     train the 1LDS baseline with PPO
+      train_nokia_sac.py     train the 1LDS and 2LDS baselines with discrete SAC
+      summarize.py           a table of the results in a folder of runs
+      calibrate_geometry.py  check the layout's coupling-loss and SINR distributions
+    docs/                    longer explanations (start with docs/configuration.md)
+    src/oran_scheduler/
+      config.py              every setting: name, default, help text
+      simulator/             the network
+        temporal_world.py      the top level: one call = one slot for all 21 cells
+        network.py             transmit, interfere and decode for all cells together
+        radio.py               Sionna channels, CSI reports, interference measurement
+        channel.py, topology.py    UMa channel and the 7-site hexagonal layout
+        packets.py             queues, packet deadlines, RLC segmentation, HARQ bookkeeping
+        scenario.py            traffic profiles and timing (CSI period, HARQ feedback delay)
+        fidelity.py            the realism switches and their presets
+        handover.py, mobility.py   A3 handover and UE movement
+        transport_block.py, nr_grants.py   transport block sizes and decoding
+      schedulers/            built-in schedulers and the plug-in interface
+        plugin.py              CellView, check_allocation, su_allocation: read this first
+        pf.py                  proportional fair
+        mu_sds.py              MU-MIMO user grouping (baseline, PF greedy, M-LWDF)
+        nokia_1lds.py, nokia_2lds.py   the learned baselines of Kela et al.
+      phy/                   CSI, link adaptation (MCS, OLLA), MU-MIMO precoding and rates
+      rl/                    PPO and SAC parts used by the training scripts
+    tests/                   unit tests, laid out like src/
+
+To plug in a scheduler you need to read `schedulers/plugin.py` and one example, nothing else. To
+change the radio model, start at `simulator/temporal_world.py` and follow the calls.
+
+
+## Configuration
+
+A run is described by a small TOML file. Settings you leave out take their defaults, so a config only
+needs what differs. `configs/default.toml` lists every setting with a comment, and
+[docs/configuration.md](docs/configuration.md) is the full reference. The ones you will change most:
+
+| Setting | Default | What it does |
+|---|---|---|
+| `run.cells` | 21 | Cells that schedule traffic. The rest of the 21-cell layout still interferes. |
+| `run.drop` | 0 | Random drop: UE positions, shadowing, traffic. Repeat runs with other drops. |
+| `run.warmup_slots` | 100 | Slots before statistics start. One slot is 0.5 ms. |
+| `run.traffic_slots` | 1100 | Slots with packet arrivals; statistics run from the warm-up to here. |
+| `traffic.users_per_cell` | 20 | UEs per cell. |
+| `traffic.profile` | `deadline_v1` | Traffic mix, see below. |
+| `traffic.xr_ues` | 4 | XR video UEs per cell, the load knob of `deadline_v1`. |
+| `radio.fidelity` | `system_level` | Radio model preset; `legacy` is the idealised one. |
+| `radio.speed_kmh` | 30 | Outdoor UE speed (indoor UEs move at 3 km/h). |
+| `radio.csi_period_slots` | 10 | Slots between CSI reports. |
+| `radio.csi_delay_slots` | 4 | Age of a report when the scheduler first sees it. |
+| `mac.harq_processes` | 8 | HARQ processes per UE. |
+| `mac.harq_feedback_slots` | 4 | Slots until an ACK/NACK can be used (2 ms). |
+| `mac.rlc_segmentation` | true | Several segments of one packet may be in flight at once. |
+| `mac.mu_max_ues` | 4 | Most UEs sharing one RBG (MU-MIMO). |
+| `scheduler.name` | `MU_BASELINE` | Which scheduler; `CUSTOM` for yours. |
+| `scheduler.plugin` | | For `CUSTOM`: `"path/to/file.py:ClassName"`. |
+
+A setting can be given in three places, and later ones win:
+
+1. the config file;
+2. an environment variable with the setting's upper-case name (`SCHEDULER=PF`, `XR_UES=6`; the names
+   are listed in docs/configuration.md). `run_batch.py` works this way;
+3. `--set section.key=value` on the command line, as often as you like.
+
+The settings a run actually used are saved in its output under `summary.settings`, so every result
+file says how it was made.
+
+### Traffic profiles
+
+* `deadline_v1` (default). In each cell: 4 UEs with 5QI 82 delay-critical traffic (255-byte packets,
+  2 ms apart on average, 9 ms deadline), 4 voice UEs (3GPP VoIP model, 80 ms deadline), `xr_ues` UEs
+  with cloud-gaming video (3GPP TR 38.838: 8 Mbit/s, 60 frames/s, 15 ms per frame), and the rest
+  best effort, alternately FTP model 3 and full buffer. Raising `xr_ues` turns best-effort UEs into
+  XR UEs, so the load points are nested.
+* `nokia_train`: half full buffer, half FTP model 3 (1.5 kB packets, 500 per second).
+* `qos_mix`: four flow types in turn: delay-critical (5 ms), interactive video (20 ms), FTP3, full
+  buffer.
+* `legacy`: small random packets with short deadlines; kept for old experiments.
+
+Deadlines are those of the RAN: the 5QI packet delay budget minus the core-network share given in
+TS 23.501. A packet still queued at its deadline is discarded, as the PDCP discard timer would do.
+
+
+## Writing your own scheduler
+
+A scheduler is any Python class with a `schedule(view)` method. The simulator calls it once per cell
+and slot:
+
+```python
+from oran_scheduler.schedulers.plugin import CellView, su_allocation
+
+
+class EDFScheduler:
+    def schedule(self, view: CellView):
+        waiting = [ue for ue in range(view.num_ues)
+                   if view.can_take_new_data[ue] and view.queued_bytes(ue) > 0]
+        waiting.sort(key=lambda ue: view.earliest_deadline(ue) or 10**9)
+        return su_allocation(view, waiting)
 ```
 
-A scheduler can therefore fail even when the neural network itself is behaving correctly.
+and a config points at it:
 
-The main research question behind this project became:
-
-> **When a learned scheduler degrades under a network shift, where in the radio-control pipeline does the failure actually originate?**
-
-The simulator was extended specifically to make these failure modes independently controllable and measurable.
-
----
-
-## System Architecture
-
-```mermaid
-flowchart LR
-    A[Topology & UE Mobility] --> B[Wireless Channel / Sionna]
-    B --> C[CSI & Radio Measurements]
-
-    D[Traffic & Packet Queues] --> E[Scheduler State]
-    C --> F[PF-TDS Candidate Selection]
-    F --> E
-
-    E --> G{Scheduler}
-
-    G --> H[PPO Deep RL]
-    G --> I[Baseline Scheduler]
-    G --> J[PF-Greedy]
-
-    H --> K[RBG / Layer Allocation]
-    I --> K
-    J --> K
-
-    K --> L[MU-MIMO PHY Evaluation]
-    B --> L
-
-    L --> M[Delivered Throughput]
-    M --> D
-
-    M --> N[QoS / Fairness / KPI Logging]
+```toml
+[scheduler]
+name = "CUSTOM"
+plugin = "examples/edf_scheduler.py:EDFScheduler"
 ```
 
-The design separates the simulator, PHY, classical schedulers, RL policy, traffic model, and experimental stressors so that individual components can be tested independently.
+`view` holds what one cell's DU knows in that slot. UE indices are local to the cell (0-19).
 
----
-
-# Deep Reinforcement Learning
-
-The primary learned scheduler uses **Proximal Policy Optimization (PPO)**.
-
-The implementation includes the complete training path rather than relying on a high-level RL library:
-
-```text
-Network state
-    ↓
-Actor
-    ↓
-Masked multi-discrete scheduling action
-    ↓
-Physical-layer execution
-    ↓
-Reward
-    ↓
-Rollout buffer
-    ↓
-GAE
-    ↓
-PPO clipped objective
-    ↓
-Actor + Critic updates
-```
-
-### Actor
-
-The 1LDS scheduling policy receives radio, traffic, history, and spatial information for the candidate UEs.
-
-With 10 scheduler candidates and 18 RBGs, the policy produces:
-
-```text
-18 × (10 candidates + no-allocation)
-= 198 logits
-```
-
-This is represented as **18 categorical scheduling decisions**, one for each RBG.
-
-### Training features
-
-The PPO implementation supports:
-
-- actor/critic networks
-- Generalized Advantage Estimation
-- PPO clipping
-- centralized multi-cell experience collection
-- independent scheduling streams
-- legal-action masking
-- UE/candidate permutation augmentation
-- expert demonstration buffers
-- proportional-fair expert guidance
-- checkpoint save/restore
-- training and optimization diagnostics
-
-The trained policy is evaluated using the same physical scheduler pipeline as the classical schedulers.
-
----
-
-## Physical-Layer Simulation
-
-Instead of assigning synthetic rewards directly to scheduling actions, resource allocations are evaluated through the wireless simulation stack.
-
-The PHY pipeline includes components for:
-
-```text
-Channel
-   ↓
-RBG representation
-   ↓
-Candidate UE channels
-   ↓
-Precoding / RZF
-   ↓
-Post-processing SINR
-   ↓
-Link adaptation
-   ↓
-Estimated achievable rate
-```
-
-This allows experiments to distinguish between failures caused by the scheduler and failures caused by changes that happen **after the scheduling decision has already been made**.
-
----
-
-## Classical Scheduling Baselines
-
-The framework also implements non-learning schedulers for controlled comparisons.
-
-### PF-TDS
-
-Proportional-fair time-domain scheduling produces the candidate set available to the frequency-domain scheduler.
-
-### Iterative Baseline Scheduler
-
-Candidates are examined iteratively and allocations are accepted when they improve the estimated RBG throughput.
-
-### PF-Greedy
-
-A more computationally intensive scheduler evaluates candidate alternatives and selects decisions according to a proportional-fair scheduling metric.
-
-These baselines are important because a degradation that affects **PPO, Baseline, and PF-Greedy simultaneously** is very different from a failure specific to the learned policy.
-
----
-
-# Robustness & Failure Localization
-
-The simulator has been extended into a controlled robustness testbed.
-
-Rather than applying arbitrary noise to the neural network, experiments target different parts of the scheduling pipeline.
-
-| Failure location | Example experiments |
+| Field | Meaning |
 |---|---|
-| Policy | adversarial feature perturbation, parameter noise |
-| Representation | neuron ablation, quantization, normalization shift |
-| Candidate selection | delayed CSI / stale PF-TDS state |
-| Traffic | load and burstiness changes |
-| PHY execution | unexpected interference, serving-power changes |
-| Control loop | delayed actions, missed computation deadlines |
-| Mobility | temporally evolving channels |
-| Association | dynamic serving-cell handover |
+| `rates` | [UEs, 18] expected bits per resource element on each RBG, from the latest CSI report after OLLA |
+| `csi_valid` | [UEs, 18] whether a report covers that UE and RBG |
+| `rank` | [UEs] layers the gNB would send each UE (1 or 2) |
+| `can_take_new_data` | [UEs] connected, with a free HARQ process and no retransmission due |
+| `retransmitting`, `retry_matrix` | HARQ retransmissions that must go out this slot, and on which RBGs |
+| `observation` | queues and packets per flow: arrival slot, deadline, bytes left |
+| `pf_ranking`, `pf_history` | the proportional-fair order and its throughput averages |
+| `head_of_line_delay(ue)`, `earliest_deadline(ue)`, `queued_bytes(ue)` | shortcuts into `observation` |
 
-This makes it possible to ask not only **whether performance decreased**, but **why**.
+It does not hold the true channel, the SINR at decode, or anything about the other cells.
 
----
+The answer is a pair `(shortlist, matrix)`:
 
-## Example: Localizing CSI-Staleness Failure
+* `shortlist`: at most 10 distinct UEs that may be scheduled this slot; every UE in `retransmitting`
+  must be on it.
+* `matrix`: an `[8, 18]` integer tensor. Column = RBG, row = user slot, entry = local UE index or -1.
+  More than one UE in a column means MU-MIMO on that RBG (at most `mac.mu_max_ues`). Leave the entries
+  of `view.retry_matrix` where they are.
 
-One controlled experiment separated two possible causes of stale-CSI degradation:
+`check_allocation` rejects anything a real gNB could not send (a UE twice on one RBG, new data for a
+UE without a free HARQ process, a moved retransmission) with an error saying what is wrong. Two
+things save work: `su_allocation(view, ranking)` turns a ranking of UEs into a valid single-user
+allocation, which is enough to try most ranking ideas, and `examples/max_rate_scheduler.py` shows
+how to fill the matrix by hand. [docs/writing-a-scheduler.md](docs/writing-a-scheduler.md) covers
+MU-MIMO, keeping state between slots and training.
 
-1. stale candidate selection with fresh PPO observations
-2. fresh candidate selection with stale PPO observations
+For a learned scheduler you can also drive the network from your own Python loop instead of
+`run_sim.py`: `TemporalWorld.policy_step('CUSTOM', scheduler)` advances all cells by one slot and
+returns what happened. The training scripts of the learned baselines work this way.
 
-In that experiment, restoring the candidate-selection path recovered almost all of the lost performance, while restoring only the PPO-side observations recovered very little.
 
-The result indicates that the dominant failure in that setting occurred **upstream of the neural policy**.
+## Included schedulers
 
-The PPO cannot select a good UE if that UE has already been removed from its candidate set.
+| `scheduler.name` | What it is |
+|---|---|
+| `PF` | Single-user proportional fair: each RBG goes to the UE with the best reported rate relative to its average throughput. Buffer-aware by default. |
+| `MU_BASELINE` | MU-MIMO in three steps: PF shortlists 10 UEs, single-user PF gives each RBG one UE, then more UEs are added to each RBG (up to `mu_max_ues`), taking the first in PF order that raises the RBG's estimated sum rate. Estimates use only the reports and the same regularised zero-forcing precoder that is transmitted. |
+| `MU_PF_GREEDY` | As `MU_BASELINE`, but among the UEs that raise the sum rate it adds the one with the largest PF sum. |
+| `MU_MLWDF` | `MU_BASELINE` ranked by the M-LWDF metric (Andrews et al. 2001): the PF ratio scaled by the head-of-line delay relative to the deadline. The strongest classical baseline on deadline traffic. |
+| `LDS1`, `LDS2` | The learned schedulers of Kela, Liu and Valcarce (below). Need a trained checkpoint. |
+| `CUSTOM` | Yours. |
 
-This motivated a broader theme of the project:
+We have also included the learned schedulers from P. Kela, B. Liu and A. Valcarce, "From Simulation
+to Practice: Generalizable Deep Reinforcement Learning for Cellular Schedulers", so that there are
+learned baselines to compare against: the one-layer design 1LDS (trained with PPO and PF-expert
+guidance, or with distributional discrete SAC) and the two-layer design 2LDS (discrete SAC). We wrote
+them from the paper's description. They are trained in this simulator with
+`scripts/train_nokia_ppo.py` and `scripts/train_nokia_sac.py`, whose docstrings list the paper's
+hyperparameters. No trained weights are shipped; training one takes hours on one GPU. A trained
+one runs with
 
-> **Improving the ML model alone cannot solve failures introduced elsewhere in the control pipeline.**
+    python scripts/run_sim.py configs/default.toml --set scheduler.name=LDS2 --set scheduler.checkpoint=path/to/checkpoint_final.pt
 
----
+[docs/schedulers.md](docs/schedulers.md) describes each scheduler in more detail. Which one does best
+depends on the load and on the realism settings, so run them on your own scenario rather than
+trusting a table in a README.
 
-## Example: Execution-Time PHY Shift
 
-The opposite behavior appears when radio conditions change *after* a scheduling decision.
+## What the simulator models
 
-Under strong post-decision interference, candidate selection remains essentially unchanged while delivered throughput drops sharply.
+The default preset, `radio.fidelity = "system_level"`, is a system-level downlink model in the style
+of 3GPP TR 38.901 evaluations:
 
-This isolates a different failure location:
+* **Layout.** 7 sites with 3 sectors each (21 cells), 200 m between sites, wrap-around, and Sionna's
+  3GPP urban macro (UMa) channel at 4 GHz with path loss, shadowing, indoor and outdoor UEs and
+  outdoor-to-indoor loss.
+* **Antennas.** A gNB panel of 12 x 8 dual-polarised elements (192 ports); UEs with 4 receive ports
+  and up to 2 layers.
+* **Bandwidth.** 18 PRBs at 30 kHz subcarrier spacing, 0.5 ms slots, one PRB per RBG. Transmit power
+  (44 dBm) and noise (9 dB noise figure) per subcarrier are those of a full 273-PRB (100 MHz) carrier.
+* **Interference.** Every cell transmits in every slot, and each UE's SINR at decode includes the
+  actual precoded signals of the 20 other cells. Cells outside `run.cells` transmit at full load.
+* **CSI.** A report every `csi_period_slots`, used `csi_delay_slots` after measurement, lost with
+  probability `csi_loss`, with channel-estimation error. CQI is quantised to the 3GPP CQI table, the
+  rank is chosen from the report, and a lost report is replaced by the last good one.
+* **Link adaptation.** MCS from the reported SINR plus an outer-loop offset (OLLA) that steers the
+  first-transmission block error rate to 10%. Decoding uses Sionna's PHY abstraction (BLER tables per
+  MCS and code block size).
+* **HARQ.** 8 processes per UE, Chase combining of retransmissions, ACK/NACK usable after 2 ms.
+* **RLC and PDCP.** A large packet is split over several transport blocks, which can be in flight on
+  different HARQ processes; a packet past its deadline is discarded.
+* **Mobility and handover.** UEs move (30 km/h outdoors, 3 km/h indoors) and their channels evolve.
+  Handover by event A3 (3 dB hysteresis, 160 ms time to trigger) with a 30 ms interruption; queued
+  packets are forwarded to the new cell.
 
-```text
-Correct candidates
-      +
-Valid scheduler decision
-      ↓
-Unexpected PHY conditions
-      ↓
-Poor realized throughput
+Each feature can be switched off on its own through `radio.fidelity`, e.g.
+`"system_level,handover=false"`, so you can see what each one does to your scheduler.
+[docs/simulator.md](docs/simulator.md) describes every model, its parameters and how we checked it.
+In short: from a cold start, link adaptation brings the first-transmission BLER to 0.10-0.13 within
+about 30 ms (7 drops); HARQ with Chase combining lowers the overall BLER from 0.13 to 0.095; and
+handover rescues UEs that move away from their cell, without ping-pong.
+
+
+## Output
+
+`run_sim.py` writes one JSON file with a `summary`:
+
+* `kpi`: per-UE throughput over the measured window as 5th percentile, median, geometric mean (a UE
+  with zero throughput counts as 1 bit/s) and mean, for all UEs and per traffic type, and the mean
+  cell throughput;
+* `deadline`: for each traffic type with a deadline, the share of packets on time (with a 95%
+  confidence interval) and the share of satisfied UEs (99% of packets on time; 98% for voice);
+* link statistics: reported vs. actual SINR, MCS histogram, BLER, OLLA offsets, link quality per 5 ms
+  (`by_10tti`) and handover counts;
+* `settings`: every setting of the run.
+
+With `run.grant_records = true` the file also holds `grants`, one record per scheduled UE and RBG.
+[docs/outputs.md](docs/outputs.md) lists every field.
+
+
+## Running many experiments
+
+`scripts/run_batch.py` runs a list of simulations in parallel and sizes itself to the machine: as many
+at once as the CPU cores and free GPU memory allow, with CUDA MPS so that they share the GPU well.
+
+    python scripts/run_batch.py examples/batch_xr_load.json results/xr_load
+
+A batch file is a JSON list of runs, each with a name, an optional config file and settings in
+environment-variable form:
+
+```json
+[
+  {"name": "mlwdf_xr4_drop0", "config": "configs/default.toml", "env": {"SCHEDULER": "MU_MLWDF", "XR_UES": "4", "DROP": "0"}},
+  {"name": "mlwdf_xr6_drop0", "config": "configs/default.toml", "env": {"SCHEDULER": "MU_MLWDF", "XR_UES": "6", "DROP": "0"}}
+]
 ```
 
-The issue is therefore an execution-model mismatch rather than a candidate-selection failure.
+Each run writes `<name>.json` and `<name>.log` into the output folder.
+Then
 
----
+    python scripts/summarize.py results/xr_load --by-drop
 
-## Dynamic Mobility and Handover
+prints one table row per scheduler and load, averaged over drops: cell and UE throughput, and the share
+of packets on time and of satisfied UEs for each deadline traffic type.
 
-The simulator also supports persistent UE identity across serving-cell changes.
+Be warned that full runs are slow. On an H100, a 21-cell run takes about 6-15 s per slot when 6 to 12 runs
+share the GPU, so the default 1100-slot run
+takes hours. Develop with 3 cells and short runs, and keep the full layout for final numbers.
 
-A handover must migrate more than a serving-cell index. The implementation maintains state such as:
 
-- UE identity
-- queue and packet state
-- throughput history
-- scheduling history
-- serving-cell membership
-- QoS state
+## Limitations
 
-The resulting control loop is approximately:
+* Downlink only: no uplink traffic, uplink scheduling or uplink control errors.
+* One 18-PRB band rather than a full carrier: the scheduler decides over 18 RBGs, while power, noise
+  and interference are scaled as for a full carrier.
+* No control-channel (PDCCH) limits; DMRS and other overhead enter only through a fixed number of data
+  resource elements per RBG.
+* The channel is sampled once per slot; fading within a slot is ignored.
+* All cells of a run use the same scheduler.
+* It is slow, and it needs an NVIDIA GPU.
 
-```text
-Sionna radio measurement
-        ↓
-Hysteresis / Time-to-Trigger
-        ↓
-Association decision
-        ↓
-UE state migration
-        ↓
-Dynamic scheduler membership
-        ↓
-Scheduling on destination cell
-```
 
-This allows association failures and scheduler failures to be studied separately.
+## Citing
 
----
+If you use the simulator in published work, please cite it. GitHub's "Cite this repository" button
+gives the entry from `CITATION.cff`:
 
-# Repository Structure
+    @software{mazumder_oran_deep_scheduler,
+      author = {Mazumder, Md Mumtahin Habib Ullah},
+      title  = {oran-deep-scheduler: a Sionna-based multi-cell downlink simulator for testing radio schedulers},
+      year   = {2026},
+      url    = {https://github.com/mhrafi66/oran-deep-scheduler}
+    }
 
-```text
-oran-deep-scheduler/
-│
-├── src/oran_scheduler/
-│   ├── simulator/        # topology, channels, traffic, association
-│   ├── phy/              # SINR, rate, MIMO and link adaptation
-│   ├── schedulers/       # PF-TDS, baseline and PF-Greedy schedulers
-│   ├── state/            # 1LDS scheduler observations/features
-│   ├── rl/               # PPO training and evaluation stack
-│   └── utils/            # profiling and shared utilities
-│
-├── tests/                # unit and integration tests
-│
-├── scripts/              # training, validation and experiment runners
-│
-├── experiments/          # experiment manifests and analysis artifacts
-│
-├── docs/                 # reproduction and simulator documentation
-│
-└── pyproject.toml
-```
+If you use the LDS baselines, please cite the paper by Kela, Liu and Valcarce as well.
 
----
 
-# Tech Stack
+## License
 
-**Machine Learning**
-
-- Python
-- PyTorch
-- PPO / actor-critic reinforcement learning
-- NumPy
-
-**Wireless Simulation**
-
-- NVIDIA Sionna
-- multi-cell channel simulation
-- MU-MIMO
-- RZF precoding
-- CQI / CSI-based scheduling
-- proportional-fair scheduling
-
-**Engineering / Experimentation**
-
-- pytest
-- Git / GitHub
-- Slurm
-- Linux
-- GPU computing
-- University of Utah CHPC
-
----
-
-# Running the Project
-
-Create an environment with Python 3.11 and install the project:
-
-```bash
-git clone git@github.com:mhrafi66/oran-deep-scheduler.git
-cd oran-deep-scheduler
-
-python -m pip install -e .
-```
-
-Run the test suite:
-
-```bash
-pytest
-```
-
-Individual sanity/integration scripts are available under:
-
-```text
-scripts/
-```
-
-For example, the repository contains tools for validating topology generation, channel construction, physical-layer rates, PF scheduling, PPO integration, and robustness experiments.
-
-Large system-level experiments are designed to run on GPU compute nodes and can require substantial memory and execution time.
-
----
-
-# Validation
-
-The project uses unit and integration tests throughout the simulation and learning stack.
-
-Tests cover areas including:
-
-- topology and cell association
-- channel/RBG processing
-- SINR and rate calculations
-- MIMO scheduling
-- classical scheduler behavior
-- scheduler state construction
-- PPO actor/critic behavior
-- GAE and PPO updates
-- action masking
-- rollout buffers
-- expert guidance
-- multi-cell training
-- traffic evolution
-- temporal simulation
-- mobility and handover
-- robustness perturbations
-
-The emphasis is on validating components independently before combining them into full system-level experiments.
-
----
-
-# Research Scope
-
-This repository is an **independent open implementation**.
-
-The original Nokia/Bell Labs work uses a proprietary system-level cellular simulator and contains implementation details that are not publicly available.
-
-Where the paper precisely specifies an algorithm or parameter, this project attempts to reproduce it faithfully. Where details are unavailable, the repository uses explicit open-reproduction assumptions implemented with Sionna and custom simulation components.
-
-The robustness, mobility, failure-localization, and handover experiments extend beyond straightforward reproduction of the original paper.
-
----
-
-# Reference
-
-The initial scheduler architecture and experimental motivation were based on:
-
-> Petteri Kela, Bryan Liu, and Alvaro Valcarce,  
-> **“From Simulation to Practice: Generalizable Deep Reinforcement Learning for Cellular Schedulers.”**  
-> arXiv:2411.08529.
-
----
-
-# Author
-
-**Md Mumtahin Habib Ullah Mazumder**  
-PhD Student in Computer Science  
-University of Utah
-
-Research interests include machine learning for wireless systems, reinforcement learning, networking, and robust intelligent systems.
+Apache License 2.0; see [LICENSE](LICENSE). Sionna is Apache-2.0 licensed as well.

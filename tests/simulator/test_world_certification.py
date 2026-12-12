@@ -1,4 +1,4 @@
-"""Round-6 acceptance tests: 21 active local worlds and exact event ledgers.
+"""Network tests: 21 active local worlds and exact event ledgers.
 
 The synthetic PHY and capacity callback are explicitly mocked; the GPU
 acceptance script separately exercises actual Sionna channels and NR TBS.
@@ -10,9 +10,9 @@ import pytest
 import torch
 
 from oran_scheduler.schedulers.allocation import CellAllocation
-from oran_scheduler.simulator.packets import Phase4PacketWorld
-from oran_scheduler.simulator.cell_world import Phase4TrainingWorld, Phase4CohortConfig
-from oran_scheduler.simulator.network import LocalCell, Phase4JointWorld
+from oran_scheduler.simulator.packets import PacketWorld
+from oran_scheduler.simulator.cell_world import CellWorld, CohortConfig
+from oran_scheduler.simulator.network import LocalCell, Network
 from oran_scheduler.simulator.transmit_plan import FrozenRBG, FrozenTransmitPlan
 from oran_scheduler.simulator.coupled_decoder import SilentCell
 from oran_scheduler.simulator.downlink_decision import DownlinkSchedulingDecision
@@ -61,10 +61,10 @@ def _decision(active):
 
 def _network():
     cells = {}
-    config = Phase4CohortConfig(injection_ttis=1, max_deadline_ttis=1, max_ack_delay_ttis=2)
+    config = CohortConfig(injection_ttis=1, max_deadline_ttis=1, max_ack_delay_ttis=2)
     for cell in range(21):
         flow = 'research-class'
-        packet = Phase4PacketWorld(
+        packet = PacketWorld(
             num_ues=40, origin_cell_id=cell,
             flows=[QoSFlowSpec(0, flow, 1, 10, pdb_ttis=1)],
             feedback_delay_ttis=1, max_transmissions=2, seed=217+cell,
@@ -75,14 +75,14 @@ def _network():
         )
         def forbid_local_link(*_args):
             raise RuntimeError('Joint barrier is required')
-        world = Phase4TrainingWorld(
+        world = CellWorld(
             packet_world=packet, grants=grants,
             class_by_flow={(0, flow): cell % 3},
             link_provider=forbid_local_link, config=config,
             admitted_ues=(0,), require_radio_for_step=False,
         )
         cells[cell] = LocalCell(world, {0: cell}, object())
-    return Phase4JointWorld(cells)
+    return Network(cells)
 
 
 def _rollout(commit_order, monkeypatch):
@@ -159,18 +159,18 @@ def test_21_active_ue_sinr_and_muting_are_monotonic(monkeypatch):
 
 
 def test_no_future_reports_required_for_pre_action_public_state():
-    from oran_scheduler.simulator.observation import Phase4TensorBuilder
-    from oran_scheduler.simulator.objective import Phase4ObjectiveLedger
-    packet = Phase4PacketWorld(
+    from oran_scheduler.simulator.observation import TensorBuilder
+    from oran_scheduler.simulator.objective import ObjectiveLedger
+    packet = PacketWorld(
         num_ues=40, origin_cell_id=0,
         flows=[QoSFlowSpec(0, 'f', 1, 10, pdb_ttis=1)],
         feedback_delay_ttis=1)
-    ledger = Phase4ObjectiveLedger(num_ues=40, class_by_flow={(0,'f'):0})
+    ledger = ObjectiveLedger(num_ues=40, class_by_flow={(0,'f'):0})
     packet.reset(seed=99)
     public = packet.begin_tti(tti_index=0, arrivals=(FlowPacketArrival(0,'f',8),))
     ledger.accept(tti_index=0, events=public.new_public_events,
                   offer_lookup={r.offer.packet_id:r.offer for r in packet.records()})
-    tensors = Phase4TensorBuilder(num_ues=40, admitted_ues=(0,),
+    tensors = TensorBuilder(num_ues=40, admitted_ues=(0,),
                 injection_ttis=1, horizon_ttis=4, feedback_delay_ttis=1).build(
                     public=public, ledger=ledger, radio=None)
     assert not tensors.radio_complete

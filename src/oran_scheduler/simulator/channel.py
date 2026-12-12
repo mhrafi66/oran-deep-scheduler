@@ -24,8 +24,7 @@ class ChannelConfig:
     direction: str = "downlink"
     # Outdoor-to-indoor penetration-loss model required by Sionna UMa.
     #
-    # The Bell Labs paper does not specify this implementation detail,
-    # so "low" is currently a reproduction assumption.
+    # "low" is our choice; Sionna also offers "high".
     o2i_model: str = "low"
     enable_pathloss: bool = True
     enable_shadow_fading: bool = True
@@ -66,11 +65,9 @@ def create_sanity_arrays(
         config: ChannelConfig
 ) -> tuple[PanelArray, PanelArray]:
     """
-    Create lightweight arrays for channel-pipeline validations.
-    IMPORTANT:
-    There are NOT final Bell Labs antenna arrays.
+    Create small single-element arrays, for fast tests of the channel pipeline.
 
-    The full 12x8 dual dual-polarized BS array and paper UE array will be introduced after the channel pipeline itself has been validated.
+    The simulator itself uses ``create_paper_arrays`` (12 x 8 dual-polarised gNB panel).
     """
 
     bs_array = PanelArray(

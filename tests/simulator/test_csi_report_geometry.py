@@ -1,4 +1,4 @@
-"""Regression tests for Astra temporal world identity and published CSI tagging.
+"""CSI reports keep their RBG geometry when the rank is overridden.
 
 GPU/Sionna integration is separately required; these tests are CPU-only.
 """
@@ -10,13 +10,13 @@ import torch
 from oran_scheduler.phy.csi import compute_ideal_svd_csi
 from oran_scheduler.schedulers.allocation import CellAllocation
 from oran_scheduler.simulator.transmit_plan import freeze_transmitter_from_report
-from oran_scheduler.simulator.rbg_geometry import Phase4FrequencyGeometry
+from oran_scheduler.simulator.rbg_geometry import FrequencyGeometry
 from oran_scheduler.simulator.nr_grants import NRBandwidthPart
 
 
 @pytest.mark.parametrize("prbs,rbg_size", [(18, 1), (273, 16)])
 def test_temporal_report_geometry_survives_rank_override(prbs, rbg_size):
-    geometry = Phase4FrequencyGeometry(NRBandwidthPart(prbs, rbg_size))
+    geometry = FrequencyGeometry(NRBandwidthPart(prbs, rbg_size))
     # Two spatial modes, 18 native RBGs, one representative report-frequency.
     observed = torch.eye(2, dtype=torch.complex64).expand(1, 1, 18, 1, 1, 2, 2).clone()
     scores = torch.ones((1, 1, 18), dtype=torch.float32)
@@ -49,23 +49,23 @@ def test_temporal_report_geometry_survives_rank_override(prbs, rbg_size):
 
 def test_silent_cell_flow_catalogue_matches_admitted_ue_identities():
     """Zero-traffic cells still expose configured zero-demand flow identities."""
-    from oran_scheduler.simulator.packets import Phase4PacketWorld
-    from oran_scheduler.simulator.cell_world import Phase4TrainingWorld, Phase4CohortConfig
+    from oran_scheduler.simulator.packets import PacketWorld
+    from oran_scheduler.simulator.cell_world import CellWorld, CohortConfig
     from oran_scheduler.simulator.qos_flows import QoSFlowSpec
     from oran_scheduler.simulator.nr_grants import NRGrantAssembler, PDSCHDataRegion
 
     users = tuple(range(12))
     flows = [QoSFlowSpec(u, 'service', (1, 2, 3)[u % 3], 10, pdb_ttis=3)
              for u in users]
-    packet = Phase4PacketWorld(num_ues=40, flows=flows,
+    packet = PacketWorld(num_ues=40, flows=flows,
                                origin_cell_id=20, feedback_delay_ttis=1)
     grants = NRGrantAssembler(bandwidth=NRBandwidthPart(18, 1),
                               region=PDSCHDataRegion(), channel_num_prbs=18)
-    world = Phase4TrainingWorld(
+    world = CellWorld(
         packet_world=packet, grants=grants,
         class_by_flow={(u, 'service'): u % 3 for u in users},
         link_provider=lambda *_: {},
-        admitted_ues=users, config=Phase4CohortConfig(1, 3, 1),
+        admitted_ues=users, config=CohortConfig(1, 3, 1),
         require_radio_for_step=False,
     )
     state = world.reset(initial_arrivals=())

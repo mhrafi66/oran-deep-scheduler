@@ -5,11 +5,22 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "oran-deep-scheduler"
 version = "0.1.0"
-description = "Open reproduction and stress-testing framework for learning-based cellular radio schedulers."
+description = "A Sionna-based multi-cell 5G NR downlink simulator for testing learned and classical radio schedulers."
+readme = "README.md"
+license = "Apache-2.0"
+authors = [{ name = "Md Mumtahin Habib Ullah Mazumder" }]
 requires-python = ">=3.11"
+dependencies = ["torch>=2.4", "sionna==2.0.1", "numpy>=1.26"]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[project.urls]
+Repository = "https://github.com/mhrafi66/oran-deep-scheduler"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["src"]

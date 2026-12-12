@@ -10,7 +10,7 @@ import matplotlib.pyplot as plt
 
 @dataclass(frozen=True)
 class TopologyConfig:
-    """Configuration for the Bell Labs evaluation topology."""
+    """Configuration of the 7-site, 21-sector hexagonal layout."""
 
     batch_size: int = 1
 
@@ -89,7 +89,7 @@ class TopologyData:
 def generate_topology(
         config: TopologyConfig,
 ) -> TopologyData:
-    """Generate a topology for the Bell Labs evaluation scenario.
+    """Generate the hexagonal layout with Sionna.
 
     Args:
         config: Topology configuration.
@@ -177,7 +177,7 @@ def subset_topology_ues(
 
     OPEN-REPRODUCTION ENGINEERING:
         This is a memory implementation detail, not
-        part of the Bell Labs scheduling algorithm.
+        part of the scheduling algorithm.
     """
 
     if global_ue_indices.ndim != 1:
@@ -395,7 +395,7 @@ def validate_evaluation_topology(
         topology: TopologyData,
         config: TopologyConfig
 ) -> None:
-    """Validate the generated topology against the Bell Labs evaluation scenario.
+    """Validate the generated topology.
 
     Args:
         topology: Generated topology data.
@@ -494,7 +494,7 @@ def print_topology_summary(
     )
 
     print("=" * 70)
-    print("Bell Labs Evaluation Topology Sanity Check")
+    print("Topology sanity check")
     print("=" * 70)
 
     print(f"Scenario:              {config.scenario}")
@@ -575,7 +575,7 @@ def save_topology_plot(
     axis.legend()
 
     axis.set_title(
-        "Bell Labs Evaluation Topology Sanity Check"
+        "Topology sanity check"
     )
 
     figure.tight_layout()

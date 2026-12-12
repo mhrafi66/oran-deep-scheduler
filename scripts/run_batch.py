@@ -10,18 +10,21 @@ Each run also gets an equal share of the CPU threads (OMP/MKL and PyTorch
 intra-op threads = cores // concurrent runs). By default every PyTorch
 process starts one thread per core; with several runs on one node the
 threads fight each other and small CPU tensor ops become ~250x slower
-(measured 2026-12-04 on notch371: 155 ms with 16 threads vs 0.6 ms with 2).
+(we measured 155 ms with 16 threads vs 0.6 ms with 2 for the same op).
 
 When more than one run shares the GPU, an NVIDIA MPS daemon is started for
 the batch (private pipe directory, stopped at the end). Without MPS the GPU
 time-slices between processes, so their many small kernels never overlap;
-with MPS they run concurrently. Measured 2026-12-04 on an RTX 2080 Ti with
+with MPS they run concurrently. Measured on an RTX 2080 Ti with
 two 21-cell worlds: 15.5 -> 11.0 s per TTI each, identical results. If the
 daemon cannot start (no binary, exclusive compute mode), runs proceed
 without it. ``--mps off`` disables it.
 
-Batch file: JSON list of objects ``{"name": ..., "env": {...}, "args": [...]}``.
-``args`` defaults to the link diagnostic on 21 cells, one cohort.
+Batch file: a JSON list of runs, each ``{"name": ..., "config": ..., "env": {...}}``. A run executes
+``scripts/run_sim.py <config> --out <out_dir>/<name>.json`` with the settings in ``env`` on top of the
+config (environment variables use the upper-case setting names of docs/configuration.md). ``config``
+is optional (defaults apply), and ``"args": [...]`` replaces the whole command if you need something else.
+Example: ``examples/batch_xr_load.json``.
 
 Usage::
 
@@ -38,7 +41,13 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-REPO = HERE.parents[1]
+REPO = HERE.parent
+
+
+def _config_path(name: str) -> str:
+    """A config path as written in the batch file: relative to where you are, else to the repository."""
+    path = Path(name)
+    return str(path.resolve() if path.exists() else REPO / path)
 
 
 def free_gpu_gib() -> float | None:
@@ -112,8 +121,8 @@ def main():
         while pending and len(running) < width:
             job = pending.pop(0)
             name = job['name']
-            args = job.get('args') or [str(HERE / 'run_sim.py'), str(REPO), '21', '1',
-                                       str(out / f'{name}.json')]
+            args = job.get('args') or [str(HERE / 'run_sim.py'), *([_config_path(job['config'])] if job.get('config') else []),
+                                       '--out', str(out / f'{name}.json')]
             env = dict(os.environ, **{k: str(v) for k, v in job.get('env', {}).items()})
             env.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')
             if mps:

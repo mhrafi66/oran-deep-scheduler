@@ -1,4 +1,4 @@
-"""Train 1LDS-DSACD or 2LDS-SACD in the temporal world (anchor paper Appendix D, Algorithm 2).
+"""Train 1LDS-DSACD or 2LDS-SACD in the temporal world (Kela et al., Appendix D, Algorithm 2).
 
 The paper's two off-policy learned schedulers:
 
@@ -36,8 +36,8 @@ for the actor).
 
 Usage::
 
-    DESIGN=1LDS ALGO=DSACD python train_nokia_sac.py <repo> <out_dir>
-    DESIGN=2LDS ALGO=SACD  python train_nokia_sac.py <repo> <out_dir>
+    DESIGN=1LDS ALGO=DSACD python scripts/train_nokia_sac.py <out_dir>
+    DESIGN=2LDS ALGO=SACD  python scripts/train_nokia_sac.py <out_dir>
 
 World variables as ``train_nokia_ppo.py`` (TRAFFIC, USERS, FIDELITY, HARQ_PROCESSES, REPORT_PERIOD,
 REPORT_AGE, SPEED_KMH, MU_MAX_UES, DROP, TRAIN_TTIS, COLLECT_FROM, SEED, CELLS).
@@ -51,7 +51,7 @@ import time
 import torch
 from torch import nn
 
-sys.path.insert(0, sys.argv[1] + '/src')
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'src'))
 from oran_scheduler.simulator.temporal_world import TemporalWorld
 from oran_scheduler.rl.ppo_actor import OneLDSPPOActor, OneLDSPPOActorConfig
 from oran_scheduler.schedulers.nokia_1lds import OneLDSPolicy, pf_increment_reward
@@ -59,7 +59,7 @@ from oran_scheduler.schedulers.nokia_2lds import TWO_LDS_STATE_SIZE, TwoLDSActor
 from oran_scheduler.simulator.scenario import TemporalProtocol
 from oran_scheduler.simulator.fidelity import parse_fidelity
 
-OUT = sys.argv[2]
+OUT = sys.argv[1]
 os.makedirs(OUT, exist_ok=True)
 env = os.environ.get
 DESIGN = env('DESIGN', '1LDS')
@@ -71,8 +71,8 @@ XR_UES = int(env('XR_UES', '0'))          # deadline_v1: XR UEs per cell
 USERS = int(env('USERS', '20'))
 FIDELITY = env('FIDELITY', 'system_level')
 HARQ = int(env('HARQ_PROCESSES', '8'))
-ACK_DELAY = int(env('ACK_DELAY', '2'))           # HARQ feedback delay in TTIs
-RLC_SEGMENTATION = env('RLC_SEGMENTATION', '0') == '1'   # several segments of one packet in flight
+ACK_DELAY = int(env('ACK_DELAY', '4'))           # HARQ feedback delay in TTIs
+RLC_SEGMENTATION = env('RLC_SEGMENTATION', '1') == '1'   # several segments of one packet in flight
 REPORT_PERIOD, REPORT_AGE = int(env('REPORT_PERIOD', '10')), int(env('REPORT_AGE', '4'))
 SPEED = float(env('SPEED_KMH', '30'))
 LAYERS = int(env('MU_MAX_UES', '4'))

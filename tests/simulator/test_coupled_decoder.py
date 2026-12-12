@@ -1,6 +1,6 @@
 """Analytical scheduled-covariance tests with a single-stream 1-RX SINR stub.
 
-The real Sionna/MRC integration is checked on CHPC separately.
+The Sionna/MRC integration is tested separately on the GPU.
 """
 from dataclasses import replace
 

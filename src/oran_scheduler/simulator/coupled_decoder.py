@@ -1,4 +1,4 @@
-"""Phase V Round 4: action-dependent, synchronized inter-cell PHY.
+"""Inter-cell interference from the beams the cells actually scheduled.
 
 Each gNB/cell freezes its own transmitter plan from *published* CSI using
 ``freeze_transmitter_from_report``. Only after ALL cells have committed their
@@ -7,8 +7,7 @@ cross-cell covariance from *actual scheduled beams* on each RBG.
 
 Silence is explicit: all BS/cell indexes must be represented, by either a
 FrozenTransmitPlan or SilentCell. A missing cell is never modeled by a hidden
-always-on isotropic interferer. The existing perfect-CSI and isotropic paths
-remain untouched for the Nokia/open-diagnostic baseline.
+always-on isotropic interferer.
 
 The validated uniform reduced-band path remains supported. The explicit
 span mode additionally supports 273 PRBs with 17 full 16-PRB RBGs and one

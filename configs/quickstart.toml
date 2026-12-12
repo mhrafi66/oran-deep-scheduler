@@ -1,0 +1,18 @@
+# A small run to check that everything works: 3 cells, 20 UEs each, 200 slots (0.1 s of traffic).
+# Takes a few minutes on one GPU.
+#
+#   python scripts/run_sim.py configs/quickstart.toml
+#
+# Settings left out take their defaults (docs/configuration.md).
+
+[run]
+cells = 3
+warmup_slots = 50
+traffic_slots = 250
+
+[traffic]
+profile = "deadline_v1"
+xr_ues = 4
+
+[scheduler]
+name = "MU_BASELINE"

@@ -1,0 +1,87 @@
+# Every setting with its default value. Copy this file and change what you need;
+# settings you delete fall back to these defaults. Reference: docs/configuration.md.
+#
+#   python scripts/run_sim.py configs/default.toml
+#
+# The defaults are a full study run: 21 cells x 20 UEs, 0.55 s of traffic (1100 slots).
+
+[run]
+# Cells that schedule traffic (1-21). With the system_level preset the other sectors of the 21-cell
+# layout still transmit at full load and interfere.
+cells = 21
+# Random drop: picks the UE positions, shadowing and traffic. For independent repetitions, run several
+# drops (scripts/run_batch.py runs them in parallel).
+drop = 0
+# Slots simulated before statistics start (lets link adaptation and queues settle). One slot is 0.5
+# ms.
+warmup_slots = 100
+# Slots with packet arrivals. Throughput is measured over [warmup_slots, traffic_slots).
+traffic_slots = 1100
+# Extra slots after the last arrival, to let queued packets finish. -1 = until every deadline has
+# passed (slow with 512-slot budgets).
+drain_slots = 0
+# Store one record per scheduled UE and RBG in the output (SINR predicted and seen, MCS, BLER). Large:
+# hundreds of MB on long runs.
+grant_records = false
+
+[traffic]
+# UEs per cell (at most 40).
+users_per_cell = 20
+# Traffic mix: deadline_v1 (XR video, 5QI 82, voice, FTP3, full buffer), qos_mix, nokia_train (full
+# buffer + FTP3) or legacy. See docs/traffic.md.
+profile = "deadline_v1"
+# deadline_v1 only: XR cloud-gaming UEs per cell (the load knob).
+xr_ues = 4
+# Longest packet budget in the run, in slots; best-effort packets get this budget. 0 = automatic (512,
+# or 8 for the legacy profile).
+max_budget_slots = 0
+
+[radio]
+# Radio model preset: system_level (recommended), realistic or legacy, or a comma list of
+# RadioFidelity fields. See docs/simulator.md.
+fidelity = "system_level"
+# Speed of outdoor UEs. Indoor UEs move at 3 km/h when the fidelity preset says so (realistic and
+# system_level do).
+speed_kmh = 30.0
+# Slots between CSI reports (10 = 5 ms).
+csi_period_slots = 10
+# Age of a CSI report when the scheduler first uses it.
+csi_delay_slots = 4
+# Probability that a CSI report is lost.
+csi_loss = 0.05
+# Channel-estimation error of a report (NMSE, dB).
+csi_error_db = -20.0
+# How Sionna channels are drawn: ue (default, reproducible per UE) or cell (batched, more GPU memory).
+channel_batching = "ue"
+# Slots of channels kept on the GPU; auto sizes it from free memory.
+channel_cache_slots = "auto"
+
+[mac]
+# HARQ processes per UE (1 = stop and wait).
+harq_processes = 8
+# Slots from a transmission until its ACK/NACK can be used (4 = 2 ms, the HARQ round trip of slot-
+# based scheduling at 30 kHz).
+harq_feedback_slots = 4
+# Several segments of one packet may be in flight on different HARQ processes, as with real RLC. Off =
+# one transport block per packet at a time.
+rlc_segmentation = true
+# Most UEs that may share one RBG (MU-MIMO).
+mu_max_ues = 4
+# The built-in schedulers give a UE only the RBGs its queue needs.
+pf_buffer_aware = true
+
+[scheduler]
+# PF, MU_BASELINE, MU_PF_GREEDY, MU_MLWDF, LDS1, LDS2 or CUSTOM. See docs/schedulers.md.
+name = "MU_BASELINE"
+# LDS1/LDS2: the trained checkpoint (.pt) to run.
+checkpoint = ""
+# CUSTOM: "path/to/file.py:ClassName" of your scheduler. See docs/writing-a-scheduler.md.
+plugin = ""
+
+[debug]
+# Pick the MCS from the true SINR at decode (an upper bound, not causal).
+oracle_link_adaptation = false
+# Sum interference with the slow per-neighbour loop (to cross-check the vectorized decoder).
+reference_decoder = false
+# LDS1: run the PF expert the 1LDS actor imitates instead of the actor.
+lds_expert = false

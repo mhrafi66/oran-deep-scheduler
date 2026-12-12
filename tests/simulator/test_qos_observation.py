@@ -1,4 +1,4 @@
-"""Task 4: pre-schedule flow/UE QoS observation and GBR accounting."""
+"""Pre-schedule flow/UE QoS observation and GBR accounting."""
 
 from dataclasses import FrozenInstanceError
 
@@ -95,7 +95,7 @@ def test_gbr_uses_actual_successfully_delivered_bytes_not_capacity():
 
 def test_gbr_trailing_window_evicts_old_service_and_demand():
     # No PDB for this continuous-backlog window accounting test; otherwise
-    # Task 1 correctly expires the packet at TTI 3.
+    # qos_flows correctly expires the packet at TTI 3.
     q=manager(specs=(QoSFlowSpec(0,'urgent',7,10,gbr_bps=80_000),),num_ues=1)
     ob=ServiceAwareQoSObserver(queues=q,gbr_window_ttis=3)
     begin(q,0,(0,'urgent',100))

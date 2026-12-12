@@ -1,11 +1,11 @@
-"""Exact Phase IV original-demand completion and 43-cost accounting.
+"""Exact accounting of delivered and failed bytes per service class (dual-price costs).
 
 No radio, policy, hidden TB outcome, instantaneous throughput or guessed completion
-enters this module. Only PUBLIC events from Phase4PacketWorld are accepted.
+enters this module. Only PUBLIC events from PacketWorld are accepted.
 C1/C2/C3 are defined in original bits / 1e6; internal accumulation is exact bytes.
 
 The three service classes MUST be explicitly mapped from flow IDs. A 5QI integer
-is not silently guessed to be one of the paper's three research classes.
+is not silently guessed to be one of the three service classes.
 """
 from __future__ import annotations
 
@@ -57,18 +57,18 @@ class ClosedCohort:
     handed_out_bytes: int = 0
 
 
-class Phase4ObjectiveLedger:
+class ObjectiveLedger:
     """Idempotence is forbidden: duplicate events are scientific errors, not ignored.
 
     ``offer_lookup`` contains only the original immutable public offer metadata.
-    A caller may construct it from Phase4PacketWorld.records(); the records are
+    A caller may construct it from PacketWorld.records(); the records are
     public-confirmed, not hidden decode state. No model may receive the ledger.
     """
 
     def __init__(self, *, num_ues: int = 40,
                  class_by_flow: Mapping[FlowKey, int]):
         if type(num_ues) is not int or not 1 <= num_ues <= 40:
-            raise ValueError('num_ues must be 1..40 (40 for full Phase IV)')
+            raise ValueError('num_ues must be 1..40')
         if not isinstance(class_by_flow, Mapping) or not class_by_flow:
             raise ValueError('A nonempty explicit flow-to-class mapping is required')
         for key, cls in class_by_flow.items():
@@ -153,7 +153,7 @@ class Phase4ObjectiveLedger:
                 if ident not in staged_seen or staged_seen[ident] != offer:
                     raise ValueError('Packet event before immutable offer')
                 if event.kind == 'confirmed_range':
-                    # Range-level conservation remains Phase4PacketWorld's
+                    # Range-level conservation remains PacketWorld's
                     # responsibility; no reward comes from partial confirmation.
                     if not 0 <= event.start < event.end <= offer.size_bytes:
                         raise ValueError('Invalid confirmed byte range')
@@ -251,7 +251,7 @@ class Phase4ObjectiveLedger:
         )
 
 
-class Phase4DualController:
+class DualController:
     """Primal-dual bookkeeping: values are frozen until a closed-cohort update.
 
     The application is responsible for obtaining four FRESH, independently

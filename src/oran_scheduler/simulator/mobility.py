@@ -1,4 +1,4 @@
-"""UE mobility for the Phase IV temporal world.
+"""UE mobility for the temporal world.
 
 UEs move on straight lines at their drop velocity, ``x(t) = x0 + v t`` (height
 unchanged), as in 3GPP system-level evaluations with constant-velocity UEs.

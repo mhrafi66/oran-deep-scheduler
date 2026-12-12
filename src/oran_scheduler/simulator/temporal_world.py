@@ -5,7 +5,7 @@ at a time. In each slot every active cell schedules from what a real gNB would k
 HARQ feedback, its own queues), the chosen transmitters are frozen from those reports, and the decoder
 then uses the true Sionna channel and the interference the neighbours actually caused.
 
-Schedulers plug in at one place, ``policy_step``: a built-in name, a learned Nokia baseline
+Schedulers plug in at one place, ``policy_step``: a built-in name, a learned baseline of Kela et al.
 (``'LDS1'``/``'LDS2'``), or ``'CUSTOM'`` with your own object (see ``schedulers/plugin.py``). All of
 them go through the same transmit path, so they are compared on equal terms.
 """
@@ -19,14 +19,14 @@ from oran_scheduler.schedulers.shortlist import shortlist_with_required_retries
 from oran_scheduler.schedulers.allocation import CellAllocation
 from oran_scheduler.simulator.transmit_plan import freeze_transmitter_from_report
 from oran_scheduler.simulator.coupled_decoder import BackgroundCell, SilentCell
-from oran_scheduler.simulator.network import Phase4JointWorld,LocalCell
-from oran_scheduler.simulator.packets import Phase4PacketWorld, HandoverTransfer, harq_new_data_blocked
+from oran_scheduler.simulator.network import Network,LocalCell
+from oran_scheduler.simulator.packets import PacketWorld, HandoverTransfer, harq_new_data_blocked
 from oran_scheduler.schedulers.mu_sds import reported_sds, score_reported_sets
 from oran_scheduler.schedulers.nokia_1lds import (NUM_CANDIDATES, SE_MAX_BITS_PER_RE, one_lds_schedule,
                                                         precoder_cross_correlation, static_candidate_features)
 from oran_scheduler.simulator.handover import A3Trigger, TTI_MS
 from oran_scheduler.simulator.qos_flows import FlowPacketArrival
-from oran_scheduler.simulator.cell_world import Phase4CohortConfig,Phase4TrainingWorld
+from oran_scheduler.simulator.cell_world import CohortConfig,CellWorld
 from oran_scheduler.simulator.radio import TemporalRadio
 from oran_scheduler.simulator.fidelity import RadioFidelity, OuterLoopLA
 from oran_scheduler.simulator.downlink_decision import DownlinkSchedulingDecision
@@ -48,7 +48,7 @@ class TemporalWorld:
         ``pf_buffer_aware`` makes the PF baseline allocate only the RBGs a
         UE's queue needs (see ``reported_su_pf_allocation``).
         ``mu_max_ues`` caps the UEs per RBG of the MU-MIMO comparators
-        ('MU_BASELINE', 'MU_PF_GREEDY'); 4 is the anchor paper's setting for
+        ('MU_BASELINE', 'MU_PF_GREEDY'); 4 is the setting of Kela et al. for
         this 18-PRB band.
         """
         self.pf_buffer_aware = pf_buffer_aware
@@ -75,7 +75,7 @@ class TemporalWorld:
             self.radio.public_override = public_prefix.reports
         self.pf = [PublicACKPFHistory(self.slots) for _ in range(p.active_cells)]
         la = LinkAdaptationConfig(device=device)
-        clock = Phase4CohortConfig(p.injection,p.deadline,p.ack_delay)
+        clock = CohortConfig(p.injection,p.deadline,p.ack_delay)
         cells = {}
         users = tuple(range(self.slots))
         self._maps = {}
@@ -84,7 +84,7 @@ class TemporalWorld:
             flows = [QoSFlowSpec(u,'service',p.five_qi_for(kind(u)),10,pdb_ttis=p.deadline_for(kind(u)),
                                  max_queue_bytes=p.max_queue_for(kind(u)))
                      for u in users]
-            packet = Phase4PacketWorld(num_ues=40,flows=flows,origin_cell_id=c,
+            packet = PacketWorld(num_ues=40,flows=flows,origin_cell_id=c,
                          seed=cohort_seed+c,feedback_delay_ttis=p.ack_delay,max_transmissions=3,
                          harq_processes=p.harq_processes,
                          rlc_segmentation=p.rlc_segmentation)
@@ -101,13 +101,13 @@ class TemporalWorld:
             self._maps[c] = {u: c*p.users+u for u in range(p.users)} if active else {}
             features = ((lambda obs, c=c: self.radio.public_features(c, obs, self._maps[c])) if self.handover
                         else (lambda obs, c=c: self.radio.public_features(c, obs)))
-            world = Phase4TrainingWorld(packet_world=packet,grants=grants,
+            world = CellWorld(packet_world=packet,grants=grants,
                 class_by_flow={(u,'service'):p.class_for(kind(u)) for u in users},link_provider=reject,
                 radio_provider=features if active else None,
                 admitted_ues=users,config=clock,require_radio_for_step=False)
             world.dual.initialize_frozen([prices[c].tolist()],version=version)
             cells[c] = LocalCell(world,self._maps[c],la)
-        self.net = Phase4JointWorld(cells, align_grant_re=True,
+        self.net = Network(cells, align_grant_re=True,
             link_rng=lambda cell, t: isolated_channel_rng(device,
                 event_seed(cohort_seed, 'link-abstraction', cell, t) % (2**31-1)))
         if self.fidelity.olla:
@@ -436,7 +436,7 @@ class TemporalWorld:
         """Run one slot: every active cell schedules, then the network transmits and decodes.
 
         ``arch`` is a built-in scheduler name (see ``BUILTIN_SCHEDULERS``) or ``'CUSTOM'``. For the
-        learned Nokia baselines (``'LDS1'``, ``'LDS2'``) ``actor`` is their policy; for ``'CUSTOM'``
+        learned baselines of Kela et al. (``'LDS1'``, ``'LDS2'``) ``actor`` is their policy; for ``'CUSTOM'``
         it is an object with a ``schedule(view)`` method (``oran_scheduler.schedulers.plugin``).
         ``greedy`` and ``record`` are accepted for compatibility and not used by these schedulers.
 

@@ -1,4 +1,4 @@
-"""RLC-style segmentation in Phase4PacketWorld (``rlc_segmentation=True``). No Sionna required.
+"""RLC-style segmentation in PacketWorld (``rlc_segmentation=True``). No Sionna required.
 
 A real RLC entity cuts one large SDU (for example a 16.7 kB XR frame) into segments that go out in
 consecutive slots on different HARQ processes; the UE reassembles them. The legacy packet world
@@ -12,14 +12,14 @@ import random
 import pytest
 
 from oran_scheduler.simulator.packets import (
-    HandoverTransfer, Phase4PacketWorld, harq_retry_process,
+    HandoverTransfer, PacketWorld, harq_retry_process,
 )
 from oran_scheduler.simulator.qos_flows import FlowPacketArrival, QoSFlowSpec
 from oran_scheduler.simulator.transport_block import DownlinkTB
 
 
 def build(*, processes=8, delay=2, attempts=3, deadline=50, segmentation=True):
-    return Phase4PacketWorld(
+    return PacketWorld(
         num_ues=1, origin_cell_id=3, seed=5,
         flows=[QoSFlowSpec(0, 'f', 89, 10, pdb_ttis=deadline)],
         feedback_delay_ttis=delay, max_transmissions=attempts, harq_processes=processes,
@@ -155,7 +155,7 @@ def test_handover_forwards_the_in_order_prefix():
 @pytest.mark.parametrize('seed', range(12))
 def test_randomized_accounting_with_segmentation(seed):
     rng = random.Random(seed)
-    w = Phase4PacketWorld(
+    w = PacketWorld(
         num_ues=2, origin_cell_id=1, seed=seed,
         flows=(QoSFlowSpec(0, 'a', 89, 10, pdb_ttis=12), QoSFlowSpec(0, 'b', 9, 50, pdb_ttis=30),
                QoSFlowSpec(1, 'c', 82, 10, pdb_ttis=8)),

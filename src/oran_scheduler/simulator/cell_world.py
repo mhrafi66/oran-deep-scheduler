@@ -1,14 +1,8 @@
-"""Round 3 opt-in, single-cell Phase IV physical-TTI environment.
+"""One cell's slot-by-slot environment: packets, CSI tensors, HARQ, one PHY decision per slot.
 
-The deployed actor receives only ``Phase4WorldState`` (public packet state,
-causal feature tensors, public HARQ reservations). The trusted simulator is
-responsible for publishing CSI, finalizing a single PHY link decision and
-executing the Round-1 original-byte packet world. The legacy Nokia PPO path is
-not modified.
-
-For PPO, a *complete* multi-stage allocation trace is one real TTI, not one TTI
-per prefix; the mixed-boundary GAE helper is in phase4_trace.py. This module
-provides a stable interface for future actors, but does not itself train PPO.
+A scheduler receives only ``CellState`` (public packet state, causal feature
+tensors, public HARQ reservations). The simulator publishes CSI, finalizes the
+link decision and runs the packet world of ``packets.py``.
 """
 from __future__ import annotations
 
@@ -17,14 +11,14 @@ from typing import Callable, Mapping, Sequence
 
 from oran_scheduler.schedulers.allocation import CellAllocation
 from oran_scheduler.simulator.packets import (
-    Phase4PacketWorld, PublicCellObservation, PublicTTIExecution,
+    PacketWorld, PublicCellObservation, PublicTTIExecution,
     harq_free_process, harq_retry_process,
 )
 from oran_scheduler.simulator.objective import (
-    Phase4ObjectiveLedger, ObjectiveIncrement, ClosedCohort, Phase4DualController,
+    ObjectiveLedger, ObjectiveIncrement, ClosedCohort, DualController,
 )
 from oran_scheduler.simulator.observation import (
-    Phase4TensorBuilder, Phase4CausalTensors, PublishedRadioTensors,
+    TensorBuilder, CausalTensors, PublishedRadioTensors,
 )
 from oran_scheduler.simulator.downlink_decision import DownlinkSchedulingDecision
 from oran_scheduler.simulator.nr_grants import (
@@ -34,7 +28,7 @@ from oran_scheduler.simulator.qos_flows import FlowKey, FlowPacketArrival
 
 
 @dataclass(frozen=True)
-class Phase4CohortConfig:
+class CohortConfig:
     injection_ttis: int = 4096
     max_deadline_ttis: int = 512
     max_ack_delay_ttis: int = 16
@@ -46,7 +40,7 @@ class Phase4CohortConfig:
                 or type(self.max_ack_delay_ttis) is not int or self.max_ack_delay_ttis < 1):
             raise ValueError('Invalid cohort injection, deadline or ACK horizon')
         if type(self.tti_duration_s) is not float or abs(self.tti_duration_s - .0005) > 1e-12:
-            raise ValueError('This Phase IV PHY requires a consistent 0.5 ms physical TTI')
+            raise ValueError('the slot length must be 0.5 ms')
 
     @property
     def total_ttis(self) -> int:
@@ -64,10 +58,10 @@ class PublicHARQReservation:
 
 
 @dataclass(frozen=True)
-class Phase4WorldState:
+class CellState:
     tti_index: int
     packets: PublicCellObservation
-    tensors: Phase4CausalTensors
+    tensors: CausalTensors
     retry_reservations: tuple[PublicHARQReservation, ...]
     dual_version: int
     # No true channel, private decode outcome, oracle SINR or future RNG.
@@ -77,14 +71,14 @@ class Phase4WorldState:
 
 
 @dataclass(frozen=True)
-class Phase4WorldTransition:
+class WorldTransition:
     tti_index: int
-    state: Phase4WorldState
+    state: CellState
     reward: float
     costs: tuple[float, ...]
     requested_allocation: CellAllocation
     scheduled: PublicTTIExecution
-    next_state: Phase4WorldState | None
+    next_state: CellState | None
     terminated: bool
     prefix_count: int
     dual_version: int
@@ -110,8 +104,8 @@ RadioProvider = Callable[[PublicCellObservation], PublishedRadioTensors | None]
 from oran_scheduler.simulator.edf_packer import edf_flow_packer
 
 
-class Phase4TrainingWorld:
-    """A single locally scheduled cell; batch/joint-world coupling is Round 4.
+class CellWorld:
+    """A single locally scheduled cell; ``network.Network`` couples 21 of them.
 
     ``step`` returns C1/C2/C3 events at t+1, after the submitted action.
     Events at reset belong to a separate zero-action initialization boundary.
@@ -119,33 +113,33 @@ class Phase4TrainingWorld:
     its already-known costs to the first sampled action. Gamma remains one.
     """
 
-    def __init__(self, *, packet_world: Phase4PacketWorld,
+    def __init__(self, *, packet_world: PacketWorld,
                  grants: NRGrantAssembler,
                  class_by_flow: Mapping[FlowKey, int],
                  link_provider: WholeLinkProvider,
                  radio_provider: RadioProvider | None = None,
-                 config: Phase4CohortConfig = Phase4CohortConfig(),
+                 config: CohortConfig = CohortConfig(),
                  admitted_ues: Sequence[int] | None = None,
-                 dual: Phase4DualController | None = None,
+                 dual: DualController | None = None,
                  require_radio_for_step: bool = True):
-        if not isinstance(packet_world, Phase4PacketWorld) or not isinstance(grants, NRGrantAssembler):
-            raise TypeError('Use Phase4PacketWorld and NRGrantAssembler')
+        if not isinstance(packet_world, PacketWorld) or not isinstance(grants, NRGrantAssembler):
+            raise TypeError('Use PacketWorld and NRGrantAssembler')
         if grants.bandwidth.num_rbgs != 18 or (
             (grants.bandwidth.num_prbs, grants.bandwidth.rbg_size_prbs, grants.bandwidth.bwp_start_prb)
             not in ((18, 1, 0), (273, 16, 0))
         ):
-            raise ValueError('Phase IV requires 18x1 or 273 PRB / Type-0 16-PRB group geometry')
+            raise ValueError('supported RBG layouts: 18 x 1 PRB, or 273 PRBs in 16-PRB groups')
         if packet_world.num_ues != 40:
-            raise ValueError('Phase IV full-pool environment requires 40 stable UE slots')
+            raise ValueError('the full-pool environment needs 40 UE slots')
         if packet_world.feedback_delay_ttis > config.max_ack_delay_ttis:
             raise ValueError('Feedback delay exceeds configured drain')
         if not callable(link_provider) or (radio_provider is not None and not callable(radio_provider)):
             raise TypeError('Invalid PHY/report callback')
         for spec in packet_world._specs.values():
             if spec.expiry_policy != 'drop':
-                raise ValueError('Phase IV completion training requires drop-on-expiry flows')
+                raise ValueError('flows must drop packets at their deadline')
             if spec.pdb_ttis is None or spec.pdb_ttis > config.max_deadline_ttis:
-                raise ValueError('Phase IV requires finite bounded packet deadlines')
+                raise ValueError('packet deadlines must be finite')
         if set(class_by_flow) != set(packet_world._specs):
             raise ValueError('Every configured flow needs exactly one class')
         if dual is not None and (dual.num_cells != 1 or dual.num_ues != packet_world.num_ues):
@@ -159,22 +153,22 @@ class Phase4TrainingWorld:
         self.config = config
         self.link_provider = link_provider
         self.radio_provider = radio_provider
-        self.dual = dual or Phase4DualController(num_ues=40)
-        self.objective = Phase4ObjectiveLedger(num_ues=40, class_by_flow=class_by_flow)
-        self.features = Phase4TensorBuilder(
+        self.dual = dual or DualController(num_ues=40)
+        self.objective = ObjectiveLedger(num_ues=40, class_by_flow=class_by_flow)
+        self.features = TensorBuilder(
             num_ues=40,
             admitted_ues=tuple(sorted({x[0] for x in class_by_flow})) if admitted_ues is None else admitted_ues,
             injection_ttis=config.injection_ttis,
             horizon_ttis=config.total_ttis,
             feedback_delay_ttis=packet_world.feedback_delay_ttis,
         )
-        self._public: Phase4WorldState | None = None
+        self._public: CellState | None = None
         self._increment: ObjectiveIncrement | None = None
         self._grant_by_ue: dict[int, PublicHARQReservation] = {}
         self._last_grant_fractions: dict[int, float] = {}
         self.closed: ClosedCohort | None = None
 
-    def _accept_public(self, public: PublicCellObservation) -> Phase4WorldState:
+    def _accept_public(self, public: PublicCellObservation) -> CellState:
         if self._dual_version_at_reset != self.dual.version:
             raise RuntimeError('Dual multipliers changed before cohort closure')
         if self.objective.last_tti != public.tti_index - 1:
@@ -220,10 +214,10 @@ class Phase4TrainingWorld:
             radio=radio, ue_lambdas=lambdas[:40], class_lambdas=lambdas[40:],
             last_granted_rbg_fraction=self._last_grant_fractions,
         )
-        return Phase4WorldState(public.tti_index, public, tensors, retry, self.dual.version)
+        return CellState(public.tti_index, public, tensors, retry, self.dual.version)
 
     def reset(self, *, initial_arrivals: Sequence[FlowPacketArrival] = (),
-              seed: int | None = None) -> Phase4WorldState:
+              seed: int | None = None) -> CellState:
         self.packet_world.reset(seed=seed)
         self.objective.reset()
         self.features.reset()
@@ -237,14 +231,14 @@ class Phase4TrainingWorld:
         return self._public
 
     @property
-    def state(self) -> Phase4WorldState:
+    def state(self) -> CellState:
         if self._public is None:
             raise RuntimeError('reset() must be called first')
         return self._public
 
     def step(self, *, decision: DownlinkSchedulingDecision,
              next_arrivals: Sequence[FlowPacketArrival] = (),
-             prefix_count: int = 0) -> Phase4WorldTransition:
+             prefix_count: int = 0) -> WorldTransition:
         if self._public is None or self._increment is None or self.closed is not None:
             raise RuntimeError('No open physical TTI')
         if self.dual.version != self._dual_version_at_reset:
@@ -264,7 +258,7 @@ class Phase4TrainingWorld:
                 [u for u in decision.queue_ue_by_candidate if u >= 0]):
             raise ValueError('Duplicate selected physical UE identity')
         if decision.allocation.num_user_slots > 8 or decision.allocation.num_rbgs != 18:
-            raise ValueError('Phase IV permits <=8 slots x 18 RBGs')
+            raise ValueError('at most 8 user slots x 18 RBGs')
         if any(u >= 40 or u < -1 for u in decision.queue_ue_by_candidate):
             raise ValueError('Invalid full-pool UE mapping')
         # This trusted provider may inspect current H ONLY inside actual decode.
@@ -315,7 +309,7 @@ class Phase4TrainingWorld:
             flows = edf_flow_packer(self._public.packets, sized)
         else:
             flows = dict(decision.planned_flow_bytes)
-        # Underlying Round 1 world checks exact HARQ packet-range identity and
+        # The packet world checks exact HARQ packet-range identity and
         # planned payload / capacity before touching RNG or packet state.
         execution = self.packet_world.execute_tti(
             transport_blocks=tuple(s.to_downlink_tb() for s in sized),
@@ -342,7 +336,7 @@ class Phase4TrainingWorld:
             self._public = self._accept_public(public)
             inc = self._increment
             nxt = self._public
-        return Phase4WorldTransition(
+        return WorldTransition(
             tti_index=t, state=old, reward=inc.reward,
             costs=inc.costs,
             requested_allocation=CellAllocation(

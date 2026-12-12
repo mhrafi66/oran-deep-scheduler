@@ -1,4 +1,4 @@
-"""Round-2 CPU contract tests; production Sionna tests require CHPC."""
+"""Transmit planning tests on the CPU (Sionna stubbed)."""
 from types import SimpleNamespace
 
 import pytest
@@ -121,7 +121,7 @@ def test_changed_report_changes_transmit_beam_even_when_true_h_fixed():
 
 def test_wrong_physical_clock_or_identity_rejected():
     allocation,candidate,csi,h = setup_two_users()
-    with pytest.raises(ValueError,match='clock'):
+    with pytest.raises(ValueError,match='slot length'):
         make_plan(allocation,candidate,csi,tti_duration_s=0.001)
     with pytest.raises(ValueError,match='later'):
         cp.freeze_transmitter_from_report(

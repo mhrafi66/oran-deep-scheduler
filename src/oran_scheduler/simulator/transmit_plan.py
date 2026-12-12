@@ -1,17 +1,14 @@
-"""Phase IV, Round 2: report-only transmit planning and actual-channel decoding.
+"""Transmit planning from CSI reports, and decoding on the actual channel.
 
-This is an OPT-IN, reduced-band, one-cell physical adapter. It deliberately does
-not modify the legacy Nokia evaluator. The transmitter design requires only the
-published ideal-SVD CSI surrogate from the existing Task-7 reporting adapter.
+The transmitter (precoders, predicted SINR, MCS) is designed from the published
+CSI report only.
 The actual channel can enter only :func:`decode_frozen_plan`, after the transmit
 precoders and predicted SINRs are frozen.
 
-The initial disturbance predictor is a *declared report-only scalar floor*, not
-oracle current interference. The receiver's current inter-cell covariance is
-still the legacy always-on/isotropic model; scheduled neighbors are Round 4.
-Frequency-flat reported snapshots are expanded within each RBG for estimated
+The interference the transmitter plans with comes from the UE's reports, never
+from the current true interference; the actual interference of the scheduled
+neighbour beams is applied at decode (``coupled_decoder.py``). Frequency-flat reported snapshots are expanded within each RBG for estimated
 SINR; this is a declared link-abstraction approximation, not perfect CSI.
-No PHY/BLER calibration or deployment latency guarantee is implied.
 """
 from __future__ import annotations
 
@@ -75,7 +72,7 @@ def _finite_positive(value: float, name: str, *, allow_zero: bool = False) -> fl
 
 
 def _rzf(effective: torch.Tensor, alpha: float) -> torch.Tensor:
-    # Same Sionna RZF routine as the already implemented Nokia evaluator.
+    # The same Sionna-based RZF routine as phy/mu_mimo.py.
     from oran_scheduler.phy.mu_mimo import compute_rzf_matrix
     return compute_rzf_matrix(effective_channel=effective, alpha=alpha)
 
@@ -120,7 +117,7 @@ def freeze_transmitter_from_report(
 
     reported_csi is the published `IdealSVDCSIData`, not raw live channel H.
     candidate_ues are physical indices in both the CSI and subsequent H arrays
-    (handover/index remapping requires a new contract in Round 3).
+    (handover remaps local to physical indices before this call).
 
     reported_interference_w is either one scalar floor (legacy; 0 means the
     predicted SINR ignores inter-cell interference) or a [physical UE, RBG]
@@ -131,7 +128,7 @@ def freeze_transmitter_from_report(
     if type(report_tti) is not int or type(decision_tti) is not int or not 0 <= report_tti <= decision_tti:
         raise ValueError("CSI report must exist and be no later than decision TTI")
     if type(tti_duration_s) is not float or not isfinite(tti_duration_s) or abs(tti_duration_s - 0.0005) > 1e-12:
-        raise ValueError("Phase IV initial physical clock is exactly 0.0005 s per TTI")
+        raise ValueError("the slot length must be 0.0005 s")
     if type(subcarriers_per_rbg) is not int or subcarriers_per_rbg < 1:
         raise ValueError("subcarriers_per_rbg must be a positive integer")
     if type(serving_cell_index) is not int or serving_cell_index < 0:
@@ -155,9 +152,9 @@ def freeze_transmitter_from_report(
         raise TypeError("allocation must be CellAllocation")
     validate_cell_allocation(allocation=allocation, num_candidates=int(candidate_ues.numel()))
     if allocation.num_user_slots > 8:
-        raise ValueError("Phase IV permits at most eight UEs per RBG")
+        raise ValueError("at most eight UEs per RBG")
     if allocation.num_rbgs != 18:
-        raise ValueError("Phase IV supports exactly 18 RBG action branches")
+        raise ValueError("exactly 18 RBGs are supported")
     from oran_scheduler.simulator.rbg_geometry import resolve_sc_spans
     spans = resolve_sc_spans(18, subcarriers_per_rbg, rbg_subcarrier_spans)
     if rbg_subcarrier_spans is not None and (
@@ -379,7 +376,7 @@ def _validate_phy_tbler(tbler: torch.Tensor, bler: torch.Tensor | None) -> torch
             warnings.warn(
                 'Sionna BLER table has no row for a scheduled MCS; '
                 'treating this transport block as a deterministic NACK. '
-                'Investigate missing table coverage before research-scale training.',
+                'Investigate missing table coverage before long runs.',
                 RuntimeWarning, stacklevel=2,
             )
             tbler = torch.where(missing, torch.ones_like(tbler), tbler)

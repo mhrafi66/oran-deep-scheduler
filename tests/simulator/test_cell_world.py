@@ -1,4 +1,4 @@
-"""Round 3 gates: original demands, event timing, closed cohort and PHY handoff.
+"""Cell world: original demands, event timing, closed cohort and PHY handoff.
 
 All numbers are a manually verifiable two-UE / forty-row integer fixture.
 No Sionna is needed for these public-event contract tests.
@@ -9,11 +9,11 @@ import pytest
 import torch
 
 from oran_scheduler.schedulers.allocation import CellAllocation
-from oran_scheduler.simulator.packets import Phase4PacketWorld
-from oran_scheduler.simulator.objective import Phase4DualController
+from oran_scheduler.simulator.packets import PacketWorld
+from oran_scheduler.simulator.objective import DualController
 from oran_scheduler.simulator.observation import PublishedRadioTensors
 from oran_scheduler.simulator.cell_world import (
-    Phase4TrainingWorld, Phase4CohortConfig,
+    CellWorld, CohortConfig,
 )
 from oran_scheduler.simulator.downlink_decision import DownlinkSchedulingDecision
 from oran_scheduler.simulator.nr_grants import (
@@ -54,7 +54,7 @@ def make(*, flows=None, classes=None, max_queue=None, feedback=1,
                              max_queue_bytes=max_queue)]
     if classes is None:
         classes = {f.key: i % 3 for i, f in enumerate(flows)}
-    world = Phase4PacketWorld(
+    world = PacketWorld(
         num_ues=40, flows=flows, seed=1,
         feedback_delay_ttis=feedback, max_transmissions=3,
     )
@@ -72,11 +72,11 @@ def make(*, flows=None, classes=None, max_queue=None, feedback=1,
                                   0, tbler)
                 for i in scheduled}
 
-    env = Phase4TrainingWorld(
+    env = CellWorld(
         packet_world=world, grants=grants, class_by_flow=classes,
         link_provider=link_provider or fake_link,
         radio_provider=dummy_radio if radio else None,
-        config=Phase4CohortConfig(inject, max_deadline, max_ack),
+        config=CohortConfig(inject, max_deadline, max_ack),
         admitted_ues=admitted_ues, require_radio_for_step=radio,
     )
     return env
@@ -213,9 +213,9 @@ def test_retransmission_must_preserve_physical_grant_and_mcs():
 
 
 def test_duplicate_event_is_rejected_without_updating_ledger():
-    from oran_scheduler.simulator.objective import Phase4ObjectiveLedger
+    from oran_scheduler.simulator.objective import ObjectiveLedger
     from oran_scheduler.simulator.packets import PacketEvent, PacketOffer
-    ledger = Phase4ObjectiveLedger(num_ues=40, class_by_flow={(0, 'a'): 0})
+    ledger = ObjectiveLedger(num_ues=40, class_by_flow={(0, 'a'): 0})
     offer = PacketOffer(0, 0, 0, 'a', 1, 100, 0, 3, True)
     with pytest.raises(ValueError, match='Duplicate'):
         ledger.accept(tti_index=0, events=(PacketEvent(0, 0, 'offered', 100),
@@ -232,7 +232,7 @@ def test_dual_freezes_until_four_closed_cohorts_and_persists_costs():
     env.reset(initial_arrivals=[FlowPacketArrival(0, 'a', 10)])
     finish(env)
     closed = env.closed
-    dual = Phase4DualController(num_ues=40)
+    dual = DualController(num_ues=40)
     before = dual.snapshot()
     assert len(before[0]) == 43
     with pytest.raises(ValueError, match='Insufficient'):
@@ -257,10 +257,10 @@ def test_cannot_inject_demand_in_drain():
 
 def test_finite_deadline_and_clock_required():
     flows = [QoSFlowSpec(0, 'a', 1, 10, pdb_ttis=None)]
-    with pytest.raises(ValueError, match='finite bounded'):
+    with pytest.raises(ValueError, match='must be finite'):
         make(flows=flows)
     with pytest.raises(ValueError, match='0.5 ms'):
-        Phase4CohortConfig(1, 2, 2, .001)
+        CohortConfig(1, 2, 2, .001)
 
 
 def test_wrong_ue_and_duplicate_candidate_caught():
